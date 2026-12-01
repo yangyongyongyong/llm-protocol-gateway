@@ -17,6 +17,8 @@ func TestNormalUserIsRefusedOnAdminEndpoints(t *testing.T) {
 		{http.MethodGet, "/__providers/export"},
 		{http.MethodPost, "/__providers/import"},
 		{http.MethodGet, "/__providers/deleted"},
+		{http.MethodGet, "/__providers/credentials"},
+		{http.MethodGet, "/__providers/p1/credentials"},
 		{http.MethodGet, "/__prices"},
 		{http.MethodGet, "/__users"},
 		{http.MethodGet, "/__monitor/overview"},

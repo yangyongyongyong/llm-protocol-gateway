@@ -243,13 +243,15 @@ export function trafficLogRowKey(log: LogEntry): string {
   return `${log.id ?? log.time}-${log.model}-${log.latencyMs}`;
 }
 
-export function TrafficLogTable({ logs, providers, routes, apiKeys, onOpen, freshKeys }: {
+export function TrafficLogTable({ logs, providers, routes, apiKeys, onOpen, freshKeys, freshDelays }: {
   logs: LogEntry[];
   providers: Provider[];
   routes?: Route[];
   apiKeys?: APIKey[];
   /** 刚刚由增量轮询插进来的行：挂进场动画，按顺序轻微错开。 */
   freshKeys?: Set<string>;
+  /** 按 rowKey 固定的动画延迟（ms），避免新批插入改变 index 时重算已在播的动画。 */
+  freshDelays?: Record<string, number>;
   onOpen: (log: LogEntry) => void;
 }) {
   return (
@@ -289,14 +291,16 @@ export function TrafficLogTable({ logs, providers, routes, apiKeys, onOpen, fres
             ? `首选「${providerDisplayLabel(serving.primary, '未绑定')}」未承接，本条由${serving.rank ? `备选 ${serving.rank}` : '其他 Provider'}「${providerDisplayLabel(provider, log.providerId || '未知')}」服务`
             : undefined;
           const rowKey = trafficLogRowKey(log);
-          const isFresh = freshKeys?.has(rowKey) ?? false;
+          const hasFixedDelay = Boolean(freshDelays && Object.prototype.hasOwnProperty.call(freshDelays, rowKey));
+          const isFresh = hasFixedDelay || (freshKeys?.has(rowKey) ?? false);
+          const delayMs = hasFixedDelay ? freshDelays![rowKey] : Math.min(index * 45, 220);
           return (
             <div
               className={`tlog-grid tlog-row${error ? ' error' : canceled ? ' canceled' : ''}${isFresh ? ' is-new' : ''}`}
               key={rowKey}
               data-log-key={rowKey}
-              // 一次来几条时逐条错开，别糊成一片。
-              style={isFresh ? { animationDelay: `${Math.min(index * 45, 220)}ms` } : undefined}
+              // 一次来几条时逐条错开，并在本批动画周期内锁定 delay，避免后续插入改变 index 导致抖动。
+              style={isFresh ? { animationDelay: `${delayMs}ms` } : undefined}
               onClick={() => onOpen(log)}
               title="点击查看请求链路 APM 耗时分解与完整报文"
               role="button"

@@ -1,10 +1,11 @@
 import React, {useCallback, useEffect, useRef, useState} from 'react';
-import {API_BASE, defaultPublicAccess, peerIngressEndpoints} from '../lib';
+import {API_BASE, defaultPublicAccess, peerIngressEndpoints, thinkingDepthSelectOptions} from '../lib';
 import {Badge, CopyButton, Field, InfoTip, Modal, Switch} from './ui';
+import {SearchableModelSelect} from './selects';
 import {confirmDialog} from '../dialogs';
 import type {GrantTarget} from './rbac_types';
 import {ProviderGrantPicker} from './provider_grant_picker';
-import type {OutputEndpoint, PeerGateway, PeerOwnerOption, PeerUpstream, PeerUpstreamsResponse, PeersResponse, PublicAccessSettings} from '../types';
+import type {Model, OutputEndpoint, PeerGateway, PeerOwnerOption, PeerUpstream, PeerUpstreamsResponse, PeersResponse, Provider, PublicAccessSettings} from '../types';
 
 async function errorTextFrom(response: Response): Promise<string> {
   try {
@@ -100,6 +101,8 @@ const emptyUpstreamDraft: UpstreamDraft = {
 export function PeersPage({
   canView,
   canManage,
+  providers = [],
+  models = [],
   endpoints = [],
   publicAccess = defaultPublicAccess,
   webExposed = false,
@@ -108,6 +111,9 @@ export function PeersPage({
 }: {
   canView: boolean;
   canManage: boolean;
+  /** 本机输入 Provider 与模型目录，供为下游配置「Provider + Model + 思考深度」请求覆盖。 */
+  providers?: Provider[];
+  models?: Model[];
   /** 当前网关输出端点列表，用于推导局域网与同机回环接入地址。 */
   endpoints?: OutputEndpoint[];
   /** 当前公网访问配置，用于推导供下游接入的 API 公网地址。 */
@@ -141,6 +147,8 @@ export function PeersPage({
   const [peersError, setPeersError] = useState('');
   /** 正在调授权的下游网关；null = 关闭。 */
   const [grantsPeer, setGrantsPeer] = useState<PeerGateway | null>(null);
+  /** 正在配置请求参数覆盖的下游网关；null = 关闭。 */
+  const [overridePeer, setOverridePeer] = useState<PeerGateway | null>(null);
 
   const [draft, setDraft] = useState<UpstreamDraft | null>(null);
   const [draftError, setDraftError] = useState('');
@@ -810,6 +818,17 @@ export function PeersPage({
                         {peer.grantedProviderIds.length > 3 ? ` 等 ${peer.grantedProviderIds.length} 个` : ''}
                       </span>
                     )}
+                    <div className="peer-override-summary">
+                      {peer.overrideProviderId && peer.overrideModel ? (
+                        <Badge tone="amber" title={`强制覆盖为 ${peer.overrideProviderId} / ${peer.overrideModel}${peer.overrideThinkingDepth ? ` · 思考 ${peer.overrideThinkingDepth}` : ' · 思考透传'}`}>
+                          覆盖：{providers.find((item) => item.id === peer.overrideProviderId)?.name || peer.overrideProviderId} / {peer.overrideModel}{peer.overrideThinkingDepth ? ` · ${peer.overrideThinkingDepth}` : ''}
+                        </Badge>
+                      ) : peer.overrideThinkingDepth ? (
+                        <Badge tone="amber">覆盖思考：{peer.overrideThinkingDepth}</Badge>
+                      ) : (
+                        <span className="hint-text">请求参数：默认透传</span>
+                      )}
+                    </div>
                   </div>
                   <div>
                     <span>{peer.ingressRequests} 次</span>
@@ -827,13 +846,22 @@ export function PeersPage({
                       </button>
                     ) : null}
                     {canManage ? (
-                      <button
-                        className="mini-btn"
-                        type="button"
-                        onClick={() => setGrantsPeer(peer)}
-                      >
-                        调授权
-                      </button>
+                      <>
+                        <button
+                          className="mini-btn"
+                          type="button"
+                          onClick={() => setGrantsPeer(peer)}
+                        >
+                          调授权
+                        </button>
+                        <button
+                          className="mini-btn"
+                          type="button"
+                          onClick={() => setOverridePeer(peer)}
+                        >
+                          请求覆盖
+                        </button>
+                      </>
                     ) : null}
                     {canManage && peer.keyEnabled ? (
                       <button
@@ -901,6 +929,19 @@ export function PeersPage({
             await loadPeers();
           }}
           onToast={(text) => setPeersError(text)}
+        />
+      ) : null}
+
+      {overridePeer ? (
+        <PeerOverrideModal
+          peer={overridePeer}
+          providers={providers}
+          models={models}
+          onClose={() => setOverridePeer(null)}
+          onSaved={async () => {
+            setOverridePeer(null);
+            await loadPeers();
+          }}
         />
       ) : null}
 
@@ -1296,6 +1337,204 @@ function PeerGrantsModal({ peer, onClose, onSaved, onToast }: {
         <button type="button" className="btn" disabled={saving} onClick={onClose}>取消</button>
         <button type="button" className="btn primary" disabled={saving || loading} onClick={() => void submit()}>
           {saving ? '保存中…' : grantMode === 'all' ? '保存为全部可见' : '保存授权'}
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
+
+/**
+ * 配置上游对指定下游网关的请求参数覆盖：
+ *  - Provider 与 Model 必须组合选择（要么成对指定，要么同时留空默认透传）；
+ *  - 思考深度可选，默认留空透传。
+ */
+function PeerOverrideModal({
+  peer,
+  providers,
+  models,
+  onClose,
+  onSaved,
+}: {
+  peer: PeerGateway;
+  providers: Provider[];
+  models: Model[];
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}) {
+  const [providerId, setProviderId] = useState(peer.overrideProviderId || '');
+  const [model, setModel] = useState(peer.overrideModel || '');
+  const [thinkingDepth, setThinkingDepth] = useState(peer.overrideThinkingDepth || '');
+  const [manualModel, setManualModel] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const label = peer.name?.trim() || peer.username;
+
+  // 仅列当前未禁用且已授权给该下游的 Provider（动态全量模式下覆盖全部启用 Provider）。
+  const grantedSet = new Set(peer.grantedProviderIds || []);
+  const selectableProviders = providers.filter(
+    (item) => !item.disabled && (peer.grantMode === 'all' || grantedSet.has(item.id)),
+  );
+  const selectedProvider = providers.find((item) => item.id === providerId);
+  const providerModels = React.useMemo(() => {
+    if (!providerId) return [];
+    const list = models.filter((item) => item.providerId === providerId);
+    const def = (selectedProvider?.defaultModel || '').trim();
+    if (def && !list.some((item) => item.id.toLowerCase() === def.toLowerCase())) {
+      return [{ id: def, providerId, name: `${def}（默认）`, protocol: selectedProvider?.protocol || 'openai_chat', contextLength: 0, inMenu: true }, ...list];
+    }
+    return list;
+  }, [models, providerId, selectedProvider]);
+
+  const pairInvalid = (providerId.trim() === '') !== (model.trim() === '');
+  const effectiveManual = manualModel || (providerId !== '' && providerModels.length === 0);
+
+  const handleProviderChange = (nextProviderId: string) => {
+    setError('');
+    setProviderId(nextProviderId);
+    setManualModel(false);
+    if (!nextProviderId) {
+      setModel('');
+      return;
+    }
+    const target = providers.find((item) => item.id === nextProviderId);
+    const candidateModels = models.filter((item) => item.providerId === nextProviderId);
+    if (model && candidateModels.some((item) => item.id === model)) {
+      return;
+    }
+    setModel((target?.defaultModel || candidateModels[0]?.id || '').trim());
+  };
+
+  const submitValues = async (nextProviderId: string, nextModel: string, nextDepth: string) => {
+    setSaving(true);
+    setError('');
+    try {
+      await jsonRequest(`${API_BASE}/__peers/${encodeURIComponent(peer.userId)}/override`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          providerId: nextProviderId.trim(),
+          model: nextModel.trim(),
+          thinkingDepth: nextDepth.trim(),
+        }),
+      });
+      await onSaved();
+    } catch (saveError) {
+      setError((saveError as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Modal
+      title={`下游请求覆盖：${label}`}
+      description="在上游控制该下游网关的请求参数。Provider 与 Model 必须组合选择（留空则默认透传）；思考深度可选，默认透传。"
+      onClose={saving ? () => {} : onClose}
+    >
+      <div className="form-grid modal-form">
+        <div className="field field-full">
+          <div className="field-label-row">
+            <label>目标 Provider（与 Model 组合）</label>
+            <InfoTip text="选择后将忽略下游自报的 providerId 与模型，强行路由到所选 Provider 与模型；若协议不同会自动转换。留空表示按原有授权调度透传。" />
+          </div>
+          <select
+            value={providerId}
+            disabled={saving}
+            onChange={(event) => handleProviderChange(event.target.value)}
+          >
+            <option value="">（默认透传 — 不覆盖 Provider 与 Model）</option>
+            {providerId && !selectableProviders.some((item) => item.id === providerId) ? (
+              <option value={providerId}>{selectedProvider?.name || providerId}（当前未授权或已禁用）</option>
+            ) : null}
+            {selectableProviders.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.name}（{item.protocol}）
+              </option>
+            ))}
+          </select>
+          {selectableProviders.length === 0 ? (
+            <div className="hint-text">当前下游还没有可用的已授权 Provider，请先在「调授权」中配置。</div>
+          ) : null}
+        </div>
+
+        <div className="field field-full">
+          <div className="field-label-row">
+            <label>目标 Model（与 Provider 组合）</label>
+            {providerId && providerModels.length > 0 ? (
+              <button
+                type="button"
+                className="mini-btn"
+                disabled={saving}
+                onClick={() => setManualModel((value) => !value)}
+              >
+                {effectiveManual ? '从列表选择' : '手填模型名'}
+              </button>
+            ) : null}
+          </div>
+          {!providerId ? (
+            <input disabled value="" placeholder="（默认透传 — 需先选择 Provider 才能指定 Model）" />
+          ) : effectiveManual ? (
+            <input
+              value={model}
+              disabled={saving}
+              placeholder="输入目标模型 ID，例如 gemini-4-hydrogen"
+              onChange={(event) => {
+                setError('');
+                setModel(event.target.value);
+              }}
+            />
+          ) : (
+            <SearchableModelSelect
+              value={model}
+              models={providerModels}
+              disabled={saving}
+              emptyLabel="请选择目标 Model（必选）"
+              onChange={(nextModel) => {
+                setError('');
+                setModel(nextModel);
+              }}
+            />
+          )}
+        </div>
+
+        <div className="field field-full">
+          <div className="field-label-row">
+            <label>思考深度（可选，默认透传）</label>
+            <InfoTip text="留空时完全保留下游请求原带的 reasoning / thinking 参数；选定档位后（即使未覆盖 Provider/Model）也会强制覆盖该下游的思考深度。" />
+          </div>
+          <select
+            value={thinkingDepth}
+            disabled={saving}
+            onChange={(event) => setThinkingDepth(event.target.value)}
+          >
+            {thinkingDepthSelectOptions({ value: '', label: '（默认透传 — 不覆盖）' })}
+          </select>
+        </div>
+      </div>
+
+      {pairInvalid ? (
+        <div className="rbac-form-error">Provider 与 Model 必须组合选择（要么同时选择，要么同时清空透传）。</div>
+      ) : null}
+      {error ? <div className="rbac-form-error">{error}</div> : null}
+
+      <div className="modal-actions">
+        <button className="btn" type="button" disabled={saving} onClick={onClose}>取消</button>
+        <button
+          className="btn"
+          type="button"
+          disabled={saving || (!peer.overrideProviderId && !peer.overrideModel && !peer.overrideThinkingDepth && !providerId && !model && !thinkingDepth)}
+          onClick={() => void submitValues('', '', '')}
+        >
+          全部恢复透传
+        </button>
+        <button
+          className="btn primary"
+          type="button"
+          disabled={saving || pairInvalid}
+          onClick={() => void submitValues(providerId, model, thinkingDepth)}
+        >
+          {saving ? '保存中…' : '保存覆盖'}
         </button>
       </div>
     </Modal>

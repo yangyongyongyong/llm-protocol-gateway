@@ -19,6 +19,11 @@ import (
 
 // servePeerProtocol 在选定的 provider 上执行一次透传请求。
 func (s *Server) servePeerProtocol(w http.ResponseWriter, r *http.Request, account peerAccount, decision domain.RouteDecision, model string, payload []byte) {
+	s.servePeerProtocolWithLogModel(w, r, account, decision, model, model, payload)
+}
+
+// servePeerProtocolWithLogModel 支持在记录日志时保留“下游请求模型 -> 覆盖后模型”。
+func (s *Server) servePeerProtocolWithLogModel(w http.ResponseWriter, r *http.Request, account peerAccount, decision domain.RouteDecision, model, logModel string, payload []byte) {
 	provider, err := s.router.ProviderByID(decision.ProviderID)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadGateway, "granted provider is no longer available: "+err.Error())
@@ -60,13 +65,53 @@ func (s *Server) servePeerProtocol(w http.ResponseWriter, r *http.Request, accou
 	if callErr != nil {
 		// 直通函数自己已经写了响应体时不要重复写；它只在连不上上游时才返回
 		// 一个尚未动过响应的错误。
-		s.recordPeerRequestLog(r, started, account, provider, model, upstreamErrorStatus(callErr), usage, payload, []byte(callErr.Error()))
+		s.recordPeerRequestLog(r, started, account, provider, logModel, upstreamErrorStatus(callErr), usage, payload, []byte(callErr.Error()))
 		if status == 0 {
 			writeOpenAIError(w, upstreamErrorStatus(callErr), "upstream request failed: "+callErr.Error())
 		}
 		return
 	}
-	s.recordPeerRequestLog(r, started, account, provider, model, status, usage, payload, recorded)
+	s.recordPeerRequestLog(r, started, account, provider, logModel, status, usage, payload, recorded)
+	s.touchPeerSeen(account)
+}
+
+// servePeerConverted 在下游请求协议与强制覆盖 Provider 的协议不同时，走网关协议转换器转发。
+func (s *Server) servePeerConverted(
+	w http.ResponseWriter,
+	r *http.Request,
+	account peerAccount,
+	provider domain.Provider,
+	decision domain.RouteDecision,
+	model string,
+	logModel string,
+	req map[string]any,
+	clientProtocol domain.Protocol,
+	payload []byte,
+) {
+	started := time.Now()
+	r = r.Clone(r.Context())
+	r.Header.Del("Authorization")
+	r.Header.Del("X-Api-Key")
+	w.Header().Set(peerIdentityHeader, s.GatewayID())
+	route := domain.Route{
+		ProviderID:     provider.ID,
+		OutputProtocol: clientProtocol,
+		Enabled:        true,
+	}
+	status, usage, recorded, callErr := s.executeProtocolFlow(w, r, route, decision, model, req, clientProtocol, true)
+	if callErr != nil {
+		errStatus := upstreamErrorStatus(callErr)
+		s.recordPeerRequestLog(r, started, account, provider, logModel, errStatus, usage, payload, []byte(callErr.Error()))
+		if status == 0 {
+			if clientProtocol == domain.ProtocolClaude {
+				writeClaudeError(w, errStatus, "upstream request failed: "+callErr.Error())
+			} else {
+				writeOpenAIError(w, errStatus, "upstream request failed: "+callErr.Error())
+			}
+		}
+		return
+	}
+	s.recordPeerRequestLog(r, started, account, provider, logModel, status, usage, payload, recorded)
 	s.touchPeerSeen(account)
 }
 

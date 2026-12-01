@@ -208,12 +208,13 @@ Key 级（也可存进"方案" `KeyProfile`，切方案一起切），空 = 现�
 | `least_used` | 在飞请求数最少的先用，其次看近 6 分钟实际处理过的 token（**缓存命中不计**） |
 | `quota` | 额度余量多的先用，数据来自额度面板已缓存的快照（Claude / ChatGPT / Cursor / 智谱 / DeepSeek / OpenCode Go），读不到的排在中位，**绝不在请求路径上打上游** |
 | `spread` | **会话分散**：新会话落到「当前挂着的活跃会话数最少」的账号，同数再按在飞/近 6 分钟负载、最后按链路顺序；定下后由会话 pin 钉住，两小时滑动。两个会话两个账号就各占一个，失败照常沿链漂移并改钉到新账号 |
-| `provider_index` | **按行绑定**：客户端模型 `p1`/`p2`/…（以及 `p1[1m]`/`p2[1m]`）固定命中链路第 1/2/… 行，只在那一行发送，不读取也不写入会话粘性（不优先沿用会话之前的 Provider 或模型）；`default`/`default[1m]` 在该模式下分别等价于 `p1`/`p1[1m]`，同样固定命中第 1 行；客户端直接发送具体模型名时，也按请求模型准确映射到匹配的锁定行或目录 Provider，不会被第 1 行的 `ModelOverride` 覆盖。Codex 一键模型目录与 `/models` 接口固定发布 `p1`～`p5`（每行普通/1M 两种，普通项按 Codex 的 272K 窗口，`[1m]` 项按 1M），不按当前备选行数截断；同一 Provider 可重复成多行并各锁不同模型。行号超出当前链路返回 400。`/v1/models`、`/openai/v1/models`、`/anthropic/v1/models` 同时注入 `default`/`default[1m]`、`pN`/`pN[1m]`、Key 固定模型、模型别名键与目标、`fallbackModels` 中各行的固定模型 |
+| `provider_index` | **按行绑定**：客户端模型 `p1`/`p2`/…（以及 `p1[1m]`/`p2[1m]`）固定命中链路第 1/2/… 行，只在那一行发送，不读取也不写入会话粘性（不优先沿用会话之前的 Provider 或模型）；`default`/`default[1m]` 在该模式下分别等价于 `p1`/`p1[1m]`，同样固定命中第 1 行；客户端直接发送具体模型名时，优先映射到匹配的锁定行或目录 Provider；若请求的模型在各行均不可用（或对应行不可用/失败），网关按当前 Key 配置的第 1 行 Provider+Model、第 2 行 Provider+Model、第 3 行……依次辅助转换兜底，并在请求日志记录 `原模型 -> 实际模型`。Codex 一键模型目录与 `/models` 接口固定发布 `p1`～`p5`（每行普通/1M 两种，普通项按 Codex 的 272K 窗口，`[1m]` 项按 1M），不按当前备选行数截断；同一 Provider 可重复成多行并各锁不同模型。行号超出当前链路返回 400。`/v1/models`、`/openai/v1/models`、`/anthropic/v1/models` 同时注入 `default`/`default[1m]`、`pN`/`pN[1m]`、Key 固定模型、模型别名键与目标、`fallbackModels` 中各行的固定模型 |
 
 模型目录注入只影响客户端发现，不会把上游真实目录删掉；上游真实模型仍按原规则列出。
 普通 `gpt-*` 在厂商或上游没有给出更大窗口时按 272K 发布，`gpt-5.5`、`gpt-5.6` 等有明确更大规格的模型仍保留其声明窗口。
 切换调度模式或调整备选链路后再次点击「一键写入本机（Codex CLI + Desktop）」，即便 `config.toml` 本身未变化，也会同步对比并刷新 `lpg-model-catalog.json` 与 `auth.json`。
 同时会自动清除 `config.toml` 中的 `default_subagent_model` / `[agents.<role>].model` 以及 `~/.codex/agents/*.toml` 里硬编码的独立 `model` 覆写（先备份再清理），确保 Codex 所有子 agent 统一继承当前主对话所使用的模型；并将 `[memories]` 的 `extract_model` / `consolidation_model` 统一设为 `default[1m]`（若无 `[memories]` 表则自动补充，保留 `generate_memories` / `use_memories` 等开关），兼容所有调度模式。
+同时会在 `~/.codex/AGENTS.md` 智能维护带版本与调度模式标记的受控区块（`<!-- LPG-CODEX-AGENTS:BEGIN --> ... <!-- LPG-CODEX-AGENTS:END -->`），提示模型调用 `spawn_agent` 时省略 `model`（不要填 `"default"`）以继承主对话模型：支持随调度模式或规则版本原地升级，自动将此前手工添加的旧规则迁移为受控块、识别用户自写的等价规则不重复追加，并在执行「还原为官方 provider」脚本时一并清理该受控块。
 
 非法取值在保存时被拒绝（`normalizeScheduleMode`），不会静默退化成 `order`。
 
@@ -421,7 +422,19 @@ curl -X PATCH https://<网关公网域名>/__providers/<id>/self-register \
 窗口用量从监控的日桶读（`KeyWindowUsage` 只走窗口内的几天，不重建控制台快照）；重启后由
 `usage_daily_buckets` 回填，所以额度不会被一次重启洗白。
 
-## 12. 代码索引
+## 12. 本级管理员明文查看密钥
+
+- `/__state` 及 `GET/POST/PATCH /__providers` 始终对 `apiKeySource` 脱敏（只保留 `apiKeyConfigured: true/false`），不会在公共状态快照或浏览器本地缓存中暴露密钥。
+- 新增仅限**本级管理员**调用的凭据查询接口：
+  - `GET /__providers/credentials`：批量返回本级所有本地 API Key / 自定义连接器 Provider 的 `apiKeySource` 与 `resolvedKey`；
+  - `GET /__providers/{id}/credentials`：返回单个本地 API Key / 自定义连接器 Provider 的明文配置与解析结果。
+- 安全边界：
+  - 普通用户（含自建 Provider 的所有者）及非管理员自定义角色均返回 `403`；
+  - 对端互联 Provider（`authType = "peer"`）、OAuth / 订阅类以及 `self_register` 一律返回 `403`（批量接口也会剔除）；
+  - `/__providers/{id}/auth-preview` 对 `authType = "peer"` 同样返回 `403`。
+- 控制台仅在「输入 Provider」**编辑弹窗**中对本级管理员按需拉取并明文展示本级 API Key（含一键复制；`env:VAR_NAME` 会保留配置源并额外显示当前解析后的明文），Provider 卡片/列表预览保持简洁不展示密钥。
+
+## 13. 代码索引
 
 - 结构与常量：`internal/domain/types.go`
 - 鉴权注入 / 密钥解析：`internal/gateway/server.go`（`applyProviderAuth` / `resolveProviderAuth`）

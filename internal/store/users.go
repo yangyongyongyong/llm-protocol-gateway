@@ -16,7 +16,8 @@ func scanUser(rows *sql.Rows) (domain.User, error) {
 	var enabled int
 	if err := rows.Scan(&user.ID, &user.Username, &user.PasswordHash, &role, &roleID,
 		&user.DisplayName, &user.AvatarURL, &enabled, &user.CreatedAt, &user.LastLoginAt, &user.LastActiveAt,
-		&kind, &user.GatewayID, &user.OwnerUserID); err != nil {
+		&kind, &user.GatewayID, &user.OwnerUserID,
+		&user.PeerOverrideProviderID, &user.PeerOverrideModel, &user.PeerOverrideThinkingDepth); err != nil {
 		return domain.User{}, err
 	}
 	user.Role = domain.UserRole(strings.TrimSpace(role))
@@ -36,7 +37,7 @@ func scanUser(rows *sql.Rows) (domain.User, error) {
 	return user, nil
 }
 
-const userSelectColumns = `id, username, password_hash, role, role_id, display_name, avatar_url, enabled, created_at, last_login_at, last_active_at, kind, gateway_id, owner_user_id`
+const userSelectColumns = `id, username, password_hash, role, role_id, display_name, avatar_url, enabled, created_at, last_login_at, last_active_at, kind, gateway_id, owner_user_id, peer_override_provider_id, peer_override_model, peer_override_thinking_depth`
 
 // ListUsers returns all console users ordered by creation time.
 func (s *Store) ListUsers() ([]domain.User, error) {
@@ -108,11 +109,12 @@ func (s *Store) CreateUser(user domain.User) error {
 		kind = string(domain.UserKindLocal)
 	}
 	_, err := s.db.Exec(`INSERT INTO users
-		(id, username, password_hash, role, role_id, display_name, avatar_url, enabled, created_at, last_login_at, last_active_at, kind, gateway_id, owner_user_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		(id, username, password_hash, role, role_id, display_name, avatar_url, enabled, created_at, last_login_at, last_active_at, kind, gateway_id, owner_user_id, peer_override_provider_id, peer_override_model, peer_override_thinking_depth)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		user.ID, strings.TrimSpace(user.Username), user.PasswordHash, string(user.Role), user.RoleID,
 		strings.TrimSpace(user.DisplayName), strings.TrimSpace(user.AvatarURL), enabled,
-		user.CreatedAt, user.LastLoginAt, user.LastActiveAt, kind, strings.TrimSpace(user.GatewayID), strings.TrimSpace(user.OwnerUserID))
+		user.CreatedAt, user.LastLoginAt, user.LastActiveAt, kind, strings.TrimSpace(user.GatewayID), strings.TrimSpace(user.OwnerUserID),
+		strings.TrimSpace(user.PeerOverrideProviderID), strings.TrimSpace(user.PeerOverrideModel), strings.TrimSpace(user.PeerOverrideThinkingDepth))
 	return err
 }
 
@@ -130,11 +132,13 @@ func (s *Store) UpdateUser(user domain.User) error {
 	}
 	_, err := s.db.Exec(`UPDATE users
 		SET username = ?, password_hash = ?, role = ?, role_id = ?, display_name = ?, avatar_url = ?,
-		    enabled = ?, last_login_at = ?, last_active_at = ?, kind = ?, gateway_id = ?, owner_user_id = ?
+		    enabled = ?, last_login_at = ?, last_active_at = ?, kind = ?, gateway_id = ?, owner_user_id = ?,
+		    peer_override_provider_id = ?, peer_override_model = ?, peer_override_thinking_depth = ?
 		WHERE id = ?`,
 		strings.TrimSpace(user.Username), user.PasswordHash, string(user.Role), user.RoleID,
 		strings.TrimSpace(user.DisplayName), strings.TrimSpace(user.AvatarURL), enabled,
-		user.LastLoginAt, user.LastActiveAt, kind, strings.TrimSpace(user.GatewayID), strings.TrimSpace(user.OwnerUserID), user.ID)
+		user.LastLoginAt, user.LastActiveAt, kind, strings.TrimSpace(user.GatewayID), strings.TrimSpace(user.OwnerUserID),
+		strings.TrimSpace(user.PeerOverrideProviderID), strings.TrimSpace(user.PeerOverrideModel), strings.TrimSpace(user.PeerOverrideThinkingDepth), user.ID)
 	return err
 }
 

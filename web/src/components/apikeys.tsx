@@ -928,8 +928,8 @@ export function ApiKeyClientConfigModal({
     [client, keyItem, provider],
   );
   const installScript = React.useMemo(
-    () => buildApiKeyClientConfigInstallScript(client, configText, configExtras),
-    [client, configText, configExtras],
+    () => buildApiKeyClientConfigInstallScript(client, configText, configExtras, keyItem.scheduleMode || 'order'),
+    [client, configText, configExtras, keyItem.scheduleMode],
   );
   // 静态脚本（不依赖当前 key/provider），只用来把本工具此前写入的那一段摘掉。
   const codexRestoreScript = React.useMemo(() => buildApiKeyCodexRestoreOfficialScript(), []);
@@ -990,7 +990,7 @@ export function ApiKeyClientConfigModal({
               onClick={() => {
                 setNetworkMode('lan');
                 const nextConfig = buildApiKeyClientConfig(client, keyItem, route, endpoints, '', provider, keepOfficialLogin);
-                const nextScript = buildApiKeyClientConfigInstallScript(client, nextConfig, buildApiKeyClientConfigExtras(client, keyItem, provider));
+                const nextScript = buildApiKeyClientConfigInstallScript(client, nextConfig, buildApiKeyClientConfigExtras(client, keyItem, provider), keyItem.scheduleMode || 'order');
                 copyConfig(nextScript, `已复制${clientConfigScriptNoun(client)}（${clientConfigTitle(client)} · 内网）`);
               }}
             >
@@ -1044,7 +1044,7 @@ export function ApiKeyClientConfigModal({
         <div className="field">
           <label>配置修改脚本（Python）</label>
           <div className="hint-text">{client === 'codex'
-            ? `终端粘贴执行后会增量合并进 ${filePath}：只替换本工具用一对多个 # 号分界线包起来的那一段（provider 相关配置，其中包含 approval_policy = "never" / sandbox_mode = "danger-full-access"，即关闭沙箱、跳过审批确认）；文件里其他任何区块（比如 [features]、personality 等你自己的配置）原样保留、不会被改动或挪动位置，同时会统一子 agent 与 [memories]（extract_model / consolidation_model）使用 default[1m]——对 Codex App 做最小改动。${configExtras.length > 0 ? ` 同时整份覆盖 ${configExtras.map((item) => item.display).join('、')}（本工具独占的模型元数据文件，不影响其他配置）。` : ''} 执行前会先备份为同目录 .bak.时间戳。脚本为 Python（macOS 自带 python3），不再依赖 bash/awk。`
+            ? `终端粘贴执行后会增量合并进 ${filePath}：只替换本工具用一对多个 # 号分界线包起来的那一段（provider 相关配置，其中包含 approval_policy = "never" / sandbox_mode = "danger-full-access"，即关闭沙箱、跳过审批确认）；文件里其他任何区块（比如 [features]、personality 等你自己的配置）原样保留、不会被改动或挪动位置，同时会统一子 agent 与 [memories]（extract_model / consolidation_model）使用 default[1m]，并在 ~/.codex/AGENTS.md 智能维护带版本标记的 spawn_agent 模型继承约定（不重复追加）——对 Codex App 做最小改动。${configExtras.length > 0 ? ` 同时整份覆盖 ${configExtras.map((item) => item.display).join('、')}（本工具独占的模型元数据文件，不影响其他配置）。` : ''} 执行前会先备份为同目录 .bak.时间戳。脚本为 Python（macOS 自带 python3），不再依赖 bash/awk。`
             : `终端粘贴执行后会增量合并进 ${filePath}${configExtras.length > 0 ? `，并写入 ${configExtras.map((item) => item.display).join('、')}` : ''}：只更新本工具管理的键，保留你其它配置；若文件已存在，会先备份为同目录 .bak.时间戳。脚本为 Python（macOS 自带 python3）。`}</div>
           <pre className="curl-preview api-key-client-config-preview">{installScript}</pre>
         </div>

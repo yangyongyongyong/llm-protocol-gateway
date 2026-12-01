@@ -59,6 +59,12 @@ func TestFinalizeRequestLogModelKeepsAliasAfterFailover(t *testing.T) {
 	if got := finalizeRequestLogModel("", "glm5.2", ""); got != "glm5.2" {
 		t.Fatalf("empty logModel got=%q", got)
 	}
+	if got := finalizeRequestLogModel("gpt-5.6-terra", "gpt-5.6-terra", "gemini-4-hydrogen"); got != "gpt-5.6-terra -> gemini-4-hydrogen" {
+		t.Fatalf("fallback conversion logModel got=%q", got)
+	}
+	if got := finalizeRequestLogModel("m1[1m]", "m1", "m1"); got != "m1" {
+		t.Fatalf("context tag only got=%q, want m1", got)
+	}
 }
 
 func TestResolveModelOverrideAlwaysWins(t *testing.T) {

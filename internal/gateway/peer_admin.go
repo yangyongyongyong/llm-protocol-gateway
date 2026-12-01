@@ -45,6 +45,11 @@ type peerSummary struct {
 	// GrantMode 是 "selected" 或 "all"。all 表示动态可见当前及未来新增的
 	// Provider；GrantedProviderIDs 这时是当前展开结果，仅用于计数与预览。
 	GrantMode string `json:"grantMode"`
+	// OverrideProviderID / OverrideModel / OverrideThinkingDepth 是上游为这个下游
+	// 配置的请求参数强制覆盖；前两个必须成对设置，思考深度可选，均为空表示透传。
+	OverrideProviderID    string `json:"overrideProviderId,omitempty"`
+	OverrideModel         string `json:"overrideModel,omitempty"`
+	OverrideThinkingDepth string `json:"overrideThinkingDepth,omitempty"`
 	// IngressRequests 是最近这段时间它送进来的请求数，用来一眼看出"活跃/挂空"。
 	IngressRequests int64 `json:"ingressRequests"`
 }
@@ -122,15 +127,18 @@ func (s *Server) handleListPeers(w http.ResponseWriter, r *http.Request) {
 			grantMode = peerGrantModeAll
 		}
 		item := peerSummary{
-			UserID:             user.ID,
-			Username:           user.Username,
-			GatewayID:          strings.TrimSpace(user.GatewayID),
-			Name:               strings.TrimSpace(user.DisplayName),
-			Enabled:            user.Enabled,
-			CreatedAt:          user.CreatedAt,
-			OwnerUserID:        strings.TrimSpace(user.OwnerUserID),
-			GrantedProviderIDs: grantedProviderIDs,
-			GrantMode:          grantMode,
+			UserID:                user.ID,
+			Username:              user.Username,
+			GatewayID:             strings.TrimSpace(user.GatewayID),
+			Name:                  strings.TrimSpace(user.DisplayName),
+			Enabled:               user.Enabled,
+			CreatedAt:             user.CreatedAt,
+			OwnerUserID:           strings.TrimSpace(user.OwnerUserID),
+			GrantedProviderIDs:    grantedProviderIDs,
+			GrantMode:             grantMode,
+			OverrideProviderID:    strings.TrimSpace(user.PeerOverrideProviderID),
+			OverrideModel:         strings.TrimSpace(user.PeerOverrideModel),
+			OverrideThinkingDepth: strings.TrimSpace(user.PeerOverrideThinkingDepth),
 		}
 		if owner := usersByID[item.OwnerUserID]; owner.ID != "" {
 			item.OwnerName = firstNonEmpty(owner.DisplayName, owner.Username, owner.ID)
@@ -626,4 +634,82 @@ func (s *Server) peerByID(w http.ResponseWriter, r *http.Request) (domain.User, 
 		return domain.User{}, false
 	}
 	return user, true
+}
+
+type peerOverrideMutation struct {
+	ProviderID    string `json:"providerId"`
+	Model         string `json:"model"`
+	ThinkingDepth string `json:"thinkingDepth"`
+}
+
+// isValidPeerOverrideThinkingDepth 校验下游覆盖允许的思考深度档位（空串表示透传）。
+func isValidPeerOverrideThinkingDepth(depth string) bool {
+	switch depth {
+	case "", "low", "medium", "high", "xhigh", "max":
+		return true
+	default:
+		return false
+	}
+}
+
+// handleSetPeerOverride 设置或清空某个已注册下游网关的强制覆盖参数（Provider + Model 成对，
+// 思考深度可选，默认留空透传）。修改立即对新请求生效，无需下游重新注册。
+func (s *Server) handleSetPeerOverride(w http.ResponseWriter, r *http.Request) {
+	if !s.requirePermission(w, r, domain.PermPeersManage) {
+		return
+	}
+	user, ok := s.peerByID(w, r)
+	if !ok {
+		return
+	}
+	var payload peerOverrideMutation
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid json: "+err.Error())
+		return
+	}
+	providerID := strings.TrimSpace(payload.ProviderID)
+	model := strings.TrimSpace(payload.Model)
+	thinkingDepth := strings.ToLower(strings.TrimSpace(payload.ThinkingDepth))
+
+	if (providerID == "") != (model == "") {
+		writeOpenAIError(w, http.StatusBadRequest, "Provider 与 Model 必须组合选择（要么同时填写，要么同时留空透传）")
+		return
+	}
+	if !isValidPeerOverrideThinkingDepth(thinkingDepth) {
+		writeOpenAIError(w, http.StatusBadRequest, fmt.Sprintf("invalid thinkingDepth %q (expected empty, low, medium, high, xhigh or max)", payload.ThinkingDepth))
+		return
+	}
+	if providerID != "" {
+		provider, err := s.router.ProviderByID(providerID)
+		if err != nil || provider.Deleted || provider.Disabled {
+			writeOpenAIError(w, http.StatusBadRequest, fmt.Sprintf("目标 Provider %q 不存在或已禁用", providerID))
+			return
+		}
+		allowed := s.allowedProviderIDsForPrincipal(s.principalForUserID(user.ID))
+		if !allowed[providerID] {
+			writeOpenAIError(w, http.StatusBadRequest, fmt.Sprintf("目标 Provider %q 尚未授权给该下游，请先在「调授权」中勾选或切换为「全部 Provider」", providerID))
+			return
+		}
+	}
+
+	user.PeerOverrideProviderID = providerID
+	user.PeerOverrideModel = model
+	user.PeerOverrideThinkingDepth = thinkingDepth
+	if err := s.userStore.UpdateUser(user); err != nil {
+		writeOpenAIError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if providerID != "" {
+		s.logs.AddApp("info", "peer override updated", fmt.Sprintf("%s (%s) → %s / %s (thinking=%s)", user.Username, user.GatewayID, providerID, model, firstNonEmpty(thinkingDepth, "passthrough")))
+	} else if thinkingDepth != "" {
+		s.logs.AddApp("info", "peer override updated", fmt.Sprintf("%s (%s) → provider/model=passthrough (thinking=%s)", user.Username, user.GatewayID, thinkingDepth))
+	} else {
+		s.logs.AddApp("info", "peer override cleared", fmt.Sprintf("%s (%s) → passthrough", user.Username, user.GatewayID))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"userId":        user.ID,
+		"providerId":    user.PeerOverrideProviderID,
+		"model":         user.PeerOverrideModel,
+		"thinkingDepth": user.PeerOverrideThinkingDepth,
+	})
 }

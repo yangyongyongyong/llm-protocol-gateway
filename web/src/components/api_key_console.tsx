@@ -1984,6 +1984,7 @@ function ClientTab({
         reasoningEffort: resolveCodexReasoningEffort(keyItem),
         catalogPath: codexCatalogPathForHome(),
         catalog: buildApiKeyCodexModelCatalogJSON(keyItem, primary),
+        scheduleMode: keyItem.scheduleMode || 'order',
         keepOfficialLogin: keyItem.codexKeepOfficialLogin === true,
       });
       if (!outcome.ok) {
@@ -1993,7 +1994,7 @@ function ClientTab({
       onCopy('', '已写入本机 Codex CLI 与 Desktop 配置', 'codex-local');
       const notes = (outcome.result?.notes || []).join('\n');
       const authLine = outcome.result?.authPath ? `\n${outcome.result.authPath}` : '';
-      void alertDialog(`已写入本机 Codex 配置（CLI 与 Desktop 共用）：\n${outcome.result?.configPath || ''}${authLine}${outcome.result?.catalogPath ? `\n${outcome.result.catalogPath}` : ''}${notes ? `\n\n${notes}` : ''}`);
+      void alertDialog(`已写入本机 Codex 配置（CLI 与 Desktop 共用）：\n${outcome.result?.configPath || ''}${authLine}${outcome.result?.catalogPath ? `\n${outcome.result.catalogPath}` : ''}${outcome.result?.agentsPath ? `\n${outcome.result.agentsPath}` : ''}${notes ? `\n\n${notes}` : ''}`);
     } catch (error) {
       void alertDialog(String(error));
     } finally {

@@ -171,3 +171,17 @@ Token、缓存读取 / 写入 Token、已计价成本与计价覆盖率。口径
   转发量冒充父端全量。
 - 列表按今日 Token 倒序时，父端总量未知不会按 0 处理：排序会回退到本机已观测
   的转发量；父端总量已下发时优先使用它，并在快照暂时落后时取两者较大值。
+
+
+## 下游请求参数覆盖（Provider + Model + 思考深度）
+
+父网关可以在「网关互联 → 注册到本机的下游网关」为每个下游点「请求覆盖」，在上游强制改写该下游发来的请求参数（不需下游修改配置或重注册，保存后立即生效）：
+
+- **Provider 与 Model（必须组合选择）**：要么同时选择目标 Provider 与目标 Model，要么同时留空保持默认透传。强制覆盖时，父网关会忽略下游建议的 `providerId` 与请求体里的 `model`，目标 Provider 仍必须在当前已授权集合内；若下游请求协议与目标 Provider 原生协议不一致，父网关会自动走内置协议转换器转发。
+- **思考深度（可选，默认透传）**：支持 `low` / `medium` / `high` / `xhigh` / `max`，留空时完全透传下游原请求里的 `reasoning` / `thinking` 参数；设定后既可与 `Provider + Model` 一起生效，也可在保持 `Provider + Model` 透传的前提下单独覆盖思考深度。
+- 接口：`PATCH /__peers/{id}/override`（`providerId`、`model`、`thinkingDepth`），`GET /__peers` 同步返回 `overrideProviderId`、`overrideModel`、`overrideThinkingDepth`。
+
+## 上游密钥隔离边界（下游管理员不可见）
+
+- 上游 `/__peer/providers` 等互联接口只下发安全卡片快照与模型清单，绝不下发任何上游 Provider 的 `apiKeySource` 或 OAuth 凭据。
+- 下游网关同步生成的 `authType = "peer"` 成员 Provider，其凭据端点 `GET /__providers/{id}/credentials`、`GET /__providers/{id}/auth-preview` 及批量凭据接口 `GET /__providers/credentials` 均对 `peer` 类型强制拒绝或排除；**即使下游登录身份为本级管理员，也无法查看或获取上游 Provider 的密钥**。

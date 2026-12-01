@@ -668,6 +668,14 @@ export type CustomProvider = {
   updatedAt?: string;
 };
 
+/** 仅本级管理员按需拉取的本地 API Key 明文凭据（不入 state 与本地缓存）。 */
+export interface ProviderCredential {
+  providerId: string;
+  configured: boolean;
+  apiKeySource: string;
+  resolvedKey: string;
+}
+
 export type Provider = {
   id: string;
   name: string;
@@ -923,6 +931,10 @@ export type PeerGateway = {
   lastGrantedByUserId?: string;
   lastGrantedByName?: string;
   lastGrantedAt?: string;
+  /** 下游请求强制覆盖（Provider + Model 必须成对；thinkingDepth 可选，空=透传）。 */
+  overrideProviderId?: string;
+  overrideModel?: string;
+  overrideThinkingDepth?: string;
 };
 
 /** 「把下游归属给谁」的可选本地用户。 */

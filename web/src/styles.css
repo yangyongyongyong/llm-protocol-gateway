@@ -7970,8 +7970,18 @@ html[data-theme="dark"] .quota-next { background: var(--surface-strong); }
    会在 1/4 时长里就冲过真实行高（34px 左右），看起来还是"突然顶出来"。
    目标值取 44px 略大于行高，保证不被裁切的同时整段时长都看得见位移。 */
 @keyframes tlog-row-expand {
-  from { max-height: 0; }
-  to { max-height: 44px; }
+  from {
+    max-height: 0;
+    padding-top: 0;
+    padding-bottom: 0;
+    border-bottom-width: 0;
+  }
+  to {
+    max-height: 48px;
+    padding-top: 5px;
+    padding-bottom: 5px;
+    border-bottom-width: 1px;
+  }
 }
 @keyframes tlog-row-enter {
   from { opacity: 0; transform: translateY(-8px); }

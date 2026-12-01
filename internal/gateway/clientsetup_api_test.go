@@ -156,3 +156,28 @@ func TestSetupClientsWritesBothClientsForLocalAdmin(t *testing.T) {
 		t.Fatalf("want a profile and _meta.json, got %v", entries)
 	}
 }
+
+func TestSetupClientsCodexSyncsAgentsMDScheduleMode(t *testing.T) {
+	server := newSetupServer(t)
+	home, err := clidesktop.Home()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"client":"codex","baseUrl":"http://127.0.0.1:18093/openai/v1","token":"sk-gw-test","codexProviderId":"key1","codexScheduleMode":"provider_index"}`
+	request := asAdmin(server, httptest.NewRequest(http.MethodPost, "/__clients/setup", strings.NewReader(body)))
+	request.RemoteAddr = "127.0.0.1:5555"
+	request.Host = "127.0.0.1:18093"
+	recorder := httptest.NewRecorder()
+	server.handleSetupClients(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	raw, err := os.ReadFile(filepath.Join(home, ".codex", "AGENTS.md"))
+	if err != nil {
+		t.Fatalf("read AGENTS.md: %v", err)
+	}
+	if !strings.Contains(string(raw), "schedule-mode: provider_index") {
+		t.Fatalf("AGENTS.md 未按 codexScheduleMode 生成对应规则:\n%s", raw)
+	}
+}

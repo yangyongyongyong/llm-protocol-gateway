@@ -400,6 +400,10 @@ func (s *Store) migrate() error {
 		{"gateway_id", "TEXT NOT NULL DEFAULT ''"},
 		// owner_user_id 只用于 peer 行：下游网关归属的真实用户。空表示未归属。
 		{"owner_user_id", "TEXT NOT NULL DEFAULT ''"},
+		// 下游网关强制覆盖参数（仅 kind=peer 使用；留空表示默认透传）。
+		{"peer_override_provider_id", "TEXT NOT NULL DEFAULT ''"},
+		{"peer_override_model", "TEXT NOT NULL DEFAULT ''"},
+		{"peer_override_thinking_depth", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := addColumnIfMissing(tx, "users", column.name, column.definition); err != nil {
 			return fmt.Errorf("migrate users: %w", err)

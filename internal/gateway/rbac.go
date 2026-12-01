@@ -260,6 +260,8 @@ func routePermission(method, path string) *domain.Permission {
 		}
 	case "/__providers/import", "/__providers/export":
 		return perm(domain.PermProvidersCreate)
+	case "/__providers/credentials":
+		return perm(domain.PermProvidersSecret)
 	case "/__routes":
 		return perm(domain.PermRoutesWrite)
 	case "/__connectors/lab":
@@ -366,6 +368,7 @@ func providerRoutePermission(method, path string) *domain.Permission {
 		{"/concurrency", domain.PermProvidersToggle},
 		{"/restore", domain.PermProvidersDelete},
 		{"/purge", domain.PermProvidersDelete},
+		{"/credentials", domain.PermProvidersSecret},
 		{"/auth-preview", domain.PermProvidersSecret},
 		{"/chat-test", domain.PermProvidersTest},
 		{"/script/start", domain.PermProvidersTest},

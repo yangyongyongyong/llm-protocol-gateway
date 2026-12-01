@@ -181,7 +181,50 @@ func (s *Server) handlePeerChatCompletions(w http.ResponseWriter, r *http.Reques
 	s.forwardPeerRequest(w, r, account, strings.TrimSpace(payload.ProviderID), domain.Protocol(strings.TrimSpace(payload.Protocol)), model, payload.Payload)
 }
 
-// forwardPeerRequest 在授权集内挑一个 provider 并把请求打过去。
+// applyPeerRequestOverrides 按上游管理员配置的覆盖规则改写下游请求 JSON 中的 model
+// 与思考深度；未配置任何覆盖时原样返回 payload，保证零损耗透传。
+func applyPeerRequestOverrides(r *http.Request, payload []byte, protocol domain.Protocol, overrideModel, overrideDepth string) (*http.Request, []byte, map[string]any, error) {
+	if overrideModel == "" && overrideDepth == "" {
+		return r, payload, nil, nil
+	}
+	var req map[string]any
+	if err := json.Unmarshal(payload, &req); err != nil {
+		return r, payload, nil, err
+	}
+	effectiveModel := overrideModel
+	if effectiveModel == "" {
+		effectiveModel, _ = req["model"].(string)
+		effectiveModel = strings.TrimSpace(effectiveModel)
+	} else {
+		req["model"] = overrideModel
+	}
+	if overrideDepth != "" {
+		switch protocol {
+		case domain.ProtocolOpenAIChat:
+			req["reasoning_effort"] = overrideDepth
+			r = withReasoningEffort(r, overrideDepth)
+		case domain.ProtocolOpenAIResponses:
+			req["reasoning"] = map[string]any{"effort": overrideDepth}
+			r = withReasoningEffort(r, overrideDepth)
+		case domain.ProtocolClaude:
+			if applyClaudeEffort(req, effectiveModel, overrideDepth) {
+				r = withReasoningEffort(r, fitModelEffort(overrideDepth, effectiveModel))
+			} else {
+				r = withReasoningEffort(r, overrideDepth)
+			}
+		default:
+			req["reasoning_effort"] = overrideDepth
+			r = withReasoningEffort(r, overrideDepth)
+		}
+	}
+	updated, err := json.Marshal(req)
+	if err != nil {
+		return r, payload, nil, err
+	}
+	return r, updated, req, nil
+}
+
+// forwardPeerRequest 在授权集内挑一个 provider（或套用上游对下游的覆盖参数）并把请求打过去。
 func (s *Server) forwardPeerRequest(w http.ResponseWriter, r *http.Request, account peerAccount, requestedProviderID string, protocol domain.Protocol, model string, payload []byte) {
 	p := s.principalForUserID(account.User.ID)
 	allowed := s.allowedProviderIDsForPrincipal(p)
@@ -191,6 +234,52 @@ func (s *Server) forwardPeerRequest(w http.ResponseWriter, r *http.Request, acco
 		writeOpenAIError(w, http.StatusForbidden, "no providers are granted to this peer gateway")
 		return
 	}
+
+	overrideProviderID := strings.TrimSpace(account.User.PeerOverrideProviderID)
+	overrideModel := strings.TrimSpace(account.User.PeerOverrideModel)
+	overrideDepth := strings.TrimSpace(account.User.PeerOverrideThinkingDepth)
+	r = withIngressPeer(r, account.gatewayIDValue())
+
+	// 若管理员为该下游配置了 Provider + Model 组合覆盖，强制走指定 Provider 与模型；
+	// 当下游请求协议与目标 Provider 原生协议不一致时，复用网关内置协议转换器转发。
+	if overrideProviderID != "" && overrideModel != "" {
+		if !allowed[overrideProviderID] {
+			writeOpenAIError(w, http.StatusForbidden, fmt.Sprintf("configured override provider %q is not granted to this peer gateway", overrideProviderID))
+			return
+		}
+		provider, err := s.router.ProviderByID(overrideProviderID)
+		if err != nil || provider.Deleted || provider.Disabled {
+			writeOpenAIError(w, http.StatusServiceUnavailable, fmt.Sprintf("configured override provider %q is disabled or unavailable", overrideProviderID))
+			return
+		}
+		effectiveProtocol := protocol
+		if effectiveProtocol == "" {
+			effectiveProtocol = provider.Protocol
+		}
+		var reqMap map[string]any
+		var overrideErr error
+		r, payload, reqMap, overrideErr = applyPeerRequestOverrides(r, payload, effectiveProtocol, overrideModel, overrideDepth)
+		if overrideErr != nil {
+			writeOpenAIError(w, http.StatusBadRequest, "failed to apply peer request override: "+overrideErr.Error())
+			return
+		}
+		logModel := finalizeRequestLogModel(model, model, overrideModel)
+		if protocol == "" || providerSupportsProtocol(provider, protocol) {
+			decision := peerDecisionFor(provider, protocol)
+			s.servePeerProtocolWithLogModel(w, r, account, decision, overrideModel, logModel, payload)
+			return
+		}
+		decision := domain.RouteDecision{
+			ProviderID:      provider.ID,
+			InputProtocol:   provider.Protocol,
+			OutputProtocol:  protocol,
+			Action:          "convert",
+			ConversionLabel: fmt.Sprintf("%s -> %s", protocol.DisplayName(), provider.Protocol.DisplayName()),
+		}
+		s.servePeerConverted(w, r, account, provider, decision, overrideModel, logModel, reqMap, protocol, payload)
+		return
+	}
+
 	decision, ok := s.selectPeerProvider(allowed, requestedProviderID, protocol, model)
 	if !ok {
 		// 把三个条件都写进错误里：下游据此能分清"模型不认""协议不匹配"和
@@ -199,14 +288,25 @@ func (s *Server) forwardPeerRequest(w http.ResponseWriter, r *http.Request, acco
 			"no granted provider can serve this request (model=%q protocol=%q)", model, string(protocol)))
 		return
 	}
+	if overrideDepth != "" {
+		effectiveProtocol := protocol
+		if effectiveProtocol == "" {
+			effectiveProtocol = decision.InputProtocol
+		}
+		var overrideErr error
+		r, payload, _, overrideErr = applyPeerRequestOverrides(r, payload, effectiveProtocol, "", overrideDepth)
+		if overrideErr != nil {
+			writeOpenAIError(w, http.StatusBadRequest, "failed to apply peer thinking depth override: "+overrideErr.Error())
+			return
+		}
+	}
 	// 这一段把下游请求接到和本地请求完全相同的执行路径上：
 	// servePeerProtocol 负责凭据、协议头、响应中继和用量统计，于是上游的
 	// 日志/用量里天然就有这条记录，不需要另写一套统计。
 	//
 	// 只标 Ingress，不标 Egress：父网关把请求发给了自己名下的真实 provider，
 	// 不是发给另一个对端网关。链路上"再往下一跳"是 P2 的下游侧才有的形态。
-	r = withIngressPeer(r, account.gatewayIDValue())
-	s.servePeerProtocol(w, r, account, decision, model, payload)
+	s.servePeerProtocolWithLogModel(w, r, account, decision, model, model, payload)
 }
 
 // peerRequestBodyLimit 是透传请求体的上限。比普通模型请求宽松一档：透传的是

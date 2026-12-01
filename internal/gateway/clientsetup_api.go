@@ -41,6 +41,7 @@ func (s *Server) handleSetupClients(w http.ResponseWriter, r *http.Request) {
 		CodexEffort       string `json:"codexEffort"`
 		CodexCatalogPath  string `json:"codexCatalogPath"`
 		CodexCatalog      string `json:"codexCatalog"`
+		CodexScheduleMode string `json:"codexScheduleMode"`
 		// CodexKeepOfficialLogin=true 时不动 auth.json，保住本机原有的 ChatGPT 登录。
 		CodexKeepOfficialLogin bool `json:"codexKeepOfficialLogin"`
 	}
@@ -62,6 +63,7 @@ func (s *Server) handleSetupClients(w http.ResponseWriter, r *http.Request) {
 			ReasoningEffort:   strings.TrimSpace(input.CodexEffort),
 			ModelCatalogPath:  strings.TrimSpace(input.CodexCatalogPath),
 			ModelCatalog:      input.CodexCatalog,
+			ScheduleMode:      strings.TrimSpace(input.CodexScheduleMode),
 			KeepOfficialLogin: input.CodexKeepOfficialLogin,
 		})
 		payload := map[string]any{"ok": err == nil, "result": res}

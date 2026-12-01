@@ -49,6 +49,11 @@ import {
     chatTestVerdictFromBody,
     routeTestResultFromBody,
     clearUICache,
+    computeStableLogsRowHeight,
+    diffFreshLogRows,
+    FreshLogEntryState,
+    mergeFreshLogAnimations,
+    pruneExpiredFreshLogAnimations,
     clientGatewayRoot,
     composeCustomDomain,
     copyToClipboard,
@@ -180,7 +185,7 @@ import {groupProvidersByBrand, providerKeySelectOptions, providerSelectOptions} 
 import {ChatTestDialog, type ChatTestTab} from './components/chat_test';
 import {QuotaKeeperPanel} from './components/quota_keeper';
 import {ReplayPanel, ScheduleTracePanel, trafficLogRowKey, TrafficLogTable} from './components/traffic_log';
-import {IconSelect} from './components/selects';
+import {IconSelect, SearchableModelSelect} from './components/selects';
 import {ProviderCatalogDialog} from './components/provider_catalog';
 import {ProviderGroupsDialog} from './components/provider_groups';
 import {ModelContextCell, ModelContextDialog} from './components/model_context';
@@ -203,6 +208,7 @@ import {
     NavItemID,
     Protocol,
     Provider,
+    ProviderCredential,
     ProviderAuthPreview,
     ProviderAuthType,
     ProviderCacheTestResult,
@@ -415,7 +421,7 @@ function App() {
   const [logsLoading, setLogsLoading] = useState(false);
   const [logsFetchedOnce, setLogsFetchedOnce] = useState(false);
   // 刚落表的新行：给它们挂进场动画，动画放完就清空，避免后续重渲染再演一遍。
-  const [logsFreshKeys, setLogsFreshKeys] = useState<Set<string>>(() => new Set());
+  const [logsFreshAnimations, setLogsFreshAnimations] = useState<Record<string, FreshLogEntryState>>({});
   // 「调度决策」面板默认收起（它只是日志表的辅助说明，不值得常驻几十像素）。
   const [decisionPanelOpen, setDecisionPanelOpen] = useState<boolean>(() => readStoredDecisionPanelOpen());
   const [logsStatusFilter, setLogsStatusFilter] = useState<'all' | '2xx' | '499' | '4xx' | '5xx'>('all');
@@ -446,6 +452,7 @@ function App() {
   const logsItemsRef = useRef<LogEntry[]>([]);
   const logsAnchorRef = useRef<{ key: string; top: number } | null>(null);
   const logsFreshTimerRef = useRef(0);
+  const logsPollInFlightRef = useRef(false);
   const logsTotalRef = useRef(0);
   // 「跟随今天」：默认/点「今天」/点选当日时为 true。跨午夜后侧边栏再进本页会滚到新的今天，
   // 不必整页刷新。用户选了历史单日、多日区间或清除日期后为 false，不再自动改日期。
@@ -691,6 +698,9 @@ function App() {
   const [providerGroupFilter, setProviderGroupFilter] = useState('all');
   const [batchProviderGroupID, setBatchProviderGroupID] = useState('');
   const [editingProviderID, setEditingProviderID] = useState('');
+  const [editingProviderCredential, setEditingProviderCredential] = useState<{ loading: boolean; error: string; data: ProviderCredential | null }>({ loading: false, error: '', data: null });
+  const editingProviderKeyTouchedRef = useRef(false);
+  const editingProviderModalSeqRef = useRef(0);
   const [customProviderModalOpen, setCustomProviderModalOpen] = useState(false);
   const [routeModalOpen, setRouteModalOpen] = useState(false);
   const [editingRouteID, setEditingRouteID] = useState('');
@@ -1607,6 +1617,8 @@ function App() {
 
   // 具备某项权限：本地直连（无鉴权）与管理员都按放行处理。
   const canDo = (key: string) => !authStatus?.requireAuth || can(permissions, key);
+  // 只有本级管理员（含本地免登录态）且具备 providers.secret 权限时，才允许拉取并明文展示本级 Provider 的 API Key。
+  const canViewLocalProviderSecrets = Boolean(isAdminUser && canDo('providers.secret'));
 
   const apiKeyFiltersProps = useMemo(() => ({
     keyword: apiKeyKeyword,
@@ -1896,12 +1908,12 @@ function App() {
         retry = window.setTimeout(measure, 400);
         return;
       }
-      // 只量已经落定的行：新行进场时 max-height 从 0 撑到 44px，动画途中量第一行
-      // 会读到几像素，页容量被算成 55 → setState → 整表重取，新行连同动画一起被
-      // 替换掉，下一次轮询再循环一遍。表里全是动画中的行就这轮不量。
-      const rowSample = host.querySelector('.tlog-row:not(.is-new)');
-      if (!rowSample) return;
-      const rowHeight = rowSample.getBoundingClientRect().height;
+      // 有新行还在进场动画时跳过重测，避免高度波动把正在进场的行整表替换掉。
+      if (host.querySelector('.tlog-row.is-new')) return;
+      const rowHeights = [...host.querySelectorAll<HTMLElement>('.tlog-row:not(.is-new)')]
+        .map((el) => el.getBoundingClientRect().height);
+      const rowHeight = computeStableLogsRowHeight(rowHeights);
+      if (rowHeight <= 0) return;
       const headHeight = head?.getBoundingClientRect().height || 0;
       // clientHeight 已经扣掉横向滚动条；表头也在这个滚动容器里，要减掉。
       const avail = scroller.clientHeight - headHeight;
@@ -2319,6 +2331,10 @@ function App() {
     // 已离开第 1 页时，静默轮询连 gen 都不要递增，否则会把正在进行的翻页请求判成过期而丢弃。
     if (opts?.silent && targetPage === 1 && logsPageRef.current !== 1) return;
     const fetchGen = ++logsFetchGenRef.current;
+    if (!opts?.silent) {
+      window.clearTimeout(logsFreshTimerRef.current);
+      setLogsFreshAnimations({});
+    }
     // 维护分页快照：回到第 1 页清空；首次离开第 1 页时用当前列表最新一条冻结 time+id。
     if (targetPage <= 1) {
       logsSnapshotBeforeIdRef.current = 0;
@@ -2383,8 +2399,20 @@ function App() {
    * 新行从上方进来而视线不动。整表替换曾把每一行都往下顶一格，
    * layout-shift 里能量到整表位移，读日志的人看到的就是「频繁闪动」。
    */
+  useEffect(() => {
+    window.clearTimeout(logsFreshTimerRef.current);
+    const expirations = Object.values(logsFreshAnimations).map((item) => item.expiresAt);
+    if (expirations.length === 0) return;
+    const nextDelay = Math.max(50, Math.min(...expirations) - Date.now() + 20);
+    logsFreshTimerRef.current = window.setTimeout(() => {
+      setLogsFreshAnimations((current) => pruneExpiredFreshLogAnimations(current, Date.now()));
+    }, nextDelay);
+    return () => window.clearTimeout(logsFreshTimerRef.current);
+  }, [logsFreshAnimations]);
+
   async function pollNewLogs(fromOverride?: string, toOverride?: string) {
-    if (logsPageRef.current !== 1) return;
+    if (logsPageRef.current !== 1 || logsPollInFlightRef.current) return;
+    logsPollInFlightRef.current = true;
     const gen = logsFetchGenRef.current;
     const params = buildLogsQueryParams(1, false, fromOverride, toOverride);
     // 多要一些：页面矮时一屏只有 5~10 行，一次来了几条也能全部接住。
@@ -2402,12 +2430,9 @@ function App() {
         if (items.length > 0) void refreshLogs(1, fromOverride, toOverride, { silent: true });
         return;
       }
-      // 新行 = 排在「当前表头那一行」之前的那些。不能用「不在表里」判断：
-      // 多要的窗口（25 行 > 一屏）会带出当前页之外的老行，那些不能插到表头。
-      const topKey = trafficLogRowKey(current[0]);
-      const cut = items.findIndex((item) => trafficLogRowKey(item) === topKey);
-      const fresh = cut === 0 ? [] : (cut > 0 ? items.slice(0, cut) : items);
-      if (fresh.length === 0) {
+      // 先严格去重计算真正未入表的新行：避免并发轮询或重复响应触发无意义的动画重播。
+      const extra = diffFreshLogRows(current, items, trafficLogRowKey);
+      if (extra.length === 0) {
         if (total !== logsTotalRef.current) {
           logsTotalRef.current = total;
           setLogsTotal(total);
@@ -2427,29 +2452,26 @@ function App() {
       }
       logsTotalRef.current = total;
       setLogsTotal(total);
-      // 新行挂上进场动画，跑完再清空，之后的重渲染不会再演一遍。
-      // 时长要对齐 CSS 里最长那条（错峰延迟 220ms + 强调色 1.6s），提前摘类会把尾巴切掉。
+      // 仅对真正新入表的行增量合并动画，保留仍在播动画的老一批行不被打断。
       // 往下翻着看时不开动画：行高从 0 撑开会先让锚点行抖一下再归位。
       if (!scrolledAway) {
-        setLogsFreshKeys(new Set(fresh.map(trafficLogRowKey)));
-        window.clearTimeout(logsFreshTimerRef.current);
-        logsFreshTimerRef.current = window.setTimeout(() => {
-          setLogsFreshKeys((current) => (current.size === 0 ? current : new Set()));
-        }, 2000);
+        const extraKeys = extra.map(trafficLogRowKey);
+        setLogsFreshAnimations((prev) => mergeFreshLogAnimations(prev, extraKeys, Date.now(), 2000));
       }
-      // 函数式更新兜住并发：两次轮询同时在途时，后到的那次不会把同一行插两遍。
       setLogs((prev) => {
         const seen = new Set(prev.map(trafficLogRowKey));
-        const extra = fresh.filter((item) => !seen.has(trafficLogRowKey(item)));
-        if (extra.length === 0) {
+        const unseen = extra.filter((item) => !seen.has(trafficLogRowKey(item)));
+        if (unseen.length === 0) {
           logsAnchorRef.current = null;
           return prev;
         }
-        return [...extra, ...prev].slice(0, pageSizeRef.current);
+        return [...unseen, ...prev].slice(0, pageSizeRef.current);
       });
       setDataFetchedAt(new Date());
     } catch {
       /* 轮询失败保持现状，不打扰用户 */
+    } finally {
+      logsPollInFlightRef.current = false;
     }
   }
 
@@ -3293,7 +3315,7 @@ function App() {
     setCacheTestResult(null);
     setThinkingTestResult(null);
     setChatTestOpen(true);
-    if (provider.authType === 'claude_oauth' || provider.authType === 'cursor_oauth' || provider.authType === 'chatgpt_oauth' || isQoderConnectKind(provider.authType)) return;
+    if (provider.authType === 'peer' || provider.authType === 'claude_oauth' || provider.authType === 'cursor_oauth' || provider.authType === 'chatgpt_oauth' || isQoderConnectKind(provider.authType)) return;
     void fetch(`${API_BASE}/__providers/${encodeURIComponent(provider.id)}/auth-preview`)
       .then(async (response) => {
         if (!response.ok) return;
@@ -3587,6 +3609,9 @@ function App() {
     resetQoderPATFlowState();
     resetWorkBuddyOAuthFlowState();
     resetSelfRegistrationState();
+    editingProviderKeyTouchedRef.current = false;
+    editingProviderModalSeqRef.current += 1;
+    setEditingProviderCredential({ loading: false, error: '', data: null });
     setProviderModalOpen(true);
   }
 
@@ -3633,6 +3658,9 @@ function App() {
     resetQoderPATFlowState();
     resetWorkBuddyOAuthFlowState();
     resetSelfRegistrationState();
+    editingProviderKeyTouchedRef.current = false;
+    editingProviderModalSeqRef.current += 1;
+    setEditingProviderCredential({ loading: false, error: '', data: null });
     setProviderModalOpen(true);
   }
 
@@ -3643,12 +3671,15 @@ function App() {
   function openEditProviderModal(provider: Provider) {
     const custom = provider.customProviderId ? state.customProviders.find((item) => item.id === provider.customProviderId) : undefined;
     const legacyScript = !!provider.providerScript && !provider.customProviderId;
+    const resolvedAuthType = resolveProviderAuthType(provider);
+    editingProviderKeyTouchedRef.current = false;
+    const modalSeq = ++editingProviderModalSeqRef.current;
     setEditingProviderID(provider.id);
     setProviderDraft({
       name: provider.name,
       protocol: provider.protocol,
       baseUrl: custom || legacyScript ? (provider.providerScript?.upstreamBaseUrl || '') : provider.baseUrl,
-      // apiKeySource 永远不回传；留空表示“保持已保存的密钥”。
+      // 本级管理员打开编辑弹窗时按需拉取明文；其余情况留空表示“保持已保存的密钥”。
       apiKeySource: '',
       defaultModel: provider.defaultModel || '',
       defaultThinkingDepth: provider.defaultThinkingDepth || '',
@@ -3675,6 +3706,27 @@ function App() {
     resetQoderPATFlowState();
     resetWorkBuddyOAuthFlowState();
     resetSelfRegistrationState();
+    if (canViewLocalProviderSecrets && resolvedAuthType === 'api_key' && provider.authType !== 'peer') {
+      setEditingProviderCredential({ loading: true, error: '', data: null });
+      void fetchWithTimeout(`${API_BASE}/__providers/${encodeURIComponent(provider.id)}/credentials`, { credentials: 'same-origin' })
+        .then(async (response) => {
+          if (!response.ok) throw new Error(await response.text());
+          return await response.json() as ProviderCredential;
+        })
+        .then((credential) => {
+          if (editingProviderModalSeqRef.current !== modalSeq) return;
+          setEditingProviderCredential({ loading: false, error: '', data: credential });
+          if (!editingProviderKeyTouchedRef.current) {
+            setProviderDraft((current) => ({ ...current, apiKeySource: credential.apiKeySource || '' }));
+          }
+        })
+        .catch((error) => {
+          if (editingProviderModalSeqRef.current !== modalSeq) return;
+          setEditingProviderCredential({ loading: false, error: String(error), data: null });
+        });
+    } else {
+      setEditingProviderCredential({ loading: false, error: '', data: null });
+    }
     setProviderModalOpen(true);
   }
 
@@ -3721,6 +3773,9 @@ function App() {
     resetQoderPATFlowState();
     resetWorkBuddyOAuthFlowState();
     resetSelfRegistrationState();
+    editingProviderKeyTouchedRef.current = false;
+    editingProviderModalSeqRef.current += 1;
+    setEditingProviderCredential({ loading: false, error: '', data: null });
     setProviderModalOpen(true);
   }
 
@@ -3903,7 +3958,7 @@ function App() {
         protocol: effectiveProtocol,
         baseUrl: providerDraft.baseUrl,
         apiKeySource: providerDraft.apiKeySource,
-        defaultModel: customProviderMode ? '' : providerDraft.defaultModel,
+        defaultModel: providerDraft.defaultModel.trim(),
         defaultThinkingDepth: providerDraft.defaultThinkingDepth,
         authHeader: effectiveProtocol === 'claude' ? 'x-api-key' : 'Authorization',
         customProviderId: customProviderMode ? providerDraft.customProviderId : '',
@@ -7595,7 +7650,7 @@ function App() {
                   <>
                     <TrafficLogTable
                       logs={displayedLogs}
-                      freshKeys={logsFreshKeys}
+                      freshDelays={Object.fromEntries(Object.entries(logsFreshAnimations).map(([k, v]) => [k, v.delayMs]))}
                       providers={state.providers || []}
                       routes={state.routes || []}
                       apiKeys={state.apiKeys || []}
@@ -7664,6 +7719,8 @@ function App() {
             <PeersPage
               canView={canDo('peers.view') || canDo('peers.manage')}
               canManage={canDo('peers.manage')}
+              providers={state.providers || []}
+              models={state.models || []}
               endpoints={state.endpoints || []}
               publicAccess={state.publicAccess || defaultPublicAccess}
               webExposed={state.webExposed === true}
@@ -8635,38 +8692,130 @@ function App() {
             {isTraeConnectKind(providerDraft.authType) && (
               <Field fullWidth label="Base URL（默认该站点的模型主机，可在登录后再改）" value={providerDraft.baseUrl} onChange={(value) => setProviderDraft((current) => ({ ...current, baseUrl: value }))} />
             )}
-            {providerDraft.authType === 'api_key' && (
-              <>
-                {providerDraft.customProviderId ? (
-                  <>
-                    <Field fullWidth label="上游 Base URL" hint="只填这个实例对应的私有上游根地址；脚本地址由网关自动生成。" value={providerDraft.baseUrl} onChange={(value) => setProviderDraft((current) => ({ ...current, baseUrl: value }))} />
-                    <Field fullWidth label="上游 API Key" hint={editingProviderID && state.providers.find((item) => item.id === editingProviderID)?.apiKeyConfigured ? '已保存密钥；留空保持不变，填写新值才会替换。' : '通过 UPSTREAM_API_KEY 注入该类型的脚本；不会回显到脚本正文。'} placeholder={editingProviderID && state.providers.find((item) => item.id === editingProviderID)?.apiKeyConfigured ? '已保存；留空保持不变' : ''} value={providerDraft.apiKeySource} onChange={(value) => setProviderDraft((current) => ({ ...current, apiKeySource: value }))} />
-                  </>
-                ) : !providerDraft.scriptMode ? (
-                  <>
-                    <Field fullWidth label="Base URL" value={providerDraft.baseUrl} onChange={(value) => setProviderDraft((current) => ({ ...current, baseUrl: value }))} />
-                    <Field fullWidth label="API Key Source（可选）" hint={editingProviderID && state.providers.find((item) => item.id === editingProviderID)?.apiKeyConfigured ? '已保存密钥；留空保持不变，填写新值才会替换。' : '留空时透传客户端 Authorization；也可直接填 sk-xxx，或填 env:VAR_NAME / literal:sk-xxx。'} placeholder={editingProviderID && state.providers.find((item) => item.id === editingProviderID)?.apiKeyConfigured ? '已保存；留空保持不变' : ''} value={providerDraft.apiKeySource} onChange={(value) => setProviderDraft((current) => ({ ...current, apiKeySource: value }))} />
-                    {/(?:bigmodel\.cn|z\.ai)/i.test(providerDraft.baseUrl) && (
-                      <>
-                        <Field label="智谱组织 ID（团队版填，个人版留空）" value={providerDraft.teamOrganizationId} onChange={(value) => setProviderDraft((current) => ({ ...current, teamOrganizationId: value }))} />
-                        <Field label="智谱项目 ID（团队版填，个人版留空）" value={providerDraft.teamProjectId} onChange={(value) => setProviderDraft((current) => ({ ...current, teamProjectId: value }))} />
-                      </>
-                    )}
-                  </>
-                ) : (
-                  <div className="provider-script-panel">
-                    <div className="hint-text">
-                      这是旧版内联脚本 Provider。脚本正文已改为在「自定义连接器」中统一维护；这里只保留该实例的上游 URL 和 Key。
-                    </div>
-                    <Field fullWidth label="上游 Base URL" value={providerDraft.scriptUpstreamBaseUrl} onChange={(value) => setProviderDraft((current) => ({ ...current, scriptUpstreamBaseUrl: value }))} />
-                    <Field fullWidth label="上游 API Key" hint={editingProviderID && state.providers.find((item) => item.id === editingProviderID)?.apiKeyConfigured ? '已保存密钥；留空保持不变，填写新值才会替换。' : ''} placeholder={editingProviderID && state.providers.find((item) => item.id === editingProviderID)?.apiKeyConfigured ? '已保存；留空保持不变' : ''} value={providerDraft.apiKeySource} onChange={(value) => setProviderDraft((current) => ({ ...current, apiKeySource: value }))} />
-                  </div>
-                )}
-              </>
+            {providerDraft.authType === 'peer' && (
+              <div className="provider-script-panel field field-full">
+                <div className="hint-text">
+                  上游密钥由上游网关托管：下游网关（含本机管理员）无法查看或获取上游 Provider 的真实 API Key。
+                </div>
+              </div>
             )}
-            {/* 兜底模型 / 默认思考深度不在这里配置：日常按需求在「API 密钥」里
-                指定即可。字段本身保留（后端仍用于模型别名兜底、{model} URL 模板
-                填充与控制台各项测试），编辑时原值原样带走，不会被这个表单清空。 */}
+            {providerDraft.authType === 'api_key' && (() => {
+              const editingRecord = editingProviderID ? state.providers.find((item) => item.id === editingProviderID) : undefined;
+              const configured = Boolean(editingRecord?.apiKeyConfigured);
+              const adminRevealing = Boolean(editingProviderID && canViewLocalProviderSecrets);
+              const credData = editingProviderCredential.data;
+              const copyKeyValue = (credData?.resolvedKey || providerDraft.apiKeySource || '').trim();
+              const renderKeyField = (label: string, createHint: string) => {
+                const hint = !editingProviderID
+                  ? createHint
+                  : adminRevealing
+                    ? '本级管理员可见明文：当前已回显保存的配置值，可直接复制或修改（留空保存将保持原密钥不变）。'
+                    : configured
+                      ? '已保存密钥；留空保持不变，填写新值才会替换。'
+                      : createHint;
+                const placeholder = editingProviderID && configured && !adminRevealing
+                  ? '已保存；留空保持不变'
+                  : (adminRevealing && editingProviderCredential.loading ? '正在加载明文密钥…' : '');
+                return (
+                  <div className="field field-full">
+                    <div className="field-label-row">
+                      <label>{label}</label>
+                      <InfoTip text={hint} />
+                    </div>
+                    <div className="field-inline">
+                      <input
+                        value={providerDraft.apiKeySource}
+                        placeholder={placeholder}
+                        onChange={(event) => {
+                          editingProviderKeyTouchedRef.current = true;
+                          setProviderDraft((current) => ({ ...current, apiKeySource: event.target.value }));
+                        }}
+                      />
+                      {copyKeyValue ? (
+                        <CopyButton value={copyKeyValue} label="复制 Key" toastContent="已复制 Provider Key" />
+                      ) : null}
+                    </div>
+                    {adminRevealing && credData?.configured && credData.apiKeySource.startsWith('env:') ? (
+                      <div className="hint-text" style={{ marginTop: 6 }}>
+                        {credData.resolvedKey ? (
+                          <>
+                            {`环境变量 ${credData.apiKeySource} 解析明文：`}
+                            <code style={{ wordBreak: 'break-all', userSelect: 'text' }}>{credData.resolvedKey}</code>
+                          </>
+                        ) : (
+                          `环境变量 ${credData.apiKeySource} 当前未设置或为空。`
+                        )}
+                      </div>
+                    ) : null}
+                    {adminRevealing && credData?.configured && !credData.apiKeySource.startsWith('env:') && credData.resolvedKey && credData.resolvedKey !== providerDraft.apiKeySource ? (
+                      <div className="hint-text" style={{ marginTop: 6 }}>
+                        {'实际发送明文：'}
+                        <code style={{ wordBreak: 'break-all', userSelect: 'text' }}>{credData.resolvedKey}</code>
+                      </div>
+                    ) : null}
+                    {adminRevealing && editingProviderCredential.error ? (
+                      <div className="hint-line error" style={{ marginTop: 6 }}>{`读取已保存密钥失败：${editingProviderCredential.error}`}</div>
+                    ) : null}
+                  </div>
+                );
+              };
+              return (
+                <>
+                  {providerDraft.customProviderId ? (
+                    <>
+                      <Field fullWidth label="上游 Base URL" hint="只填这个实例对应的私有上游根地址；脚本地址由网关自动生成。" value={providerDraft.baseUrl} onChange={(value) => setProviderDraft((current) => ({ ...current, baseUrl: value }))} />
+                      {renderKeyField('上游 API Key', '通过 UPSTREAM_API_KEY 注入该类型的脚本；不会回显到脚本正文。')}
+                    </>
+                  ) : !providerDraft.scriptMode ? (
+                    <>
+                      <Field fullWidth label="Base URL" value={providerDraft.baseUrl} onChange={(value) => setProviderDraft((current) => ({ ...current, baseUrl: value }))} />
+                      {renderKeyField('API Key Source（可选）', '留空时透传客户端 Authorization；也可直接填 sk-xxx，或填 env:VAR_NAME / literal:sk-xxx。')}
+                      {/(?:bigmodel\.cn|z\.ai)/i.test(providerDraft.baseUrl) && (
+                        <>
+                          <Field label="智谱组织 ID（团队版填，个人版留空）" value={providerDraft.teamOrganizationId} onChange={(value) => setProviderDraft((current) => ({ ...current, teamOrganizationId: value }))} />
+                          <Field label="智谱项目 ID（团队版填，个人版留空）" value={providerDraft.teamProjectId} onChange={(value) => setProviderDraft((current) => ({ ...current, teamProjectId: value }))} />
+                        </>
+                      )}
+                    </>
+                  ) : (
+                    <div className="provider-script-panel">
+                      <div className="hint-text">
+                        这是旧版内联脚本 Provider。脚本正文已改为在「自定义连接器」中统一维护；这里只保留该实例的上游 URL 和 Key。
+                      </div>
+                      <Field fullWidth label="上游 Base URL" value={providerDraft.scriptUpstreamBaseUrl} onChange={(value) => setProviderDraft((current) => ({ ...current, scriptUpstreamBaseUrl: value }))} />
+                      {renderKeyField('上游 API Key', '通过 UPSTREAM_API_KEY 注入脚本；留空保持不变。')}
+                    </div>
+                  )}
+                </>
+              );
+            })()}
+            {(() => {
+              const editingModels = editingProviderID
+                ? state.models.filter((item) => item.providerId === editingProviderID)
+                : [];
+              return (
+                <div className="field field-full">
+                  <div className="field-label-row">
+                    <label>默认模型（可选，兜底用）</label>
+                    <InfoTip text="未在 API 密钥行锁定模型且请求模型不在目录中时用于兜底；留空表示不设默认模型。可在「获取模型」后从列表选择，或直接手动输入。" />
+                  </div>
+                  {editingModels.length > 0 ? (
+                    <SearchableModelSelect
+                      value={providerDraft.defaultModel}
+                      models={editingModels}
+                      emptyLabel="（不设默认模型）"
+                      onChange={(value) => setProviderDraft((current) => ({ ...current, defaultModel: value }))}
+                    />
+                  ) : (
+                    <input
+                      value={providerDraft.defaultModel}
+                      placeholder="留空表示不设；也可填写模型 ID（如 gemini-4-hydrogen）"
+                      onChange={(event) => setProviderDraft((current) => ({ ...current, defaultModel: event.target.value }))}
+                    />
+                  )}
+                </div>
+              );
+            })()}
           </div>
           <div className="claude-oauth-panel">
           {editingProviderID && providerDraft.authType === 'api_key' && /(?:bigmodel\.cn|z\.ai)/i.test(providerDraft.baseUrl) && (

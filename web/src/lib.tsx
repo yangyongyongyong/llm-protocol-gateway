@@ -3218,6 +3218,7 @@ export type ClientSetupOutcome = {
     authPath?: string;
     authChanged?: boolean;
     catalogPath?: string;
+    agentsPath?: string;
   };
 };
 
@@ -3251,6 +3252,7 @@ export async function applyCodexClientSetup(options: {
   reasoningEffort?: string;
   catalogPath?: string;
   catalog?: string;
+  scheduleMode?: string;
   keepOfficialLogin?: boolean;
 }): Promise<ClientSetupOutcome> {
   return postClientSetup({
@@ -3263,6 +3265,7 @@ export async function applyCodexClientSetup(options: {
     codexEffort: options.reasoningEffort || '',
     codexCatalogPath: options.catalogPath || '',
     codexCatalog: options.catalog || '',
+    codexScheduleMode: options.scheduleMode || '',
     codexKeepOfficialLogin: options.keepOfficialLogin === true,
   });
 }
@@ -3372,6 +3375,7 @@ def _write_text(path: pathlib.Path, text: str) -> None:
 export function buildApiKeyCodexConfigPatchScript(
   configText: string,
   extraFiles: Array<{ rel: string; display: string; content: string }> = [],
+  scheduleMode = 'order',
 ) {
   const blockB64 = utf8ToBase64(configText.endsWith('\n') ? configText : `${configText}\n`);
   const extrasPy = extraFiles.map((file) => {
@@ -3739,6 +3743,107 @@ export function buildApiKeyCodexConfigPatchScript(
     'if memories_changed:',
     '    print("已将 [memories] 记忆提取/合并模型统一设为 default[1m]")',
     '',
+    `AGENTS_MODE = ${JSON.stringify((scheduleMode || 'order').trim() || 'order')}`,
+    'AGENTS_FILE = codex_dir / "AGENTS.md"',
+    'AGENTS_BEGIN = "<!-- LPG-CODEX-AGENTS:BEGIN -->"',
+    'AGENTS_END = "<!-- LPG-CODEX-AGENTS:END -->"',
+    'AGENTS_BEGIN_RE = re.compile(r"^<!--\\s*LPG-CODEX-AGENTS:BEGIN(?:\\s+[^>]*)?-->$")',
+    'AGENTS_END_RE = re.compile(r"^<!--\\s*LPG-CODEX-AGENTS:END(?:\\s+[^>]*)?-->$")',
+    'def _agents_mode_meta(mode: str):',
+    '    c = (mode or "order").strip().lower() or "order"',
+    '    labels = {"provider_index": "Provider 序号绑定（provider_index）", "order": "顺序容灾（order）", "rotate": "轮询（rotate）", "least_used": "最少使用（least_used）", "quota": "按额度（quota）", "spread": "会话分散（spread）"}',
+    '    return c, labels.get(c, f"动态调度（{c}）")',
+    'def _build_agents_block(mode: str) -> str:',
+    '    mc, ml = _agents_mode_meta(mode)',
+    '    if mc == "provider_index":',
+    '        detail = f"- 当前 API Key 调度模式为「{ml}」：显式传 \"default\" 会固定落到第 1 行（`p1`）而不是主对话模型；仅在用户明确要求跨行指定模型时，从可用模型目录选择 `p1`～`p5` / `pN[1m]` 或具体模型名。"',
+    '    else:',
+    '        detail = f"- 当前 API Key 调度模式为「{ml}」：省略 `model` 会自动继承父对话所选模型；显式传 \"default\" 会退回默认模型配置，仅在用户明确要求子 agent 使用其他模型时从可用模型目录选择。"',
+    '    return "\n".join([AGENTS_BEGIN, f"<!-- lpg-codex-agents-version: 1; schedule-mode: {mc} -->", "## 子 agent 模型继承与路由约定（由 LLM Protocol Gateway 自动维护）", "- 调用 `spawn_agent` 派发子 agent 时，除非用户明确指定切换其他模型，否则**禁止填写 `model` 参数（尤其不要填 \"default\"）**，必须省略 `model` 字段以继承主对话当前使用的模型。", detail, AGENTS_END]) + "\n"',
+    'def _strip_legacy_manual_agents(text: str):',
+    '    lines = text.split("\n")',
+    '    for i, line in enumerate(lines):',
+    '        if line.rstrip("\r").strip() != "模型继承注意（重要）：":',
+    '            continue',
+    '        end = i',
+    '        if i + 1 < len(lines):',
+    '            nxt = lines[i + 1].rstrip("\r").strip()',
+    '            if "spawn_agent" in nxt and "model" in nxt:',
+    '                end = i + 1',
+    '        if end > i:',
+    '            return "\n".join(lines[:i] + lines[end + 1:]), True, i',
+    '    return text, False, -1',
+    'def _has_custom_agents_rule(text: str) -> bool:',
+    '    for raw in text.split("\n"):',
+    '        low = raw.strip().lower()',
+    '        if "spawn_agent" in low and "model" in low and any(k in low for k in ("default", "省略", "禁止", "omit", "do not set")):',
+    '            return True',
+    '    return False',
+    'def _compress_agents_blanks(text: str) -> str:',
+    '    out = []',
+    '    blank = False',
+    '    for line in text.split("\n"):',
+    '        if not line.strip():',
+    '            if blank:',
+    '                continue',
+    '            blank = True',
+    '            out.append("")',
+    '            continue',
+    '        blank = False',
+    '        out.append(line)',
+    '    res = "\n".join(out).rstrip("\n")',
+    '    return (res + "\n") if res else ""',
+    'def sync_codex_agents_md(mode: str):',
+    '    want = _build_agents_block(mode)',
+    '    want_trim = want.rstrip("\n")',
+    '    existing = AGENTS_FILE.read_text(encoding="utf-8") if AGENTS_FILE.exists() else ""',
+    '    if not existing.strip():',
+    '        if AGENTS_FILE.exists():',
+    '            _backup(AGENTS_FILE)',
+    '        _write_text(AGENTS_FILE, want)',
+    '        return "created"',
+    '    lines = existing.split("\n")',
+    '    bi = ei = -1',
+    '    for i, line in enumerate(lines):',
+    '        raw = line.rstrip("\r").strip()',
+    '        if bi < 0 and AGENTS_BEGIN_RE.match(raw):',
+    '            bi = i',
+    '        elif bi >= 0 and AGENTS_END_RE.match(raw):',
+    '            ei = i',
+    '            break',
+    '    if bi >= 0 and ei >= bi:',
+    '        cur = "\n".join(lines[bi:ei + 1])',
+    '        if cur == want_trim:',
+    '            cleaned, had_legacy, _ = _strip_legacy_manual_agents(existing)',
+    '            if not had_legacy:',
+    '                return "unchanged"',
+    '            _backup(AGENTS_FILE)',
+    '            _write_text(AGENTS_FILE, _compress_agents_blanks(cleaned))',
+    '            return "upgraded_legacy"',
+    '        merged = "\n".join(lines[:bi] + want_trim.split("\n") + lines[ei + 1:])',
+    '        merged, _, _ = _strip_legacy_manual_agents(merged)',
+    '        _backup(AGENTS_FILE)',
+    '        _write_text(AGENTS_FILE, merged if merged.endswith("\n") else merged + "\n")',
+    '        return "updated"',
+    '    cleaned, had_legacy, ins = _strip_legacy_manual_agents(existing)',
+    '    if had_legacy:',
+    '        cl = cleaned.split("\n")',
+    '        ins = max(0, min(ins, len(cl)))',
+    '        merged = "\n".join(cl[:ins] + want_trim.split("\n") + cl[ins:])',
+    '        _backup(AGENTS_FILE)',
+    '        _write_text(AGENTS_FILE, _compress_agents_blanks(merged))',
+    '        return "upgraded_legacy"',
+    '    if _has_custom_agents_rule(existing):',
+    '        return "kept_custom"',
+    '    _backup(AGENTS_FILE)',
+    '    _write_text(AGENTS_FILE, existing.rstrip("\r\n") + "\n\n" + want)',
+    '    return "updated"',
+    'agents_status = sync_codex_agents_md(AGENTS_MODE)',
+    'if agents_status in ("created", "upgraded_legacy", "updated"):',
+    '    print(f"已同步子 agent 继承约定（{agents_status}）: ~/.codex/AGENTS.md")',
+    'elif agents_status == "kept_custom":',
+    '    print("检测到 ~/.codex/AGENTS.md 已有自定义 spawn_agent 模型继承规则，已保留未重复追加")',
+    '',
     'for rel, display, payload in EXTRAS:',
     '    path = HOME / rel',
     '    _backup(path)',
@@ -3799,6 +3904,31 @@ export function buildApiKeyCodexRestoreOfficialScript() {
     '_backup(FILE)',
     '_write_text(FILE, strip_provider_block(FILE.read_text(encoding="utf-8")))',
     'print(f"已移除本工具管理的 provider 配置，Codex 将回退到官方 provider（其他设置保持不变）: {FILE}")',
+    'import re',
+    'AGENTS_FILE = pathlib.Path.home() / ".codex" / "AGENTS.md"',
+    'AGENTS_BEGIN_RE = re.compile(r"^<!--\\s*LPG-CODEX-AGENTS:BEGIN(?:\\s+[^>]*)?-->$")',
+    'AGENTS_END_RE = re.compile(r"^<!--\\s*LPG-CODEX-AGENTS:END(?:\\s+[^>]*)?-->$")',
+    'if AGENTS_FILE.exists():',
+    '    orig_agents = AGENTS_FILE.read_text(encoding="utf-8")',
+    '    out_a = []',
+    '    in_a = False',
+    '    removed_a = False',
+    '    for line in orig_agents.split("\n"):',
+    '        raw = line.rstrip("\r").strip()',
+    '        if not in_a and AGENTS_BEGIN_RE.match(raw):',
+    '            in_a = True',
+    '            removed_a = True',
+    '            continue',
+    '        if in_a:',
+    '            if AGENTS_END_RE.match(raw):',
+    '                in_a = False',
+    '            continue',
+    '        out_a.append(line)',
+    '    if removed_a:',
+    '        _backup(AGENTS_FILE)',
+    '        cleaned_a = "\n".join(out_a).strip()',
+    '        _write_text(AGENTS_FILE, (cleaned_a + "\n") if cleaned_a else "")',
+    '        print(f"已移除本工具管理的子 agent 继承约定: {AGENTS_FILE}")',
     'codex = shutil.which("codex")',
     'if codex:',
     '    try:',
@@ -3818,9 +3948,10 @@ export function buildApiKeyClientConfigInstallScript(
   client: 'opencode' | 'codex' | 'claude',
   configText: string,
   extraFiles: Array<{ rel: string; display: string; content: string }> = [],
+  scheduleMode = 'order',
 ) {
   if (client === 'codex') {
-    return buildApiKeyCodexConfigPatchScript(configText, extraFiles);
+    return buildApiKeyCodexConfigPatchScript(configText, extraFiles, scheduleMode);
   }
   // OpenCode / Claude：JSON 键级深合并，只更新本工具管理的键。
   const rel = clientConfigHomeRelativePath(client);
@@ -5093,4 +5224,84 @@ export function buildCostReportGroups(
     .sort((a, b) => compareCostRows(a, b, sortBy));
 
   return { groups, flatRows };
+}
+
+
+export type FreshLogEntryState = {
+  delayMs: number;
+  expiresAt: number;
+};
+
+/**
+ * 计算增量轮询真正需要插到表头的新日志行：只取排在当前表头之前且未在表中的记录。
+ */
+export function diffFreshLogRows(
+  current: LogEntry[],
+  incoming: LogEntry[],
+  rowKeyFn: (log: LogEntry) => string,
+): LogEntry[] {
+  if (incoming.length === 0) return [];
+  if (current.length === 0) return [];
+  const topKey = rowKeyFn(current[0]);
+  const cut = incoming.findIndex((item) => rowKeyFn(item) === topKey);
+  const candidates = cut === 0 ? [] : (cut > 0 ? incoming.slice(0, cut) : incoming);
+  if (candidates.length === 0) return [];
+  const seen = new Set(current.map(rowKeyFn));
+  return candidates.filter((item) => !seen.has(rowKeyFn(item)));
+}
+
+/**
+ * 增量合并新行进场动画状态：保留未到期行的原始 delayMs 与 expiresAt，只为真正新增的行分配延迟，
+ * 避免连续轮询或并发请求把已在播放展开动画的行中途取消或重新折叠。
+ */
+export function mergeFreshLogAnimations(
+  existing: Record<string, FreshLogEntryState>,
+  addedKeys: string[],
+  now: number,
+  ttlMs = 2000,
+): Record<string, FreshLogEntryState> {
+  const next: Record<string, FreshLogEntryState> = {};
+  for (const [key, state] of Object.entries(existing)) {
+    if (state.expiresAt > now) next[key] = state;
+  }
+  addedKeys.forEach((key, index) => {
+    if (!next[key]) {
+      next[key] = {
+        delayMs: Math.min(index * 45, 220),
+        expiresAt: now + ttlMs,
+      };
+    }
+  });
+  return next;
+}
+
+/**
+ * 清理已到期的动画状态；若没有任何条目变化则原样返回同一对象引用，避免无谓重渲染。
+ */
+export function pruneExpiredFreshLogAnimations(
+  existing: Record<string, FreshLogEntryState>,
+  now: number,
+): Record<string, FreshLogEntryState> {
+  let changed = false;
+  for (const state of Object.values(existing)) {
+    if (state.expiresAt <= now) {
+      changed = true;
+      break;
+    }
+  }
+  if (!changed) return existing;
+  const next: Record<string, FreshLogEntryState> = {};
+  for (const [key, state] of Object.entries(existing)) {
+    if (state.expiresAt > now) next[key] = state;
+  }
+  return next;
+}
+
+/**
+ * 从非动画行高度中取中位数作为标准行高，防止首行切换单/双行供应商时带动页容量跳变并整表重拉。
+ */
+export function computeStableLogsRowHeight(heights: number[]): number {
+  const valid = heights.filter((h) => Number.isFinite(h) && h > 0).sort((a, b) => a - b);
+  if (valid.length === 0) return 0;
+  return valid[Math.floor(valid.length / 2)];
 }

@@ -225,3 +225,111 @@ func TestApplyCodexAppendsMemoriesModelsWhenSectionMissing(t *testing.T) {
 		t.Fatalf("缺少 [memories] 时未自动补充 default[1m]: %+v\n%s", parsed.Memories, gotConfig)
 	}
 }
+
+// TestApplyCodexSyncsAgentsMD 验证智能维护 ~/.codex/AGENTS.md：
+//  1. 无文件时新建并写入带版本与调度模式标记的受控区块；
+//  2. 切换调度模式（如 order -> provider_index -> 未来新模式）或旧版本标记时原地升级；
+//  3. 遇到此前手工加的两行「模型继承注意（重要）：」规则时就地迁移为受控区块，不重复；
+//  4. 遇到用户自写的其他 spawn_agent 禁传 model 规则时保留原内容不重复追加；
+//  5. stripCodexAgentsBlock 只摘除受控区块，保留用户规则和 AionUi 区块。
+func TestApplyCodexSyncsAgentsMD(t *testing.T) {
+	// 1) 新建 + 幂等 + 模式升级
+	home := withHome(t)
+	e := codexEndpoint()
+	e.ScheduleMode = "order"
+	res, err := ApplyCodex(e)
+	if err != nil {
+		t.Fatalf("ApplyCodex(order): %v", err)
+	}
+	agentsPath := filepath.Join(home, ".codex", "AGENTS.md")
+	if res.AgentsPath != agentsPath {
+		t.Fatalf("AgentsPath = %q, want %q", res.AgentsPath, agentsPath)
+	}
+	gotOrder := readFile(t, agentsPath)
+	if !strings.Contains(gotOrder, "<!-- lpg-codex-agents-version: 1; schedule-mode: order -->") {
+		t.Fatalf("缺少版本与 order 标记:\n%s", gotOrder)
+	}
+
+	resRepeat, err := ApplyCodex(e)
+	if err != nil {
+		t.Fatalf("repeat ApplyCodex: %v", err)
+	}
+	if !resRepeat.Unchanged {
+		t.Fatalf("重复执行应保持幂等 Unchanged=true，实际 backups=%v notes=%v", resRepeat.Backups, resRepeat.Notes)
+	}
+
+	// 切换调度模式到 provider_index，应原地升级而不是追加第二份
+	e.ScheduleMode = "provider_index"
+	if _, err := ApplyCodex(e); err != nil {
+		t.Fatalf("ApplyCodex(provider_index): %v", err)
+	}
+	gotIndex := readFile(t, agentsPath)
+	if strings.Count(gotIndex, codexAgentsBlockBegin) != 1 {
+		t.Fatalf("切换模式后出现了多份区块:\n%s", gotIndex)
+	}
+	if !strings.Contains(gotIndex, "schedule-mode: provider_index") || !strings.Contains(gotIndex, "p1") {
+		t.Fatalf("未升级为 provider_index 说明:\n%s", gotIndex)
+	}
+
+	// 未知未来调度模式也应正常生成动态描述，不写死报错
+	e.ScheduleMode = "smart_latency"
+	if _, err := ApplyCodex(e); err != nil {
+		t.Fatalf("ApplyCodex(smart_latency): %v", err)
+	}
+	gotFuture := readFile(t, agentsPath)
+	if !strings.Contains(gotFuture, "schedule-mode: smart_latency") || !strings.Contains(gotFuture, "动态调度（smart_latency）") {
+		t.Fatalf("未来新调度模式未动态适配:\n%s", gotFuture)
+	}
+
+	// 2) 迁移此前手工添加的两行规则（不重复追加）
+	home2 := withHome(t)
+	agents2 := filepath.Join(home2, ".codex", "AGENTS.md")
+	_ = os.MkdirAll(filepath.Dir(agents2), 0o755)
+	legacyContent := `- 请用中文回答
+
+派活前先一句话说明派几个、各自负责什么,再开始。
+
+模型继承注意（重要）：
+- 调用 ` + "`spawn_agent`" + ` 派发子 agent 时，除非用户明确指定切换其他模型，否则**禁止填写 ` + "`model`" + ` 参数（尤其不要填 "default"）**，必须省略 ` + "`model`" + ` 字段以继承主对话当前使用的模型；显式传 "default" 在网关序号绑定模式下会被路由到第 1 行模型（` + "`p1`" + `）。
+
+<!-- AIONUI:KNOWLEDGE_POLICY:BEGIN -->
+keep-aionui
+<!-- AIONUI:KNOWLEDGE_POLICY:END -->
+`
+	writeFile(t, agents2, legacyContent)
+	e2 := codexEndpoint()
+	e2.ScheduleMode = "provider_index"
+	if _, err := ApplyCodex(e2); err != nil {
+		t.Fatalf("ApplyCodex(legacy migrate): %v", err)
+	}
+	gotMigrated := readFile(t, agents2)
+	if strings.Contains(gotMigrated, "模型继承注意（重要）：") {
+		t.Fatalf("旧手工两行应被原地升级为受控块，不应残留重复:\n%s", gotMigrated)
+	}
+	if strings.Count(gotMigrated, codexAgentsBlockBegin) != 1 {
+		t.Fatalf("受控块数量应为 1:\n%s", gotMigrated)
+	}
+	if !strings.Contains(gotMigrated, "keep-aionui") || !strings.Contains(gotMigrated, "- 请用中文回答") {
+		t.Fatalf("用户原有规则与 AionUi 块应原样保留:\n%s", gotMigrated)
+	}
+
+	// 还原移除受控块后，AionUi 与用户规则依然完整
+	stripped, removed := stripCodexAgentsBlock(gotMigrated)
+	if !removed || strings.Contains(stripped, codexAgentsBlockBegin) || !strings.Contains(stripped, "keep-aionui") {
+		t.Fatalf("stripCodexAgentsBlock 结果异常 (removed=%v):\n%s", removed, stripped)
+	}
+
+	// 3) 用户自写了其他表述的 spawn_agent 禁传规则时，保留原内容不重复追加
+	home3 := withHome(t)
+	agents3 := filepath.Join(home3, ".codex", "AGENTS.md")
+	_ = os.MkdirAll(filepath.Dir(agents3), 0o755)
+	customContent := "- 自定义：调用 spawn_agent 时禁止设置 model 字段（不要传 default）。\n"
+	writeFile(t, agents3, customContent)
+	if _, err := ApplyCodex(e2); err != nil {
+		t.Fatalf("ApplyCodex(custom rule): %v", err)
+	}
+	gotCustom := readFile(t, agents3)
+	if gotCustom != customContent {
+		t.Fatalf("用户自写等价规则不应被覆写或重复追加:\n%s", gotCustom)
+	}
+}

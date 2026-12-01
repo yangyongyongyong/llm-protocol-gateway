@@ -1288,6 +1288,32 @@ test('Codex 一键修改脚本同步清理 config.toml 与 agents/*.toml 的子 
         assert.ok(!gotCfg.includes('p1[1m]'), gotCfg);
         assert.ok(!gotRole.includes('model = "gpt-5.2"'), gotRole);
         assert.ok(gotRole.includes('model = "inside-multiline"'), gotRole);
+
+        // 验证首次运行在无 AGENTS.md 时自动创建受控区块，切到 provider_index 后原地升级，且还原脚本会清理它
+        const gotAgents1 = readFileSync(join(codexDir, 'AGENTS.md'), 'utf8');
+        assert.ok(gotAgents1.includes('lpg-codex-agents-version: 1; schedule-mode: order'), gotAgents1);
+
+        const scriptIdx = lib.buildApiKeyCodexConfigPatchScript(
+          'model_provider = "key1"\nmodel = "default[1m]"\nmodel_providers.key1 = { name = "key1", base_url = "http://127.0.0.1:18093/openai/v1" }\n',
+          [],
+          'provider_index',
+        );
+        const matchIdx = scriptIdx.match(/<<'PYEOF'\n([\s\S]*?)\nPYEOF/);
+        assert.ok(matchIdx);
+        // 额外塞入旧手工两行，验证升级时不重复保留
+        writeFileSync(join(codexDir, 'AGENTS.md'), gotAgents1 + '\n模型继承注意（重要）：\n- 调用 `spawn_agent` 派发子 agent 时，禁止填写 `model` 参数（尤其不要填 "default"）。\n');
+        execFileSync(pyBin, ['-c', matchIdx[1]], {env: {...process.env, HOME: tmpHome}});
+        const gotAgents2 = readFileSync(join(codexDir, 'AGENTS.md'), 'utf8');
+        assert.ok(gotAgents2.includes('schedule-mode: provider_index'), gotAgents2);
+        assert.ok(!gotAgents2.includes('模型继承注意（重要）：'), gotAgents2);
+        assert.equal(gotAgents2.split('LPG-CODEX-AGENTS:BEGIN').length - 1, 1);
+
+        const restoreScript = lib.buildApiKeyCodexRestoreOfficialScript();
+        const matchRestore = restoreScript.match(/<<'PYEOF'\n([\s\S]*?)\nPYEOF/);
+        assert.ok(matchRestore);
+        execFileSync(pyBin, ['-c', matchRestore[1]], {env: {...process.env, HOME: tmpHome}});
+        const gotAgentsRestored = readFileSync(join(codexDir, 'AGENTS.md'), 'utf8');
+        assert.ok(!gotAgentsRestored.includes('LPG-CODEX-AGENTS:BEGIN'), gotAgentsRestored);
       }
     } finally {
       rmSync(tmpHome, {recursive: true, force: true});
@@ -1317,4 +1343,50 @@ test('页面额度自动刷新开关默认开启并支持关闭与恢复', () =>
   } finally {
     globalThis.window = prevWindow;
   }
+});
+
+
+test('diffFreshLogRows 与 mergeFreshLogAnimations 增量合并不打断已有行动画', () => {
+  const rowKey = (item) => `${item.id}-${item.model}-${item.latencyMs}`;
+  const existingRows = [
+    {id: 10, model: 'm1', latencyMs: 100},
+    {id: 9, model: 'm1', latencyMs: 90},
+  ];
+  const incomingSame = [
+    {id: 10, model: 'm1', latencyMs: 100},
+    {id: 9, model: 'm1', latencyMs: 90},
+    {id: 8, model: 'm1', latencyMs: 1200},
+  ];
+  // 长耗时老请求插在后面时不应被当作新行插入表头
+  assert.deepEqual(lib.diffFreshLogRows(existingRows, incomingSame, rowKey), []);
+
+  const incomingNew = [
+    {id: 12, model: 'm1', latencyMs: 50},
+    {id: 11, model: 'm1', latencyMs: 60},
+    ...existingRows,
+  ];
+  const added = lib.diffFreshLogRows(existingRows, incomingNew, rowKey);
+  assert.deepEqual(added.map((x) => x.id), [12, 11]);
+
+  const t0 = lib.mergeFreshLogAnimations({}, ['11-m1-60'], 1000, 2000);
+  assert.equal(t0['11-m1-60'].delayMs, 0);
+  assert.equal(t0['11-m1-60'].expiresAt, 3000);
+
+  // 500ms 后又来一条 12：原有 11 保留 delayMs=0 与 expiresAt=3000 不被打断
+  const t1 = lib.mergeFreshLogAnimations(t0, ['12-m1-50'], 1500, 2000);
+  assert.equal(t1['11-m1-60'].delayMs, 0);
+  assert.equal(t1['11-m1-60'].expiresAt, 3000);
+  assert.equal(t1['12-m1-50'].delayMs, 0);
+  assert.equal(t1['12-m1-50'].expiresAt, 3500);
+
+  // 到 3100ms 时只清理 11，12 继续保留
+  const t2 = lib.pruneExpiredFreshLogAnimations(t1, 3100);
+  assert.equal(t2['11-m1-60'], undefined);
+  assert.equal(t2['12-m1-50'].expiresAt, 3500);
+});
+
+test('computeStableLogsRowHeight 取中位数不被首行双行供应商带偏', () => {
+  assert.equal(lib.computeStableLogsRowHeight([41, 31, 31, 31, 31]), 31);
+  assert.equal(lib.computeStableLogsRowHeight([31, 41, 41, 41, 41]), 41);
+  assert.equal(lib.computeStableLogsRowHeight([]), 0);
 });

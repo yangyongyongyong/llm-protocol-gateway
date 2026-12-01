@@ -668,6 +668,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /__providers/{id}/self-check/chat", s.handleProviderSelfCheckChat)
 	mux.HandleFunc("POST /__providers/{id}/self-check/conformance", s.handleProviderSelfCheckConformance)
 	mux.HandleFunc("POST /__providers/{id}/conformance", s.handleProviderConformance)
+	mux.HandleFunc("GET /__providers/credentials", s.handleListProviderCredentials)
+	mux.HandleFunc("GET /__providers/{id}/credentials", s.handleGetProviderCredentials)
 	mux.HandleFunc("GET /__providers/{id}/auth-preview", s.handleProviderAuthPreview)
 	mux.HandleFunc("POST /__providers/{id}/chat-test", s.handleProviderChatTest)
 	mux.HandleFunc("POST /__providers/{id}/cache-test", s.handleProviderCacheTest)
@@ -796,6 +798,7 @@ func (s *Server) Handler() http.Handler {
 	// 修改一个已注册下游的授权（按层授权的编辑入口）：注册时的预置授权只是一次
 	// 快照，之后上游随时可以改，立即生效。
 	mux.HandleFunc("PATCH /__peers/{id}/grants", s.handleSetPeerGrants)
+	mux.HandleFunc("PATCH /__peers/{id}/override", s.handleSetPeerOverride)
 	mux.HandleFunc("POST /__peers/{id}/approve", s.handleApprovePeer)
 	// 下游侧：本机注册到上游网关，与上面那组是同一张页面的两半——上半是
 	// "谁连到我"，下半是"我连到谁"。凭据（gwpeer-…）落在 provider 的
@@ -3362,6 +3365,73 @@ func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, result)
 }
 
+// providerCredentialPayload 仅面向本级管理员返回本地 API Key Provider 的明文配置。
+// 对端（peer）与 OAuth / 订阅类 Provider 严禁通过该结构暴露任何密钥或令牌。
+type providerCredentialPayload struct {
+	ProviderID   string `json:"providerId"`
+	Configured   bool   `json:"configured"`
+	APIKeySource string `json:"apiKeySource"`
+	ResolvedKey  string `json:"resolvedKey"`
+}
+
+// isLocalAPIKeyCredentialProvider 判断 Provider 是否属于本级 API Key / 自定义连接器类型。
+func isLocalAPIKeyCredentialProvider(provider domain.Provider) bool {
+	authType := strings.TrimSpace(provider.AuthType)
+	if authType == domain.AuthTypePeer {
+		return false
+	}
+	return authType == "" || authType == domain.AuthTypeAPIKey
+}
+
+// buildProviderCredentialPayload 组装单个本地 Provider 的明文凭据响应。
+func buildProviderCredentialPayload(provider domain.Provider) providerCredentialPayload {
+	source := strings.TrimSpace(provider.APIKeySource)
+	return providerCredentialPayload{
+		ProviderID:   provider.ID,
+		Configured:   source != "",
+		APIKeySource: source,
+		ResolvedKey:  resolveProviderAuth(provider),
+	}
+}
+
+// handleListProviderCredentials 批量返回本级所有本地 API Key Provider 的明文密钥（仅本级管理员）。
+func (s *Server) handleListProviderCredentials(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	providers := s.router.State().Providers
+	credentials := make(map[string]providerCredentialPayload, len(providers))
+	for _, provider := range providers {
+		if provider.Deleted || !isLocalAPIKeyCredentialProvider(provider) {
+			continue
+		}
+		credentials[provider.ID] = buildProviderCredentialPayload(provider)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"credentials": credentials})
+}
+
+// handleGetProviderCredentials 返回指定本地 API Key Provider 的明文密钥（仅本级管理员，拒绝 peer 与 OAuth）。
+func (s *Server) handleGetProviderCredentials(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	provider, err := s.router.ProviderByID(r.PathValue("id"))
+	if err != nil {
+		writeOpenAIError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	if provider.AuthType == domain.AuthTypePeer {
+		writeOpenAIError(w, http.StatusForbidden, "peer provider credentials are managed by the upstream gateway")
+		return
+	}
+	if !isLocalAPIKeyCredentialProvider(provider) {
+		writeOpenAIError(w, http.StatusForbidden, "credentials are only available for local API key providers")
+		return
+	}
+	writeJSON(w, http.StatusOK, buildProviderCredentialPayload(provider))
+}
+
+// handleProviderAuthPreview 返回对话测试 curl 预览使用的鉴权头，对端（peer）Provider 一律拒绝回传。
 func (s *Server) handleProviderAuthPreview(w http.ResponseWriter, r *http.Request) {
 	if !s.requireProviderOwnerForUser(w, r, r.PathValue("id")) {
 		return
@@ -3369,6 +3439,10 @@ func (s *Server) handleProviderAuthPreview(w http.ResponseWriter, r *http.Reques
 	provider, err := s.router.ProviderByID(r.PathValue("id"))
 	if err != nil {
 		writeOpenAIError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	if provider.AuthType == domain.AuthTypePeer {
+		writeOpenAIError(w, http.StatusForbidden, "peer provider credentials are managed by the upstream gateway")
 		return
 	}
 	header := provider.AuthHeader

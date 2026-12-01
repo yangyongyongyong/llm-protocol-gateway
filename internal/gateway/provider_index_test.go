@@ -314,3 +314,124 @@ func TestProviderIndexExplicitModelsBypassSessionPinAndRow1Override(t *testing.T
 		t.Fatalf("desktop hash for row2 catalog model = %q, want m-catalog", resolved)
 	}
 }
+
+// TestProviderIndexUnavailableModelFallsBackInConfiguredOrder 验证当请求的模型不可用时：
+// 1) 依次按当前 Key 配置的第 1 行 Provider+Model、第 2 行 Provider+Model、第 3 行……辅助转换兜底；
+// 2) 请求日志完整记录 "原请求模型 -> 实际转换模型"（例如 gpt-5.6-terra -> m1 / m2 / m3）。
+func TestProviderIndexUnavailableModelFallsBackInConfiguredOrder(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var hits []string
+	failSet := map[string]bool{}
+
+	makeUpstream := func(name string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var payload map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			model, _ := payload["model"].(string)
+			key := name + ":" + model
+			mu.Lock()
+			hits = append(hits, key)
+			shouldFail := failSet[key]
+			mu.Unlock()
+			if shouldFail {
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = w.Write([]byte(`{"error":{"message":"upstream down"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "chatcmpl-fb", "object": "chat.completion",
+				"choices": []any{map[string]any{"index": 0, "finish_reason": "stop", "message": map[string]any{"role": "assistant", "content": key}}},
+				"usage":   map[string]any{"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+			})
+		}))
+	}
+
+	up1 := makeUpstream("prov1")
+	defer up1.Close()
+	up2 := makeUpstream("prov2")
+	defer up2.Close()
+
+	providers := []domain.Provider{
+		{
+			ID: "prov1", Name: "prov1", Protocol: domain.ProtocolOpenAIChat,
+			AuthType: domain.AuthTypeAPIKey, BaseURL: up1.URL + "/v1", APIKeySource: "literal:sk-1",
+			DefaultModel: "stale-default",
+			Models: []domain.Model{
+				{ID: "m1", ProviderID: "prov1", Protocol: domain.ProtocolOpenAIChat},
+				{ID: "m3", ProviderID: "prov1", Protocol: domain.ProtocolOpenAIChat},
+			},
+		},
+		{
+			ID: "prov2", Name: "prov2", Protocol: domain.ProtocolOpenAIChat,
+			AuthType: domain.AuthTypeAPIKey, BaseURL: up2.URL + "/v1", APIKeySource: "literal:sk-2",
+			DefaultModel: "m2",
+			Models: []domain.Model{
+				{ID: "m2", ProviderID: "prov2", Protocol: domain.ProtocolOpenAIChat},
+			},
+		},
+	}
+	route := domain.Route{ID: "r1", Name: "r1", ProviderID: "prov1", OutputProtocol: domain.ProtocolOpenAIChat, Enabled: true}
+	key := domain.APIKey{
+		ID:                  "k-fb",
+		Name:                "fb",
+		Key:                 "sk-gw-fb",
+		RouteID:             route.ID,
+		ModelOverride:       "m1",
+		FallbackProviderIDs: []string{"prov2", "prov1"},
+		FallbackModels:      []string{"m2", "m3"},
+		ScheduleMode:        scheduleModeProviderIndex,
+		Enabled:             true,
+		StreamEnabled:       true,
+	}
+	router := NewRouter(domain.GatewayState{
+		Providers: providers,
+		Routes:    []domain.Route{route},
+		APIKeys:   []domain.APIKey{key},
+	})
+	logs := monitor.NewStore()
+	server := NewServer(router, logs)
+
+	call := func(model string) *httptest.ResponseRecorder {
+		body := `{"model":"` + model + `","stream":false,"messages":[{"role":"user","content":"hi"}]}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer sk-gw-fb")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1) 请求不存在的 gpt-5.6-terra -> 转成第 1 行 prov1 / m1，日志显示 gpt-5.6-terra -> m1
+	if rec := call("gpt-5.6-terra"); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "prov1:m1") {
+		t.Fatalf("step 1 got status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 2) 第 1 行 prov1:m1 不可用 -> 顺延到第 2 行 prov2:m2，日志显示 gpt-5.6-terra -> m2
+	mu.Lock()
+	failSet["prov1:m1"] = true
+	mu.Unlock()
+	if rec := call("gpt-5.6-terra"); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "prov2:m2") {
+		t.Fatalf("step 2 got status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 3) 第 2 行 prov2:m2 也不可用 -> 顺延到第 3 行 prov1:m3，日志显示 gpt-5.6-terra -> m3
+	mu.Lock()
+	failSet["prov2:m2"] = true
+	mu.Unlock()
+	if rec := call("gpt-5.6-terra"); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "prov1:m3") {
+		t.Fatalf("step 3 got status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	items := logs.Query(monitor.RequestLogQuery{Page: 1, PageSize: 10, Status: "all"}).Items
+	if len(items) < 3 {
+		t.Fatalf("expected >= 3 request logs, got %d", len(items))
+	}
+	wantLogs := []string{"gpt-5.6-terra -> m3", "gpt-5.6-terra -> m2", "gpt-5.6-terra -> m1"}
+	for i, want := range wantLogs {
+		if items[i].Model != want {
+			t.Fatalf("log[%d].Model = %q, want %q", i, items[i].Model, want)
+		}
+	}
+}

@@ -401,9 +401,16 @@ func finalizeRequestLogModel(logModel, resolvedModel, effectiveModel string) str
 	}
 	if alias, _, ok := strings.Cut(logModel, " -> "); ok {
 		alias = strings.TrimSpace(alias)
-		if alias != "" && alias != effective {
+		if alias != "" && alias != effective && !strings.EqualFold(stripClaudeContextTag(alias), effective) {
 			return alias + " -> " + effective
 		}
+		return effective
+	}
+	// 客户端直接请求的模型（如 gpt-5.6-terra）若在调度/兜底时被改写成了另一个上游模型
+	// （如 gemini-4-hydrogen 或 deepseek-v4.1-flash-1017），同样记录 "原模型 -> 实际模型"，
+	// 方便从日志一眼看出触发了辅助转换；仅差 [1m]/[2m] 窗口标记不算模型替换。
+	if effective != "" && logModel != effective && !strings.EqualFold(stripClaudeContextTag(logModel), effective) {
+		return logModel + " -> " + effective
 	}
 	return effective
 }

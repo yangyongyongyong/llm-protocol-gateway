@@ -2298,7 +2298,9 @@ func providerSupportsExplicitModel(provider domain.Provider, targetModel string)
 // selectProviderIndexExplicitEntries 在 provider_index 模式下按客户请求的真实模型准确映射链路行：
 //  1. 优先匹配行内锁定模型（ModelOverride 或缺省时的 DefaultModel）恰好等于请求模型的行；
 //  2. 其次匹配 Provider 模型目录或映射表包含该请求模型的行（清空行级 ModelOverride，避免覆盖请求模型）；
-//  3. 再次按链路顺序退回目录为空的透传 Provider，最后按链路顺序兜底（同样不注入其他行的 ModelOverride）。
+//  3. 再次按链路顺序退回目录为空的透传 Provider；
+//  4. 当请求模型不可用（以上均未命中，或主候选运行时不可用/失败）时，严格按当前 Key
+//     配置的第 1 行 Provider + Model、第 2 行 Provider + Model、第 3 行……依次兜底转换。
 //
 // 整个过程绝不参考会话历史模型或会话粘性。
 func (s *Server) selectProviderIndexExplicitEntries(route domain.Route, key domain.APIKey, entries []providerChainEntry, rawRequestModel string) ([]providerChainEntry, string) {
@@ -2312,7 +2314,7 @@ func (s *Server) selectProviderIndexExplicitEntries(route domain.Route, key doma
 	var exactMatches []providerChainEntry
 	var catalogMatches []providerChainEntry
 	var emptyCatalogMatches []providerChainEntry
-	var fallbackMatches []providerChainEntry
+	var configuredFallbacks []providerChainEntry
 	seenCatalog := map[string]bool{}
 	seenEmpty := map[string]bool{}
 	seenFallback := map[string]bool{}
@@ -2341,22 +2343,50 @@ func (s *Server) selectProviderIndexExplicitEntries(route domain.Route, key doma
 			seenEmpty[entry.ProviderID] = true
 			emptyCatalogMatches = append(emptyCatalogMatches, providerChainEntry{ProviderID: entry.ProviderID})
 		}
-		if !seenFallback[entry.ProviderID] {
-			seenFallback[entry.ProviderID] = true
-			fallbackMatches = append(fallbackMatches, providerChainEntry{ProviderID: entry.ProviderID})
+		// 按当前 Key 的行顺序构造辅助转换兜底（第 1 行 Provider+Model、第 2 行、第 3 行……），
+		// 以 (ProviderID, 目标模型) 去重，保留同一 Provider 挂不同模型的多行。
+		fallbackKey := entry.ProviderID + "\x00" + strings.ToLower(locked)
+		if !seenFallback[fallbackKey] {
+			seenFallback[fallbackKey] = true
+			configuredFallbacks = append(configuredFallbacks, providerChainEntry{
+				ProviderID:    entry.ProviderID,
+				ModelOverride: locked,
+			})
 		}
 	}
 
-	if len(exactMatches) > 0 {
-		return exactMatches, target
+	var primary []providerChainEntry
+	switch {
+	case len(exactMatches) > 0:
+		primary = exactMatches
+	case len(catalogMatches) > 0:
+		primary = catalogMatches
+	case len(emptyCatalogMatches) > 0:
+		primary = emptyCatalogMatches
+	default:
+		return configuredFallbacks, target
 	}
-	if len(catalogMatches) > 0 {
-		return catalogMatches, target
+
+	// 若主匹配在运行时遇到不可用/失败，继续按 Key 配置的第 1、2、3 行依次辅助转换兜底。
+	out := make([]providerChainEntry, 0, len(primary)+len(configuredFallbacks))
+	seenOut := make(map[string]bool, len(primary)+len(configuredFallbacks))
+	for _, item := range primary {
+		eff := strings.TrimSpace(item.ModelOverride)
+		if eff == "" {
+			eff = target
+		}
+		seenOut[item.ProviderID+"\x00"+strings.ToLower(eff)] = true
+		out = append(out, item)
 	}
-	if len(emptyCatalogMatches) > 0 {
-		return emptyCatalogMatches, target
+	for _, fb := range configuredFallbacks {
+		k := fb.ProviderID + "\x00" + strings.ToLower(strings.TrimSpace(fb.ModelOverride))
+		if seenOut[k] {
+			continue
+		}
+		seenOut[k] = true
+		out = append(out, fb)
 	}
-	return fallbackMatches, target
+	return out, target
 }
 
 func (s *Server) decisionForAPIKeyProtocolRequest(route domain.Route, key domain.APIKey, fallback domain.RouteDecision, sessionKey string, clientProtocol domain.Protocol, requestModel string) domain.RouteDecision {

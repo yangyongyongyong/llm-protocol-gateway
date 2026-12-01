@@ -1133,6 +1133,13 @@ type User struct {
 	// 空 = 尚未人工归属；这类流量仍进入 Provider 总量，但不进入任何人的个人
 	// Token 统计。它和「最近授权人」分开，后续管理员调授权不会转移归属。
 	OwnerUserID string `json:"ownerUserId,omitempty"`
+	// PeerOverrideProviderID / PeerOverrideModel 仅用于 kind=peer：在上游侧强制覆盖
+	// 下游网关发来请求的 Provider 与模型（二者必须成对设置，均为空表示默认透传）。
+	PeerOverrideProviderID string `json:"peerOverrideProviderId,omitempty"`
+	PeerOverrideModel      string `json:"peerOverrideModel,omitempty"`
+	// PeerOverrideThinkingDepth 仅用于 kind=peer：可选覆盖下游请求的思考深度
+	// （low / medium / high / xhigh / max）；为空表示按原请求透传。
+	PeerOverrideThinkingDepth string `json:"peerOverrideThinkingDepth,omitempty"`
 }
 
 // PeerGrantAudit records one manual downstream-grant change. Actor identity is

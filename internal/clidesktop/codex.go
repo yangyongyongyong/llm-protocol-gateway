@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -46,6 +47,9 @@ type CodexEndpoint struct {
 	ModelCatalogPath string
 	// ModelCatalog 是要写到 ModelCatalogPath 的内容，空则不写这个文件。
 	ModelCatalog string
+	// ScheduleMode 是当前 API Key 的调度模式（例如 provider_index、order、rotate 等），
+	// 用来按实际调度语义生成并升级 ~/.codex/AGENTS.md 中的子 agent 模型继承约定。
+	ScheduleMode string
 	// KeepOfficialLogin 决定要不要动 auth.json。
 	//
 	// Codex 判定"已登录"看的是 auth.json 里的 auth_mode，不是 config.toml 的
@@ -66,6 +70,7 @@ type CodexResult struct {
 	AuthPath    string   `json:"authPath,omitempty"`
 	AuthChanged bool     `json:"authChanged,omitempty"`
 	CatalogPath string   `json:"catalogPath,omitempty"`
+	AgentsPath  string   `json:"agentsPath,omitempty"`
 	Backups     []string `json:"backups"`
 	Notes       []string `json:"notes"`
 }
@@ -246,7 +251,29 @@ func ApplyCodex(e CodexEndpoint) (CodexResult, error) {
 	if memoriesSynced {
 		res.Notes = append(res.Notes, "已将 [memories] 的 extract_model / consolidation_model 统一设为 default[1m]，兼容所有调度模式。")
 	}
-	res.Unchanged = !configChanged && !catalogChanged && !res.AuthChanged && len(updatedRoles) == 0
+	agentsPath, agentsChanged, agentsStatus, agentsBackup, agentsErr := syncCodexAgentsMD(home, e.ScheduleMode)
+	if agentsErr != nil {
+		res.Notes = append(res.Notes, fmt.Sprintf("~/.codex/AGENTS.md 子 agent 继承规则同步失败（%v）", agentsErr))
+	} else {
+		res.AgentsPath = agentsPath
+	}
+	if agentsBackup != "" {
+		res.Backups = append(res.Backups, agentsBackup)
+	}
+	if agentsChanged {
+		res.Changed = true
+	}
+	switch agentsStatus {
+	case "created":
+		res.Notes = append(res.Notes, "已创建 ~/.codex/AGENTS.md 并写入受控子 agent 模型继承规则（带版本标记，可自动升级）。")
+	case "upgraded_legacy":
+		res.Notes = append(res.Notes, "已将 ~/.codex/AGENTS.md 中手工添加的 spawn_agent 规则升级为受控版本块，避免重复。")
+	case "updated":
+		res.Notes = append(res.Notes, "已按当前调度模式/规则版本更新 ~/.codex/AGENTS.md 中的子 agent 模型继承规则。")
+	case "kept_custom":
+		res.Notes = append(res.Notes, "检测到 ~/.codex/AGENTS.md 已有自定义 spawn_agent 模型继承规则，已保留原内容未重复追加。")
+	}
+	res.Unchanged = !configChanged && !catalogChanged && !res.AuthChanged && len(updatedRoles) == 0 && !agentsChanged
 	res.Notes = append(res.Notes, "Codex 只在启动时读配置，重开一次终端里的 codex 会话即可生效；Codex Desktop 需要完全退出后重开。")
 	return res, nil
 }
@@ -1151,4 +1178,252 @@ func syncCodexMemoriesModels(text, targetModel string) (string, bool) {
 		return text, false
 	}
 	return compressBlankRuns(out), true
+}
+
+const (
+	codexAgentsBlockBegin   = "<!-- LPG-CODEX-AGENTS:BEGIN -->"
+	codexAgentsBlockEnd     = "<!-- LPG-CODEX-AGENTS:END -->"
+	codexAgentsBlockVersion = 1
+)
+
+var (
+	codexAgentsBeginRe = regexp.MustCompile(`^<!--\s*LPG-CODEX-AGENTS:BEGIN(?:\s+[^>]*)?-->$`)
+	codexAgentsEndRe   = regexp.MustCompile(`^<!--\s*LPG-CODEX-AGENTS:END(?:\s+[^>]*)?-->$`)
+)
+
+func codexAgentsPath(home string) string {
+	return filepath.Join(home, ".codex", "AGENTS.md")
+}
+
+// normalizeCodexAgentsScheduleMode 规整调度模式名称与可读描述；未知模式透传保留，
+// 以便后续新增调度模式时无需修改这里即可随规则正文一并更新。
+func normalizeCodexAgentsScheduleMode(mode string) (code string, label string) {
+	code = strings.ToLower(strings.TrimSpace(mode))
+	switch code {
+	case "provider_index":
+		return "provider_index", "Provider 序号绑定（provider_index）"
+	case "", "order":
+		return "order", "顺序容灾（order）"
+	case "rotate":
+		return "rotate", "轮询（rotate）"
+	case "least_used":
+		return "least_used", "最少使用（least_used）"
+	case "quota":
+		return "quota", "按额度（quota）"
+	case "spread":
+		return "spread", "会话分散（spread）"
+	default:
+		return code, fmt.Sprintf("动态调度（%s）", code)
+	}
+}
+
+// codexAgentsBlock 按版本号与当前调度模式生成受控 AGENTS.md 规则块。
+// 后续若网关升级规则版本或切换调度模式，外层通过逐字节比对即可原地升级该区块。
+func codexAgentsBlock(scheduleMode string) string {
+	modeCode, modeLabel := normalizeCodexAgentsScheduleMode(scheduleMode)
+	var modeDetail string
+	if modeCode == "provider_index" {
+		modeDetail = fmt.Sprintf(
+			"- 当前 API Key 调度模式为「%s」：显式传 \"default\" 会固定落到第 1 行（`p1`）而不是主对话模型；仅在用户明确要求跨行指定模型时，从可用模型目录选择 `p1`～`p5` / `pN[1m]` 或具体模型名。",
+			modeLabel,
+		)
+	} else {
+		modeDetail = fmt.Sprintf(
+			"- 当前 API Key 调度模式为「%s」：省略 `model` 会自动继承父对话所选模型；显式传 \"default\" 会退回默认模型配置，仅在用户明确要求子 agent 使用其他模型时从可用模型目录选择。",
+			modeLabel,
+		)
+	}
+	return strings.Join([]string{
+		codexAgentsBlockBegin,
+		fmt.Sprintf("<!-- lpg-codex-agents-version: %d; schedule-mode: %s -->", codexAgentsBlockVersion, modeCode),
+		"## 子 agent 模型继承与路由约定（由 LLM Protocol Gateway 自动维护）",
+		"- 调用 `spawn_agent` 派发子 agent 时，除非用户明确指定切换其他模型，否则**禁止填写 `model` 参数（尤其不要填 \"default\"）**，必须省略 `model` 字段以继承主对话当前使用的模型。",
+		modeDetail,
+		codexAgentsBlockEnd,
+	}, "\n") + "\n"
+}
+
+// stripLegacyManualSpawnAgentBlock 识别并摘除此前手工添加到 ~/.codex/AGENTS.md 的
+// 「模型继承注意（重要）：」两行规则，返回清理后的文本与是否命中过旧手工规则。
+func stripLegacyManualSpawnAgentBlock(text string) (string, bool, int) {
+	lines := strings.Split(text, "\n")
+	for i := 0; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(strings.TrimRight(lines[i], "\r"))
+		if trimmed != "模型继承注意（重要）：" {
+			continue
+		}
+		end := i
+		if i+1 < len(lines) {
+			next := strings.TrimSpace(strings.TrimRight(lines[i+1], "\r"))
+			if strings.Contains(next, "spawn_agent") && strings.Contains(next, "model") {
+				end = i + 1
+			}
+		}
+		if end > i {
+			before := lines[:i]
+			after := lines[end+1:]
+			out := make([]string, 0, len(before)+len(after))
+			out = append(out, before...)
+			out = append(out, after...)
+			return strings.Join(out, "\n"), true, i
+		}
+	}
+	return text, false, -1
+}
+
+// hasCustomSpawnAgentModelRule 检测用户在受控块之外是否已自写了等价的
+// spawn_agent 禁止传 model/default 规则，避免再追加一份重复规则。
+func hasCustomSpawnAgentModelRule(text string) bool {
+	for _, raw := range strings.Split(text, "\n") {
+		lower := strings.ToLower(strings.TrimSpace(raw))
+		if !strings.Contains(lower, "spawn_agent") || !strings.Contains(lower, "model") {
+			continue
+		}
+		if strings.Contains(lower, "default") || strings.Contains(lower, "省略") || strings.Contains(lower, "禁止") || strings.Contains(lower, "omit") || strings.Contains(lower, "do not set") {
+			return true
+		}
+	}
+	return false
+}
+
+// mergeCodexAgentsMD 把受控规则块智能合并进 AGENTS.md 正文，返回新正文、是否变化及状态。
+func mergeCodexAgentsMD(existing, scheduleMode string) (string, bool, string) {
+	want := codexAgentsBlock(scheduleMode)
+	wantTrimmed := strings.TrimRight(want, "\n")
+	if strings.TrimSpace(existing) == "" {
+		return want, true, "created"
+	}
+
+	lines := strings.Split(existing, "\n")
+	beginIdx, endIdx := -1, -1
+	for i, line := range lines {
+		raw := strings.TrimSpace(strings.TrimRight(line, "\r"))
+		if beginIdx < 0 && codexAgentsBeginRe.MatchString(raw) {
+			beginIdx = i
+			continue
+		}
+		if beginIdx >= 0 && codexAgentsEndRe.MatchString(raw) {
+			endIdx = i
+			break
+		}
+	}
+
+	if beginIdx >= 0 && endIdx >= beginIdx {
+		currentBlock := strings.Join(lines[beginIdx:endIdx+1], "\n")
+		if currentBlock == wantTrimmed {
+			cleaned, hadLegacy, _ := stripLegacyManualSpawnAgentBlock(existing)
+			if !hadLegacy {
+				return existing, false, "unchanged"
+			}
+			return compressAgentsBlankRuns(cleaned), true, "upgraded_legacy"
+		}
+		replaced := make([]string, 0, len(lines))
+		replaced = append(replaced, lines[:beginIdx]...)
+		replaced = append(replaced, strings.Split(wantTrimmed, "\n")...)
+		replaced = append(replaced, lines[endIdx+1:]...)
+		merged := strings.Join(replaced, "\n")
+		merged, _, _ = stripLegacyManualSpawnAgentBlock(merged)
+		return ensureTrailingNewline(merged), true, "updated"
+	}
+
+	// 若存在此前手工添加的旧规则两行，就地升级为带版本标记的受控区块，不重复追加。
+	if cleaned, hadLegacy, insertLine := stripLegacyManualSpawnAgentBlock(existing); hadLegacy {
+		cleanedLines := strings.Split(cleaned, "\n")
+		if insertLine < 0 || insertLine > len(cleanedLines) {
+			insertLine = len(cleanedLines)
+		}
+		out := make([]string, 0, len(cleanedLines)+8)
+		out = append(out, cleanedLines[:insertLine]...)
+		out = append(out, strings.Split(wantTrimmed, "\n")...)
+		out = append(out, cleanedLines[insertLine:]...)
+		return compressAgentsBlankRuns(strings.Join(out, "\n")), true, "upgraded_legacy"
+	}
+
+	if hasCustomSpawnAgentModelRule(existing) {
+		return existing, false, "kept_custom"
+	}
+
+	trimmed := strings.TrimRight(existing, "\r\n")
+	return trimmed + "\n\n" + want, true, "updated"
+}
+
+// stripCodexAgentsBlock 从 ~/.codex/AGENTS.md 移除受控的 LPG-CODEX-AGENTS 区块。
+func stripCodexAgentsBlock(text string) (string, bool) {
+	if text == "" {
+		return "", false
+	}
+	lines := strings.Split(text, "\n")
+	out := make([]string, 0, len(lines))
+	inside := false
+	removed := false
+	for _, line := range lines {
+		raw := strings.TrimSpace(strings.TrimRight(line, "\r"))
+		if !inside && codexAgentsBeginRe.MatchString(raw) {
+			inside = true
+			removed = true
+			continue
+		}
+		if inside {
+			if codexAgentsEndRe.MatchString(raw) {
+				inside = false
+			}
+			continue
+		}
+		out = append(out, line)
+	}
+	if !removed {
+		return text, false
+	}
+	cleaned := strings.TrimSpace(strings.Join(out, "\n"))
+	if cleaned == "" {
+		return "", true
+	}
+	return compressAgentsBlankRuns(cleaned), true
+}
+
+func compressAgentsBlankRuns(text string) string {
+	lines := strings.Split(text, "\n")
+	out := make([]string, 0, len(lines))
+	blank := false
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			if blank {
+				continue
+			}
+			blank = true
+			out = append(out, "")
+			continue
+		}
+		blank = false
+		out = append(out, line)
+	}
+	return ensureTrailingNewline(strings.TrimRight(strings.Join(out, "\n"), "\n"))
+}
+
+func ensureTrailingNewline(text string) string {
+	if text == "" {
+		return ""
+	}
+	if strings.HasSuffix(text, "\n") {
+		return text
+	}
+	return text + "\n"
+}
+
+// syncCodexAgentsMD 将子 agent 模型继承规则智能同步到 ~/.codex/AGENTS.md，写前先备份。
+func syncCodexAgentsMD(home, scheduleMode string) (path string, changed bool, status string, backup string, err error) {
+	path = codexAgentsPath(home)
+	existing, readErr := readTextFile(path)
+	if readErr != nil {
+		return path, false, "", "", readErr
+	}
+	merged, changed, status := mergeCodexAgentsMD(existing, scheduleMode)
+	if !changed {
+		return path, false, status, "", nil
+	}
+	backup, writeErr := writeTextFile(path, merged)
+	if writeErr != nil {
+		return path, false, "", "", writeErr
+	}
+	return path, true, status, backup, nil
 }
