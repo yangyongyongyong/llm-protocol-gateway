@@ -195,6 +195,11 @@ func TestKeyQuotaReservesInFlightRequests(t *testing.T) {
 func TestKeyQuotaWindowBoundaries(t *testing.T) {
 	now := time.Now()
 	yesterday := now.AddDate(0, 0, -1)
+	// 不能直接用 yesterday 验证 month 窗口：每月 1 号它属于上个月，
+	// 会被月窗口正确排除，导致用例在月初必失败。取本月 1 号后 1 小时，
+	// 保证落在当前月内、且早于本次请求。
+	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
+	earlierThisMonth := monthStart.Add(time.Hour)
 
 	dayKey := newQuotaFixture(t, dayWindowQuota(1000), false)
 	t.Cleanup(dayKey.unblock)
@@ -208,9 +213,9 @@ func TestKeyQuotaWindowBoundaries(t *testing.T) {
 		key.QuotaTokens = 1000
 	}, false)
 	t.Cleanup(monthKey.unblock)
-	monthKey.seed(t, yesterday, 1200, 0)
+	monthKey.seed(t, earlierThisMonth, 1200, 0)
 	if status, _, _ := monthKey.send(t, "hi"); status != http.StatusTooManyRequests {
-		t.Fatalf("a month window still owes yesterday's tokens: got %d, want 429", status)
+		t.Fatalf("a month window still owes earlier tokens from this month: got %d, want 429", status)
 	}
 }
 
