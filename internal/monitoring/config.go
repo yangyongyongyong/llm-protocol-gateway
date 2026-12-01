@@ -249,6 +249,8 @@ type ProbeConfig struct {
 	QuotaStaleMinutes int `json:"quotaStaleMinutes"`
 }
 
+// DefaultProbeConfig 返回监控轻探测默认配置：事件驱动与每日巡检默认开启，
+// 用户可在「监控中心 → 设置」随时通过开关关闭。
 func DefaultProbeConfig() ProbeConfig {
 	cfg := ProbeConfig{QuotaStaleMinutes: 30}
 	cfg.EventDriven.Enabled = true

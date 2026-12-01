@@ -223,6 +223,26 @@ func (r *Router) HostMetricsDisabled() bool {
 	return r.state.HostMetricsDisabled
 }
 
+// BackgroundAuto 返回当前后台自动请求各开关状态（零值代表全部开启）。
+func (r *Router) BackgroundAuto() domain.BackgroundAutoSettings {
+	if r == nil {
+		return domain.BackgroundAutoSettings{}
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.state.BackgroundAuto
+}
+
+// SetBackgroundAuto 更新内存中的后台自动请求开关状态。
+func (r *Router) SetBackgroundAuto(cfg domain.BackgroundAutoSettings) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.state.BackgroundAuto = cfg
+}
+
 func (r *Router) SetPreventSleep(enabled bool) {
 	if r == nil {
 		return

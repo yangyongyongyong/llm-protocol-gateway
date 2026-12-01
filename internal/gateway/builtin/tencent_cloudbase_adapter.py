@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -30,12 +31,17 @@ from urllib import request as urlrequest
 HOST = "127.0.0.1"
 PORT = int(os.environ["PROVIDER_SCRIPT_PORT"])
 UPSTREAM_BASE = os.environ.get("UPSTREAM_BASE_URL", "").strip().rstrip("/")
+UPSTREAM_IMAGE_URL = (os.environ.get("UPSTREAM_IMAGE_URL", "") or os.environ.get("CLOUDBASE_IMAGE_FUNCTION_URL", "")).strip().rstrip("/")
 UPSTREAM_API_KEY = os.environ.get("UPSTREAM_API_KEY", "").strip()
 UPSTREAM_AUTH_HEADER = (os.environ.get("UPSTREAM_AUTH_HEADER", "Authorization") or "Authorization").strip()
 MAX_CONCURRENCY = max(0, int(os.environ.get("PROVIDER_SCRIPT_MAX_CONCURRENCY", "0") or 0))
 REQUEST_TIMEOUT = max(0, int(os.environ.get("PROVIDER_SCRIPT_REQUEST_TIMEOUT_SEC", "0") or 0))
 DEFAULT_TIMEOUT = REQUEST_TIMEOUT or 150
+IMAGE_TIMEOUT = max(DEFAULT_TIMEOUT, 300)
 SLOTS = threading.BoundedSemaphore(MAX_CONCURRENCY) if MAX_CONCURRENCY > 0 else None
+# CloudBase 生图后端单环境并发上限极低，多发并发会直接报 EXCEED_CONCURRENT_REQUEST_LIMIT；
+# 在本地用单槽信号量排队，避免触发限流及网关不必要的协议回退/软熔断。
+IMAGE_SLOT = threading.BoundedSemaphore(1)
 LOG_LOCK = threading.Lock()
 HEALTH_LOCK = threading.Lock()
 ID_LOCK = threading.Lock()
@@ -50,6 +56,15 @@ RESPONSE_STORE_LOCK = threading.Lock()
 RESPONSE_STORE_LIMIT = 128
 RESPONSE_STORE_TTL_SEC = 24 * 60 * 60
 
+# hy-image-v3.5-preview 多轮改图依赖上一轮返回的 assembledHistory 与 session；
+# 客户端只收到 Markdown 图片链接时会丢掉这些内部字段，因此按生成图片 URL 和
+# response_id 在本机内存中缓存 12 小时（与图片临时 URL 有效期一致），下一轮自动回灌。
+IMAGE_HISTORY_STORE: dict[str, dict[str, Any]] = {}
+RESPONSE_IMAGE_STORE: dict[str, str] = {}
+IMAGE_HISTORY_LOCK = threading.Lock()
+IMAGE_HISTORY_LIMIT = 128
+IMAGE_HISTORY_TTL_SEC = 12 * 60 * 60
+
 # 成长计划当前覆盖的文本模型。上下文和输出上限来自腾讯控制台的模型目录。
 MODELS: dict[str, dict[str, Any]] = {
     "hy3": {"name": "Hunyuan 3", "context": 256_000, "output": 16_384},
@@ -59,7 +74,9 @@ MODELS: dict[str, dict[str, Any]] = {
     "hy4-preview": {"name": "Hunyuan 4 Preview", "context": 1_000_000, "output": 16_384},
     "deepseek-v4.1-flash": {"name": "DeepSeek V4.1 Flash", "context": 1_000_000, "output": 16_384},
     "deepseek-v4.1-flash-1017": {"name": "DeepSeek V4.1 Flash 1017", "context": 1_000_000, "output": 16_384},
+    "hy-image-v3.5-preview": {"name": "Hunyuan Image 3.5 Preview", "context": 128_000, "output": 16_384},
 }
+IMAGE_MODELS = {"hy-image-v3.5-preview"}
 STATUS_BY_CODE = {
     "INVALID_REQUEST": 400,
     "MODEL_NOT_ALLOWED": 400,
@@ -73,6 +90,7 @@ STATUS_BY_CODE = {
     "TCB_ENV_MISSING": 500,
     "UPSTREAM_ERROR": 502,
     "INVALID_UPSTREAM_RESPONSE": 502,
+    "CONTENT_FILTERED": 422,
 }
 INCOMPLETE_REASONS = {"length": "max_output_tokens", "content_filter": "content_filter"}
 TOOL_SEARCH_KEY = ("tool_search", "", "tool_search")
@@ -139,10 +157,25 @@ def claude_error_payload(code: str, message: str) -> dict[str, Any]:
     return {"type": "error", "error": {"type": error_type, "message": message, "code": code}}
 
 
-def post_function(payload: dict[str, Any], timeout: int) -> tuple[int, bytes, str]:
-    """调用 CloudBase aiProxy 云函数并返回状态、响应体和内容类型。"""
+def resolve_cloudbase_error_status(code: str, message: str, default_status: int = 502) -> tuple[int, str]:
+    """从 CloudBase 错误码或嵌套报错文本中提取准确的 HTTP 状态码（如 429 限流不再误报为 502）。"""
+    normalized_code = str(code or "UPSTREAM_ERROR").strip() or "UPSTREAM_ERROR"
+    if normalized_code in STATUS_BY_CODE:
+        return STATUS_BY_CODE[normalized_code], normalized_code
+    upper_msg = str(message or "").upper()
+    for known_code, http_status in STATUS_BY_CODE.items():
+        if known_code in upper_msg:
+            return http_status, known_code
+    if normalized_code == "invalid_param":
+        return 400, normalized_code
+    return default_status, normalized_code
+
+
+def post_function(payload: dict[str, Any], timeout: int, url: str = "") -> tuple[int, bytes, str]:
+    """调用 CloudBase 云函数并返回状态、响应体和内容类型。"""
+    target_url = (url or UPSTREAM_BASE).strip()
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    request = urlrequest.Request(UPSTREAM_BASE, data=body, headers=upstream_headers(), method="POST")
+    request = urlrequest.Request(target_url, data=body, headers=upstream_headers(), method="POST")
     try:
         with urlrequest.urlopen(request, timeout=timeout) as response:
             return response.status, response.read(), response.headers.get("Content-Type", "application/json")
@@ -468,14 +501,469 @@ def call_cloudbase_chat(
         error = data.get("error") if isinstance(data.get("error"), dict) else {}
         code = str(error.get("code") or "UPSTREAM_ERROR")
         message = str(error.get("message") or f"aiProxy returned HTTP {status}")
-        return None, (status, code, message)
+        mapped_status, mapped_code = resolve_cloudbase_error_status(code, message, status)
+        return None, (mapped_status, mapped_code, message)
     completion = normalize_completion(data, model, len(messages))
     if isinstance(completion.get("error"), dict):
         error = completion["error"]
         code = str(error.get("code") or "UPSTREAM_ERROR")
         message = str(error.get("message") or "CloudBase model call failed")
-        return None, (STATUS_BY_CODE.get(code, 502), code, message)
+        mapped_status, mapped_code = resolve_cloudbase_error_status(code, message, 502)
+        return None, (mapped_status, mapped_code, message)
     return completion, None
+
+
+def is_image_model(model: str) -> bool:
+    """判断模型是否为 CloudBase 生图模型。"""
+    return str(model or "").strip().lower() in IMAGE_MODELS
+
+
+def normalize_image_url(raw: Any) -> str:
+    """把各协议中的参考图描述（URL、data URI 或 base64 对象）归一为 image_url 字符串。"""
+    if isinstance(raw, dict):
+        if raw.get("url"):
+            return normalize_image_url(raw.get("url"))
+        source = raw.get("source")
+        if isinstance(source, dict):
+            return normalize_image_url(source)
+        data = str(raw.get("data") or "").strip()
+        if data:
+            media = str(raw.get("media_type") or "image/png").strip() or "image/png"
+            return data if data.startswith("data:") else f"data:{media};base64,{data}"
+        return ""
+    if not isinstance(raw, str):
+        return ""
+    text = raw.strip()
+    if not text:
+        return ""
+    if text.startswith(("http://", "https://", "data:image/")):
+        return text
+    return f"data:image/png;base64,{text}"
+
+
+def image_blocks_from_content(content: Any) -> list[dict[str, Any]]:
+    """把 Chat / Responses / Claude 的消息内容转成 hy-image-v3.5-preview 多模态块。"""
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}] if content else []
+    if not isinstance(content, list):
+        return []
+    blocks: list[dict[str, Any]] = []
+    for item in content:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("type") or "")
+        if kind in ("text", "input_text", "output_text", "text_delta"):
+            text = item.get("text")
+            if isinstance(text, str) and text:
+                blocks.append({"type": "text", "text": text})
+        elif kind in ("image_url", "input_image", "image"):
+            url = normalize_image_url(item.get("image_url") or item.get("url") or item)
+            if url:
+                blocks.append({"type": "image_url", "image_url": {"url": url}})
+    return blocks
+
+
+def image_messages_from_images_api(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """从 OpenAI /v1/images/generations 请求体构造 CloudBase 生图 messages。"""
+    raw_messages = payload.get("messages")
+    if isinstance(raw_messages, list) and raw_messages:
+        out: list[dict[str, Any]] = []
+        for msg in raw_messages:
+            if not isinstance(msg, dict):
+                continue
+            role = str(msg.get("role") or "").strip()
+            if role not in ("user", "assistant", "tool"):
+                continue
+            entry: dict[str, Any] = {"role": role}
+            blocks = image_blocks_from_content(msg.get("content"))
+            if blocks:
+                entry["content"] = blocks
+            for extra_key in ("reasoning", "tool_calls", "tool_call_id"):
+                if msg.get(extra_key) is not None:
+                    entry[extra_key] = msg[extra_key]
+            out.append(entry)
+        if out:
+            return out
+
+    prompt = str(payload.get("prompt") or "").strip()
+    if not prompt:
+        raise ValueError("prompt or messages is required")
+    content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+    refs: list[Any] = []
+    for key in ("image", "image_url"):
+        if payload.get(key):
+            refs.append(payload[key])
+    for key in ("images", "image_urls"):
+        if isinstance(payload.get(key), list):
+            refs.extend(payload[key])
+    for ref in refs:
+        url = normalize_image_url(ref)
+        if url:
+            content.append({"type": "image_url", "image_url": {"url": url}})
+    return [{"role": "user", "content": content}]
+
+
+CODEX_HARNESS_PREFIXES = (
+    "# AGENTS.md instructions",
+    "<environment_context>",
+    "<turn_aborted>",
+    "<permissions instructions>",
+    "<collaboration_mode>",
+    "<skills_instructions>",
+)
+MARKDOWN_IMAGE_RE = re.compile(r"!\[[^\]]*\]\((https?://[^)\s]+)\)")
+RAW_IMAGE_URL_RE = re.compile(r'(https?://[^\s)"<>]+)')
+
+
+def is_codex_harness_text(text: str) -> bool:
+    """识别 Codex 注入的工程规则/环境说明，避免把长篇系统提示当成生图历史。"""
+    stripped = (text or "").lstrip()
+    return any(stripped.startswith(prefix) for prefix in CODEX_HARNESS_PREFIXES)
+
+
+def image_history_key(url: str) -> str:
+    """提取图片 URL 稳定前缀（去掉签名查询参数）作为辅助缓存键。"""
+    return str(url or "").strip().split("?", 1)[0]
+
+
+def remember_image_history(
+    url: str,
+    session_id: str,
+    sent_messages: list[dict[str, Any]],
+    assembled_history: list[dict[str, Any]],
+    response_id: str = "",
+) -> None:
+    """缓存生图轮次的 session、请求消息和 assembledHistory，供后续多轮修改续接。"""
+    clean_url = str(url or "").strip()
+    if not clean_url:
+        return
+    now = time.time()
+    entry = {
+        "url": clean_url,
+        "session": session_id,
+        "sent_messages": sent_messages,
+        "assembled_history": assembled_history if isinstance(assembled_history, list) else [],
+        "at": now,
+    }
+    with IMAGE_HISTORY_LOCK:
+        expired = [k for k, v in IMAGE_HISTORY_STORE.items() if now - float(v.get("at", 0)) > IMAGE_HISTORY_TTL_SEC]
+        for k in expired:
+            IMAGE_HISTORY_STORE.pop(k, None)
+        IMAGE_HISTORY_STORE[clean_url] = entry
+        base_key = image_history_key(clean_url)
+        if base_key:
+            IMAGE_HISTORY_STORE[base_key] = entry
+        while len(IMAGE_HISTORY_STORE) > IMAGE_HISTORY_LIMIT * 2:
+            IMAGE_HISTORY_STORE.pop(next(iter(IMAGE_HISTORY_STORE)))
+        if response_id:
+            RESPONSE_IMAGE_STORE[response_id] = clean_url
+            while len(RESPONSE_IMAGE_STORE) > IMAGE_HISTORY_LIMIT:
+                RESPONSE_IMAGE_STORE.pop(next(iter(RESPONSE_IMAGE_STORE)))
+
+
+def recall_image_history(url: str) -> dict[str, Any] | None:
+    """按完整 URL 或去参数前缀查回上一轮生图上下文；超时则清理并返回 None。"""
+    clean_url = str(url or "").strip()
+    if not clean_url:
+        return None
+    now = time.time()
+    with IMAGE_HISTORY_LOCK:
+        for key in (clean_url, image_history_key(clean_url)):
+            entry = IMAGE_HISTORY_STORE.get(key)
+            if not entry:
+                continue
+            if now - float(entry.get("at", 0)) > IMAGE_HISTORY_TTL_SEC:
+                IMAGE_HISTORY_STORE.pop(key, None)
+                continue
+            return entry
+    return None
+
+
+def recall_image_url_by_response_id(response_id: str) -> str:
+    """通过 Responses 的 previous_response_id 反查该轮产出的图片 URL。"""
+    if not response_id:
+        return ""
+    with IMAGE_HISTORY_LOCK:
+        return RESPONSE_IMAGE_STORE.get(response_id, "")
+
+
+def extract_image_urls_from_blocks(content: Any) -> list[str]:
+    """从助手回复的文本或 Markdown 图片语法中提取生成过的图片链接。"""
+    urls: list[str] = []
+    if isinstance(content, list):
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get("type") or "")
+            if kind in ("image_url", "input_image", "image"):
+                u = normalize_image_url(item.get("image_url") or item.get("url") or item)
+                if u.startswith(("http://", "https://")):
+                    urls.append(u)
+            elif kind in ("text", "input_text", "output_text", "text_delta"):
+                urls.extend(extract_image_urls_from_blocks(item.get("text")))
+        return urls
+    if isinstance(content, str):
+        md_hits = MARKDOWN_IMAGE_RE.findall(content)
+        if md_hits:
+            return md_hits
+        for hit in RAW_IMAGE_URL_RE.findall(content):
+            if "aigc-output-image" in hit or recall_image_history(hit) is not None:
+                urls.append(hit)
+    return urls
+
+
+def extract_image_turns(raw_items: list[dict[str, Any]], payload: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
+    """从多轮对话提取 CloudBase 生图所需的 messages 与 session（支持 assembledHistory 回灌）。"""
+    cleaned_items: list[dict[str, Any]] = []
+    fallback_users: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "").strip()
+        if role not in ("user", "assistant", "tool"):
+            continue
+        blocks = image_blocks_from_content(item.get("content"))
+        if not blocks:
+            continue
+        has_image = any(b.get("type") == "image_url" for b in blocks)
+        text_joined = "".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text")
+        msg = {"role": role, "content": blocks}
+        if role == "user":
+            fallback_users.append(msg)
+            if not has_image and is_codex_harness_text(text_joined):
+                continue
+        cleaned_items.append(msg)
+
+    if not any(m.get("role") == "user" for m in cleaned_items) and fallback_users:
+        cleaned_items.append(fallback_users[-1])
+
+    # 找到最后一轮有效 user 消息与之前最近一次生成的助手图片 URL。
+    last_user_idx = -1
+    for idx in range(len(cleaned_items) - 1, -1, -1):
+        if cleaned_items[idx].get("role") == "user":
+            last_user_idx = idx
+            break
+    if last_user_idx < 0:
+        raise ValueError("user message is required for image generation")
+    current_user = cleaned_items[last_user_idx]
+
+    prev_image_url = ""
+    for idx in range(last_user_idx - 1, -1, -1):
+        if cleaned_items[idx].get("role") != "assistant":
+            continue
+        urls = extract_image_urls_from_blocks(cleaned_items[idx].get("content"))
+        if urls:
+            prev_image_url = urls[-1]
+            break
+    if not prev_image_url:
+        prev_resp_id = str(payload.get("previous_response_id") or "").strip()
+        if prev_resp_id:
+            prev_image_url = recall_image_url_by_response_id(prev_resp_id)
+
+    explicit_session = str(payload.get("session") or "").strip()
+    meta = payload.get("client_metadata") if isinstance(payload.get("client_metadata"), dict) else {}
+    meta_session = str(meta.get("session_id") or meta.get("thread_id") or "").strip()
+
+    if prev_image_url:
+        cached = recall_image_history(prev_image_url)
+        if cached and cached.get("assembled_history"):
+            session_id = explicit_session or str(cached.get("session") or "") or meta_session or new_id("img_sess_")
+            reconstructed = [
+                *list(cached.get("sent_messages") or []),
+                *list(cached.get("assembled_history") or []),
+                current_user,
+            ]
+            return reconstructed, session_id
+        # 缓存未命中（例如网关重启后）时，把上一轮助手输出的图片 URL 作为参考图附进当前消息，
+        # 让 hy-image-v3.5-preview 走图生图编辑而非重新盲猜画新图。
+        existing_urls = {
+            str((b.get("image_url") or {}).get("url") or "")
+            for b in current_user.get("content", [])
+            if b.get("type") == "image_url"
+        }
+        if prev_image_url not in existing_urls:
+            current_user = {
+                "role": "user",
+                "content": [*current_user.get("content", []), {"type": "image_url", "image_url": {"url": prev_image_url}}],
+            }
+        session_id = explicit_session or meta_session or new_id("img_sess_")
+        return [current_user], session_id
+
+    session_id = explicit_session or meta_session or new_id("img_sess_")
+    return [current_user], session_id
+
+
+def image_messages_from_chat_payload(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
+    """从 OpenAI Chat 请求提取兼容 hy-image-v3.5-preview 的多模态历史与 session。"""
+    raw_messages = payload.get("messages")
+    if not isinstance(raw_messages, list) or not raw_messages:
+        raise ValueError("messages is required")
+    return extract_image_turns(raw_messages, payload)
+
+
+def image_messages_from_responses_payload(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
+    """从 OpenAI Responses 请求提取兼容 hy-image-v3.5-preview 的多模态历史与 session。"""
+    raw_input = payload.get("input")
+    if isinstance(raw_input, str):
+        items = [{"role": "user", "content": raw_input}]
+    elif isinstance(raw_input, dict):
+        items = [raw_input]
+    elif isinstance(raw_input, list):
+        items = raw_input
+    else:
+        items = []
+    return extract_image_turns(items, payload)
+
+
+def image_messages_from_claude_payload(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
+    """从 Anthropic Messages 请求提取兼容 hy-image-v3.5-preview 的多模态历史与 session。"""
+    raw_messages = payload.get("messages")
+    if not isinstance(raw_messages, list) or not raw_messages:
+        raise ValueError("messages is required")
+    return extract_image_turns(raw_messages, payload)
+
+
+def extract_last_user_prompt(messages: list[dict[str, Any]], fallback: str = "") -> str:
+    """提取最后一条 user 消息里的文本提示词，兼容 generateImage-* 云函数的 prompt 必填校验。"""
+    for msg in reversed(messages):
+        if msg.get("role") != "user":
+            continue
+        text = content_text(msg.get("content")).strip()
+        if text:
+            return text
+    return fallback.strip()
+
+
+def call_cloudbase_image(
+    messages: list[dict[str, Any]],
+    model: str,
+    payload: dict[str, Any],
+    session_id: str = "",
+) -> tuple[dict[str, Any] | None, tuple[int, str, str] | None]:
+    """调用独立生图云函数（UPSTREAM_IMAGE_URL）或 aiProxy 生图通道，统一返回图片元信息并缓存多轮上下文。"""
+    target_url = UPSTREAM_IMAGE_URL or UPSTREAM_BASE
+    dedicated_image_fn = bool(UPSTREAM_IMAGE_URL and UPSTREAM_IMAGE_URL != UPSTREAM_BASE)
+    prompt = extract_last_user_prompt(messages, str(payload.get("prompt") or ""))
+    effective_session = str(payload.get("session") or session_id or "").strip()
+    req: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+    }
+    if prompt:
+        req["prompt"] = prompt
+    if effective_session:
+        req["session"] = effective_session
+    if not dedicated_image_fn:
+        req["action"] = "image"
+        req["providerHints"] = ["cloudbase"]
+    for key in ("size", "footnote"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            req[key] = val.strip()
+    for key in ("seed", "generate_max_pixels", "resize_max_pixels"):
+        val = payload.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            req[key] = val
+    if payload.get("use_search_tool") is not None:
+        raw_search = payload.get("use_search_tool")
+        req["use_search_tool"] = raw_search if isinstance(raw_search, dict) else {"value": bool(raw_search)}
+
+    if not IMAGE_SLOT.acquire(timeout=IMAGE_TIMEOUT):
+        return None, (429, "EXCEED_CONCURRENT_REQUEST_LIMIT", "CloudBase image generation queue busy")
+    try:
+        status, body, _ = post_function(req, IMAGE_TIMEOUT, url=target_url)
+    finally:
+        IMAGE_SLOT.release()
+    try:
+        data = json.loads(body.decode("utf-8"))
+    except Exception:
+        return None, (502, "UPSTREAM_ERROR", "CloudBase image function returned non-JSON response")
+    if not isinstance(data, dict):
+        return None, (502, "UPSTREAM_ERROR", "CloudBase image function returned an invalid response")
+    if isinstance(data.get("result"), dict):
+        data = data["result"]
+    if status < 200 or status >= 300:
+        error = data.get("error") if isinstance(data.get("error"), dict) else data
+        code = str(error.get("code") or "UPSTREAM_ERROR")
+        message = str(error.get("message") or f"CloudBase image function returned HTTP {status}")
+        mapped_status, mapped_code = resolve_cloudbase_error_status(code, message, status)
+        return None, (mapped_status, mapped_code, message)
+    if isinstance(data.get("error"), dict):
+        error = data["error"]
+        code = str(error.get("code") or "UPSTREAM_ERROR")
+        message = str(error.get("message") or "CloudBase image generation failed")
+        mapped_status, mapped_code = resolve_cloudbase_error_status(code, message, 502)
+        return None, (mapped_status, mapped_code, message)
+    if data.get("code") and not (data.get("imageUrl") or data.get("image")):
+        code = str(data.get("code") or "UPSTREAM_ERROR")
+        message = str(data.get("message") or "CloudBase image generation failed")
+        mapped_status, mapped_code = resolve_cloudbase_error_status(code, message, 502)
+        return None, (mapped_status, mapped_code, message)
+
+    # 兼容两种返回形状：
+    # 1) aiProxy action=image: {"image": {"url": ..., "width": ..., "height": ...}, "assembled_history": ...}
+    # 2) 官方一键生图云函数 generateImage-*: {"success": true, "imageUrl": ..., "width": ..., "height": ..., "assembledHistory": ...}
+    image = data.get("image") if isinstance(data.get("image"), dict) else None
+    if image is None and isinstance(data.get("imageUrl"), str) and data["imageUrl"].strip():
+        image = {
+            "url": data["imageUrl"].strip(),
+            "width": safe_int(data.get("width")),
+            "height": safe_int(data.get("height")),
+            "source": str(data.get("source") or ""),
+        }
+        data = {
+            "id": data.get("requestId") or data.get("id") or new_id("img-cloudbase-"),
+            "created": safe_int(data.get("created"), int(time.time())),
+            "model": data.get("model") or model,
+            "image": image,
+            "usage": data.get("usage") or {},
+            "assembled_history": data.get("assembledHistory") or data.get("assembled_history") or [],
+            "request_id": str(data.get("requestId") or data.get("request_id") or ""),
+        }
+    if not image or not str(image.get("url") or "").strip():
+        return None, (502, "INVALID_UPSTREAM_RESPONSE", "CloudBase image response missing image url")
+    data["_sent_messages"] = messages
+    data["_session"] = effective_session
+    remember_image_history(
+        str(image["url"]),
+        effective_session,
+        messages,
+        data.get("assembled_history") if isinstance(data.get("assembled_history"), list) else [],
+    )
+    return data, None
+
+
+def image_result_to_completion(data: dict[str, Any], model: str) -> dict[str, Any]:
+    """把生图结果包装成标准 Chat completion，供 Chat / Responses / Claude 共用。"""
+    image = data["image"]
+    url = str(image["url"]).strip()
+    width = safe_int(image.get("width"))
+    height = safe_int(image.get("height"))
+    size_note = f"尺寸：{width}x{height}，" if width > 0 and height > 0 else ""
+    text = f"![{model}]({url})\n\n（{size_note}图片临时链接 12 小时内有效）"
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    return {
+        "id": str(data.get("id") or new_id("chatcmpl-cloudbase-")),
+        "object": "chat.completion",
+        "created": safe_int(data.get("created"), int(time.time())),
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": text},
+            "finish_reason": "stop",
+        }],
+        "usage": usage,
+    }
+
+
+def download_image_b64(url: str) -> str:
+    """下载 CloudBase 临时生图链接并转成 base64（用于 response_format=b64_json）。"""
+    request = urlrequest.Request(url, headers={"User-Agent": "llm-protocol-gateway-cloudbase-adapter/2.0"})
+    with urlrequest.urlopen(request, timeout=60) as response:
+        raw = response.read(50 * 1024 * 1024 + 1)
+        if len(raw) > 50 * 1024 * 1024:
+            raise ValueError("generated image exceeded 50MB limit")
+        return base64.b64encode(raw).decode("ascii")
 
 
 def is_probe_request(payload: dict[str, Any]) -> bool:
@@ -1031,7 +1519,7 @@ class CloudBaseHandler(BaseHTTPRequestHandler):
         """处理健康检查和模型目录。"""
         if self.path == "/health":
             ready, reason = ping_function()
-            self.send_json(200 if ready else 503, {"ok": ready, "provider": "tencent-cloudbase-growth", "protocols": ["openai_chat", "openai_responses", "claude"], "reason": reason})
+            self.send_json(200 if ready else 503, {"ok": ready, "provider": "tencent-cloudbase-growth", "protocols": ["openai_chat", "openai_responses", "claude", "images"], "reason": reason})
             return
         if self.path == "/v1/models":
             data = [
@@ -1051,7 +1539,8 @@ class CloudBaseHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         """按路径分派三种原生协议。"""
         path = self.path.split("?", 1)[0]
-        if path not in ("/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens"):
+        is_images_path = path in ("/v1/images/generations", "/v1/images/edits")
+        if not is_images_path and path not in ("/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens"):
             self.send_json(404, error_payload("not_found", "not found"))
             return
         if not self.acquire_slot():
@@ -1072,6 +1561,8 @@ class CloudBaseHandler(BaseHTTPRequestHandler):
                 status = 400
                 return
             model = str(payload.get("model") or "").strip()
+            if is_images_path and not model:
+                model = "hy-image-v3.5-preview"
             if path == "/v1/messages/count_tokens":
                 self.handle_count_tokens(payload)
                 status = 200
@@ -1090,7 +1581,9 @@ class CloudBaseHandler(BaseHTTPRequestHandler):
                 self.send_protocol_error(400, protocol, "invalid_request_error", "probe request rejected without model call")
                 status = 400
                 return
-            if path == "/v1/chat/completions":
+            if is_images_path:
+                status = self.handle_images(payload, model)
+            elif path == "/v1/chat/completions":
                 status = self.handle_chat(payload, model)
             elif path == "/v1/responses":
                 status = self.handle_responses(payload, model)
@@ -1111,22 +1604,63 @@ class CloudBaseHandler(BaseHTTPRequestHandler):
             self.release_slot()
             log(f"protocol={protocol} model={model or '-'} status={status} latency_ms={int((time.time() - started) * 1000)}")
 
-    def handle_chat(self, payload: dict[str, Any], model: str) -> int:
-        """处理 OpenAI Chat Completions。"""
-        messages = normalize_messages(payload.get("messages"))
-        tools = normalize_chat_tools(payload.get("tools"))
-        completion, error = call_cloudbase_chat(
-            messages,
-            model,
-            tools=tools,
-            tool_choice=normalize_tool_choice(payload.get("tool_choice")),
-            temperature=payload.get("temperature"),
-            top_p=payload.get("top_p"),
-            max_tokens=payload.get("max_tokens") or payload.get("max_completion_tokens"),
-        )
+    def handle_images(self, payload: dict[str, Any], model: str) -> int:
+        """处理 OpenAI /v1/images/generations 与 /v1/images/edits 请求。"""
+        if not is_image_model(model):
+            self.send_protocol_error(400, "chat", "model_not_allowed", f"model {model!r} does not support image generation; use hy-image-v3.5-preview")
+            return 400
+        messages = image_messages_from_images_api(payload)
+        response_format = str(payload.get("response_format") or "url").strip().lower()
+        if response_format not in ("url", "b64_json"):
+            self.send_protocol_error(400, "chat", "invalid_request_error", f"unsupported response_format {response_format!r}")
+            return 400
+        data, error = call_cloudbase_image(messages, model, payload)
         if error:
             self.send_protocol_error(error[0], "chat", error[1], error[2])
             return error[0]
+        assert data is not None
+        image = data["image"]
+        item: dict[str, Any] = {
+            "url": image["url"],
+            "width": safe_int(image.get("width")),
+            "height": safe_int(image.get("height")),
+        }
+        if response_format == "b64_json":
+            item["b64_json"] = download_image_b64(image["url"])
+        self.send_json(200, {
+            "created": safe_int(data.get("created"), int(time.time())),
+            "data": [item],
+            "usage": data.get("usage") or {},
+            "request_id": str(data.get("request_id") or ""),
+            "assembled_history": data.get("assembled_history") or [],
+        })
+        return 200
+
+    def handle_chat(self, payload: dict[str, Any], model: str) -> int:
+        """处理 OpenAI Chat Completions。"""
+        if is_image_model(model):
+            image_messages, img_session = image_messages_from_chat_payload(payload)
+            data, error = call_cloudbase_image(image_messages, model, payload, session_id=img_session)
+            if error:
+                self.send_protocol_error(error[0], "chat", error[1], error[2])
+                return error[0]
+            assert data is not None
+            completion = image_result_to_completion(data, model)
+        else:
+            messages = normalize_messages(payload.get("messages"))
+            tools = normalize_chat_tools(payload.get("tools"))
+            completion, error = call_cloudbase_chat(
+                messages,
+                model,
+                tools=tools,
+                tool_choice=normalize_tool_choice(payload.get("tool_choice")),
+                temperature=payload.get("temperature"),
+                top_p=payload.get("top_p"),
+                max_tokens=payload.get("max_tokens") or payload.get("max_completion_tokens"),
+            )
+            if error:
+                self.send_protocol_error(error[0], "chat", error[1], error[2])
+                return error[0]
         assert completion is not None
         if not payload.get("stream"):
             self.send_json(200, completion)
@@ -1161,24 +1695,45 @@ class CloudBaseHandler(BaseHTTPRequestHandler):
 
     def handle_responses(self, payload: dict[str, Any], model: str) -> int:
         """处理 OpenAI Responses。"""
-        messages, tools = responses_input_to_chat(payload)
-        if not messages:
-            raise ValueError("input is required")
-        completion, error = call_cloudbase_chat(
-            messages,
-            model,
-            tools=tools.chat_tools,
-            tool_choice=normalize_tool_choice(payload.get("tool_choice")),
-            temperature=payload.get("temperature"),
-            top_p=payload.get("top_p"),
-            max_tokens=payload.get("max_output_tokens"),
-        )
-        if error:
-            self.send_protocol_error(error[0], "responses", error[1], error[2])
-            return error[0]
+        image_data: dict[str, Any] | None = None
+        if is_image_model(model):
+            image_messages, img_session = image_messages_from_responses_payload(payload)
+            data, error = call_cloudbase_image(image_messages, model, payload, session_id=img_session)
+            if error:
+                self.send_protocol_error(error[0], "responses", error[1], error[2])
+                return error[0]
+            assert data is not None
+            image_data = data
+            messages = image_messages
+            tools = ResponsesTools([], [], None)
+            completion = image_result_to_completion(data, model)
+        else:
+            messages, tools = responses_input_to_chat(payload)
+            if not messages:
+                raise ValueError("input is required")
+            completion, error = call_cloudbase_chat(
+                messages,
+                model,
+                tools=tools.chat_tools,
+                tool_choice=normalize_tool_choice(payload.get("tool_choice")),
+                temperature=payload.get("temperature"),
+                top_p=payload.get("top_p"),
+                max_tokens=payload.get("max_output_tokens"),
+            )
+            if error:
+                self.send_protocol_error(error[0], "responses", error[1], error[2])
+                return error[0]
         assert completion is not None
         try:
             response = completion_to_response(completion, model, payload, messages, tools)
+            if image_data is not None and response.get("id"):
+                remember_image_history(
+                    str(image_data["image"]["url"]),
+                    str(image_data.get("_session") or ""),
+                    list(image_data.get("_sent_messages") or []),
+                    list(image_data.get("assembled_history") or []),
+                    response_id=str(response["id"]),
+                )
         except ValueError as exc:
             self.send_protocol_error(502, "responses", "UPSTREAM_ERROR", str(exc))
             return 502
@@ -1247,22 +1802,31 @@ class CloudBaseHandler(BaseHTTPRequestHandler):
 
     def handle_messages(self, payload: dict[str, Any], model: str) -> int:
         """处理 Anthropic Messages。"""
-        messages = claude_messages_to_chat(payload)
-        if not messages:
-            raise ValueError("messages is required")
-        tools = normalize_chat_tools(payload.get("tools"))
-        completion, error = call_cloudbase_chat(
-            messages,
-            model,
-            tools=tools,
-            tool_choice=normalize_tool_choice(payload.get("tool_choice")),
-            temperature=payload.get("temperature"),
-            top_p=payload.get("top_p"),
-            max_tokens=payload.get("max_tokens"),
-        )
-        if error:
-            self.send_protocol_error(error[0], "claude", error[1], error[2])
-            return error[0]
+        if is_image_model(model):
+            image_messages, img_session = image_messages_from_claude_payload(payload)
+            data, error = call_cloudbase_image(image_messages, model, payload, session_id=img_session)
+            if error:
+                self.send_protocol_error(error[0], "claude", error[1], error[2])
+                return error[0]
+            assert data is not None
+            completion = image_result_to_completion(data, model)
+        else:
+            messages = claude_messages_to_chat(payload)
+            if not messages:
+                raise ValueError("messages is required")
+            tools = normalize_chat_tools(payload.get("tools"))
+            completion, error = call_cloudbase_chat(
+                messages,
+                model,
+                tools=tools,
+                tool_choice=normalize_tool_choice(payload.get("tool_choice")),
+                temperature=payload.get("temperature"),
+                top_p=payload.get("top_p"),
+                max_tokens=payload.get("max_tokens"),
+            )
+            if error:
+                self.send_protocol_error(error[0], "claude", error[1], error[2])
+                return error[0]
         assert completion is not None
         response = completion_to_claude(completion, model)
         if not payload.get("stream"):

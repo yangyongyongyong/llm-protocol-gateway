@@ -22,7 +22,18 @@ NAMESPACE = "例子/" + "some_namespace_" * 5
 
 
 class AiProxy(BaseHTTPRequestHandler):
-    """记录 adapter 发出的 Chat 请求并返回预置的云函数结果。"""
+    """记录 adapter 发出的 Chat / Image 请求并返回预置的云函数结果。"""
+
+    def do_GET(self):
+        """给 response_format=b64_json 提供回环图片下载。"""
+        if self.path == "/generated/sample.png":
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.end_headers()
+            self.wfile.write(b"PNGDATA")
+            return
+        self.send_response(404)
+        self.end_headers()
 
     def do_POST(self):
         """只消费一条固定响应，不调用任何模型。"""
@@ -202,9 +213,162 @@ def other_protocols(base):
     REQUESTS.popleft()
 
 
+def image_generation_flows(base, upstream):
+    """覆盖 hy-image-v3.5-preview 的 /v1/images/generations 与三协议直调。"""
+    image_url = f"{upstream}/generated/sample.png"
+    def enqueue_img():
+        REPLIES.append({
+            "id": "img_1",
+            "object": "image.chat.completion",
+            "created": 1700000000,
+            "model": "hy-image-v3.5-preview",
+            "image": {"url": image_url, "width": 1024, "height": 1024, "source": "hunyuan", "tool_call_id": "tc_1"},
+            "usage": {"prompt_tokens": 10, "completion_tokens": 0, "total_tokens": 10},
+            "assembled_history": [{"role": "assistant", "content": "done"}],
+            "request_id": "req_img_1",
+        })
+
+    # 1) /v1/images/generations: url 模式 + 参考图 + 扩展参数
+    enqueue_img()
+    status, body = post(base, path="images/generations", model="hy-image-v3.5-preview", prompt="橘猫", image="https://ref/a.png", size="2048x2048", seed=7, footnote="CB")
+    assert status == 200 and body["data"][0]["url"] == image_url and body["data"][0]["width"] == 1024, (status, body)
+    sent = REQUESTS.popleft()
+    assert sent["action"] == "image" and sent["size"] == "2048x2048" and sent["seed"] == 7 and sent["footnote"] == "CB", sent
+    assert sent["messages"][0]["content"][1] == {"type": "image_url", "image_url": {"url": "https://ref/a.png"}}, sent
+
+    # 2) /v1/images/generations: b64_json 模式
+    enqueue_img()
+    status, body = post(base, path="images/generations", model="hy-image-v3.5-preview", prompt="夜景", response_format="b64_json")
+    assert status == 200 and body["data"][0]["b64_json"] == "UE5HREFUQQ==", (status, body)
+    REQUESTS.popleft()
+
+    # 3) Chat / Responses / Claude 三协议下直接请求 hy-image-v3.5-preview（含多模态图片输入）
+    enqueue_img()
+    status, chat = post(base, path="chat/completions", model="hy-image-v3.5-preview", messages=[{"role": "system", "content": "sys"}, {"role": "user", "content": [{"type": "text", "text": "画猫"}, {"type": "image_url", "image_url": {"url": "https://ref/chat.png"}}]}])
+    assert status == 200 and image_url in chat["choices"][0]["message"]["content"], (status, chat)
+    sent = REQUESTS.popleft()
+    assert len(sent["messages"]) == 1 and sent["messages"][0]["role"] == "user" and sent["messages"][0]["content"][1]["image_url"]["url"] == "https://ref/chat.png", sent
+
+    enqueue_img()
+    status, claude = post(base, path="messages", model="hy-image-v3.5-preview", messages=[{"role": "user", "content": [{"type": "text", "text": "改图"}, {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "QUJD"}}]}], stream=True)
+    assert status == 200 and any(image_url in (ev.get("delta", {}).get("text", "")) for ev in claude), (status, claude)
+    sent = REQUESTS.popleft()
+    assert sent["messages"][0]["content"][1]["image_url"]["url"] == "data:image/jpeg;base64,QUJD", sent
+
+    enqueue_img()
+    status, resp = post(base, path="responses", model="hy-image-v3.5-preview", input=[{"role": "user", "content": [{"type": "input_text", "text": "生成海报"}]}], stream=True)
+    assert status == 200 and image_url in resp[-1]["response"]["output_text"], (status, resp)
+    REQUESTS.popleft()
+
+
 with serve(AiProxy) as upstream, serve(adapter.CloudBaseHandler) as base:
     adapter.UPSTREAM_BASE = upstream
     tool_round_trip(base)
     search_and_errors(base)
     other_protocols(base)
+    image_generation_flows(base, upstream)
+
+    # 4) 独立 generateImage-* 函数形状（UPSTREAM_IMAGE_URL 注入）
+    adapter.UPSTREAM_IMAGE_URL = f"{upstream}/v1/functions/generateImage-N9pKF6"
+    try:
+        REPLIES.append({
+            "success": True,
+            "imageUrl": f"{upstream}/generated/sample.png",
+            "width": 1024,
+            "height": 1024,
+            "requestId": "req_gen_1",
+            "usage": {"total_tokens": 15000},
+            "assembledHistory": [{"role": "assistant", "content": [{"type": "text", "text": "done"}]}],
+        })
+        status, body = post(base, path="images/generations", model="hy-image-v3.5-preview", prompt="简笔画猫", size="1024x1024")
+        assert status == 200 and body["data"][0]["url"] == f"{upstream}/generated/sample.png" and body["request_id"] == "req_gen_1", (status, body)
+        sent = REQUESTS.popleft()
+        assert "action" not in sent and "providerHints" not in sent and sent["prompt"] == "简笔画猫", sent
+
+        REPLIES.append({"code": "invalid_param", "message": "缺少 prompt 参数"})
+        status, err_body = post(base, path="images/generations", model="hy-image-v3.5-preview", prompt="retry")
+        assert status == 400 and err_body["error"]["code"] == "invalid_param", (status, err_body)
+        REQUESTS.popleft()
+
+        REPLIES.append({"code": "request_error", "message": "AI+ 请求出错，错误码：EXCEED_CONCURRENT_REQUEST_LIMIT"})
+        status, rl_body = post(base, path="images/generations", model="hy-image-v3.5-preview", prompt="rate")
+        assert status == 429 and rl_body["error"]["code"] == "EXCEED_CONCURRENT_REQUEST_LIMIT", (status, rl_body)
+        REQUESTS.popleft()
+    finally:
+        adapter.UPSTREAM_IMAGE_URL = ""
+
+    # 5) Codex 多轮改图接力：过滤 AGENTS.md 前导、自动回灌 assembledHistory 与 session，以及缓存未命中时回退 image_url
+    adapter.UPSTREAM_IMAGE_URL = f"{upstream}/v1/functions/generateImage-N9pKF6"
+    try:
+        img1_url = f"{upstream}/generated/dog1.png"
+        img2_url = f"{upstream}/generated/dog2.png"
+        img3_url = f"{upstream}/generated/dog3.png"
+        hist1 = [
+            {"role": "assistant", "tool_calls": [{"id": "tc1", "type": "function", "function": {"name": "generate", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "tc1", "content": [{"type": "image_url", "image_url": {"url": "http://internal/dog1.png"}}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "你请求的图片已完成。"}]},
+        ]
+        hist2 = [{"role": "assistant", "content": [{"type": "text", "text": "已完成改色。"}]}]
+
+        # Turn 1: 带 AGENTS.md 前导 + 真实 prompt
+        REPLIES.append({"success": True, "imageUrl": img1_url, "width": 1024, "height": 1024, "assembledHistory": hist1})
+        status, r1 = post(
+            base,
+            path="responses",
+            model="hy-image-v3.5-preview",
+            client_metadata={"session_id": "codex-img-sess-1"},
+            input=[
+                {"role": "user", "content": [{"type": "input_text", "text": "# AGENTS.md instructions\n\nrules..."}]},
+                {"role": "user", "content": [{"type": "input_text", "text": "给我一张小狗图"}]},
+            ],
+        )
+        assert status == 200 and img1_url in r1["output_text"], (status, r1)
+        sent1 = REQUESTS.popleft()
+        assert sent1["session"] == "codex-img-sess-1", sent1
+        assert len(sent1["messages"]) == 1 and sent1["messages"][0]["content"] == [{"type": "text", "text": "给我一张小狗图"}], sent1
+
+        # Turn 2: Codex 把 Turn 1 助手回复的 Markdown 传回 + 新修改指令 -> 自动回灌 hist1 与同一 session
+        REPLIES.append({"success": True, "imageUrl": img2_url, "width": 1024, "height": 1024, "assembledHistory": hist2})
+        status, r2 = post(
+            base,
+            path="responses",
+            model="hy-image-v3.5-preview",
+            client_metadata={"session_id": "codex-img-sess-1"},
+            input=[
+                {"role": "user", "content": [{"type": "input_text", "text": "# AGENTS.md instructions\n\nrules..."}]},
+                {"role": "user", "content": [{"type": "input_text", "text": "给我一张小狗图"}]},
+                {"role": "assistant", "content": [{"type": "output_text", "text": r1["output_text"]}]},
+                {"role": "user", "content": [{"type": "input_text", "text": "狗耳朵修改为红色"}]},
+            ],
+        )
+        assert status == 200 and img2_url in r2["output_text"], (status, r2)
+        sent2 = REQUESTS.popleft()
+        assert sent2["session"] == "codex-img-sess-1" and sent2["prompt"] == "狗耳朵修改为红色", sent2
+        assert sent2["messages"] == sent1["messages"] + hist1 + [{"role": "user", "content": [{"type": "text", "text": "狗耳朵修改为红色"}]}], sent2
+
+        # Turn 3: 模拟内存缓存失效（重启后）-> 自动把助手回复中的 img2_url 提取成 image_url 参考图附入当前消息
+        adapter.IMAGE_HISTORY_STORE.clear()
+        REPLIES.append({"success": True, "imageUrl": img3_url, "width": 1024, "height": 1024})
+        status, r3 = post(
+            base,
+            path="chat/completions",
+            model="hy-image-v3.5-preview",
+            messages=[
+                {"role": "user", "content": "给我一张小狗图"},
+                {"role": "assistant", "content": r2["output_text"]},
+                {"role": "user", "content": "再加个蓝色项圈"},
+            ],
+        )
+        assert status == 200 and img3_url in r3["choices"][0]["message"]["content"], (status, r3)
+        sent3 = REQUESTS.popleft()
+        assert sent3["messages"] == [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "再加个蓝色项圈"},
+                {"type": "image_url", "image_url": {"url": img2_url}},
+            ],
+        }], sent3
+    finally:
+        adapter.UPSTREAM_IMAGE_URL = ""
+
     assert not REQUESTS and not REPLIES

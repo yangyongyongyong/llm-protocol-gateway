@@ -639,6 +639,12 @@ func (s *Store) Load(defaultState domain.GatewayState) (domain.GatewayState, err
 	if raw := strings.TrimSpace(s.setting("preventSleep")); raw != "" {
 		state.PreventSleep = raw == "1" || strings.EqualFold(raw, "true")
 	}
+	if raw := s.setting("backgroundAuto"); raw != "" {
+		var cfg domain.BackgroundAutoSettings
+		if err := json.Unmarshal([]byte(raw), &cfg); err == nil {
+			state.BackgroundAuto = cfg
+		}
+	}
 	if raw := s.setting("providerRequestAdapters"); raw != "" {
 		var adapters map[string]*domain.RequestAdapter
 		if err := json.Unmarshal([]byte(raw), &adapters); err == nil {
@@ -977,6 +983,13 @@ func (s *Store) Save(state domain.GatewayState) error {
 		preventSleepValue = "true"
 	}
 	if err := setSetting(tx, "preventSleep", preventSleepValue); err != nil {
+		return err
+	}
+	backgroundAutoJSON, err := json.Marshal(state.BackgroundAuto)
+	if err != nil {
+		return err
+	}
+	if err := setSetting(tx, "backgroundAuto", string(backgroundAutoJSON)); err != nil {
 		return err
 	}
 	adapters := make(map[string]*domain.RequestAdapter, len(state.Providers))

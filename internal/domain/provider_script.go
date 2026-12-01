@@ -15,6 +15,9 @@ type ProviderScript struct {
 	// UpstreamBaseURL 是私有厂商协议的根地址，由网关作为 UPSTREAM_BASE_URL
 	// 注入脚本；Provider.BaseURL 则指向脚本自己的标准协议 HTTP 服务。
 	UpstreamBaseURL string `json:"upstreamBaseUrl,omitempty"`
+	// UpstreamImageURL 可选，用于独立生图云函数（如 CloudBase generateImage-*）；
+	// 注入脚本环境变量 UPSTREAM_IMAGE_URL，缺省时仍复用 UpstreamBaseURL。
+	UpstreamImageURL string `json:"upstreamImageUrl,omitempty"`
 	// Requirements 可选，python 场景下写入 requirements.txt。
 	Requirements string `json:"requirements,omitempty"`
 	// ListenPort 是脚本应监听的回环端口。0 表示由网关分配。

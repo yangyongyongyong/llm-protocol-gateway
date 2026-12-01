@@ -263,8 +263,9 @@ func (s *Server) healthyFirst(chain []string) []string {
 	}
 	healthy := make([]string, 0, len(chain))
 	unavailable := make([]string, 0, len(chain))
+	now := time.Now()
 	for _, providerID := range chain {
-		if _, down := s.providerUnavailableSnapshot(providerID); down {
+		if st, down := s.providerUnavailableSnapshot(providerID); down && (st.nextRetry.IsZero() || now.Before(st.nextRetry)) {
 			unavailable = append(unavailable, providerID)
 			continue
 		}

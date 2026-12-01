@@ -1222,3 +1222,99 @@ test('网关互联供下游接入的本机公网与局域网地址推导', () =>
   assert.equal(bothResult.lanEnabled, false);
   assert.equal(bothResult.loopbackUrl, 'http://127.0.0.1:18093');
 });
+
+test('Codex 一键修改脚本同步清理 config.toml 与 agents/*.toml 的子 agent 独立模型', () => {
+  const script = lib.buildApiKeyCodexConfigPatchScript(
+    'model_provider = "key1"\nmodel = "default[1m]"\nmodel_providers.key1 = { name = "key1", base_url = "http://127.0.0.1:18093/openai/v1" }\n',
+  );
+  assert.ok(script.includes('strip_subagent_overrides'), '修改脚本应包含子 agent 覆写清理逻辑');
+  assert.ok(script.includes('default_subagent_model'), '修改脚本应清理 default_subagent_model');
+  assert.ok(script.includes('"agents"'), '修改脚本应扫描 ~/.codex/agents/*.toml');
+
+  // 若本机存在 python3，直接在临时 HOME 下真跑一次脚本验证 TOML 清理结果与多行字符串安全性。
+  let pyBin = '';
+  for (const cand of ['/Users/luca/miniforge3/envs/py311/bin/python', 'python3']) {
+    try {
+      execFileSync(cand, ['--version'], {stdio: 'ignore'});
+      pyBin = cand;
+      break;
+    } catch {}
+  }
+  if (pyBin) {
+    const tmpHome = mkdtempSync(join(tmpdir(), 'gw-codex-patch-'));
+    try {
+      const codexDir = join(tmpHome, '.codex');
+      const agentsDir = join(codexDir, 'agents');
+      mkdirSync(agentsDir, {recursive: true});
+      writeFileSync(join(codexDir, 'config.toml'), [
+        '[agents]',
+        'max_concurrent_threads_per_session = 6',
+        'default_subagent_model = "gpt-5.6-terra"',
+        '',
+        '[agents.log_scout]',
+        'model = "gpt-5.2"',
+        '',
+        '[profiles.keep]',
+        'model = "keep-profile"',
+        '',
+        '[memories]',
+        'generate_memories = true',
+        'use_memories = true',
+        'extract_model = "p1[1m]"',
+        '',
+      ].join('\n'));
+      writeFileSync(join(agentsDir, 'log-scout.toml'), [
+        'name = "log_scout"',
+        'model = "gpt-5.2"',
+        'model_reasoning_effort = "low"',
+        'developer_instructions = """',
+        'model = "inside-multiline"',
+        '"""',
+        '',
+      ].join('\n'));
+
+      const match = script.match(/<<'PYEOF'\n([\s\S]*?)\nPYEOF/);
+      if (match) {
+        execFileSync(pyBin, ['-c', match[1]], {env: {...process.env, HOME: tmpHome}});
+        const gotCfg = readFileSync(join(codexDir, 'config.toml'), 'utf8');
+        const gotRole = readFileSync(join(agentsDir, 'log-scout.toml'), 'utf8');
+        assert.ok(!gotCfg.includes('default_subagent_model'), gotCfg);
+        assert.ok(!gotCfg.includes('gpt-5.2'), gotCfg);
+        assert.ok(gotCfg.includes('model = "keep-profile"'), gotCfg);
+        assert.ok(gotCfg.includes('generate_memories = true'), gotCfg);
+        assert.ok(gotCfg.includes('use_memories = true'), gotCfg);
+        assert.ok(gotCfg.includes('extract_model = "default[1m]"'), gotCfg);
+        assert.ok(gotCfg.includes('consolidation_model = "default[1m]"'), gotCfg);
+        assert.ok(!gotCfg.includes('p1[1m]'), gotCfg);
+        assert.ok(!gotRole.includes('model = "gpt-5.2"'), gotRole);
+        assert.ok(gotRole.includes('model = "inside-multiline"'), gotRole);
+      }
+    } finally {
+      rmSync(tmpHome, {recursive: true, force: true});
+    }
+  }
+});
+
+test('页面额度自动刷新开关默认开启并支持关闭与恢复', () => {
+  const prevWindow = globalThis.window;
+  const store = new Map();
+  let eventCount = 0;
+  globalThis.window = {
+    localStorage: {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v)),
+      removeItem: (k) => store.delete(k),
+    },
+    dispatchEvent: () => { eventCount += 1; return true; },
+  };
+  try {
+    assert.equal(lib.readUIUsageAutoPollEnabled(), true);
+    lib.writeUIUsageAutoPollEnabled(false);
+    assert.equal(lib.readUIUsageAutoPollEnabled(), false);
+    lib.writeUIUsageAutoPollEnabled(true);
+    assert.equal(lib.readUIUsageAutoPollEnabled(), true);
+    assert.equal(eventCount, 2);
+  } finally {
+    globalThis.window = prevWindow;
+  }
+});

@@ -574,3 +574,18 @@ func TestAServedRefusalDoesNotPinTheConversation(t *testing.T) {
 		t.Fatalf("a refusal must not pin the conversation, got %q", pinned)
 	}
 }
+
+// TestHealthyFirstReleasesExpiredCooldownWithoutBackgroundProbe 验证冷却时间到期后，
+// 即使没有后台重探协程，healthyFirst 也会立即把首选恢复为优先候选供下次真实请求尝试。
+func TestHealthyFirstReleasesExpiredCooldownWithoutBackgroundProbe(t *testing.T) {
+	s := &Server{
+		providerAvailability: map[string]providerUnavailableState{
+			"p1": {nextRetry: time.Now().Add(-time.Second), reason: "expired"},
+			"p2": {nextRetry: time.Now().Add(time.Minute), reason: "still cooling"},
+		},
+	}
+	got := s.healthyFirst([]string{"p2", "p1", "p3"})
+	if strings.Join(got, ",") != "p1,p3,p2" {
+		t.Fatalf("healthyFirst = %v, want [p1 p3 p2]", got)
+	}
+}

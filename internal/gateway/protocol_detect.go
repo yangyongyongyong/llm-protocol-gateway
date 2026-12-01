@@ -366,7 +366,15 @@ func (s *Server) persistProtocolSupport(providerID string, results []protocolDet
 //
 // 只对 api_key 型上游做：OAuth 订阅、对端网关、各种专有客户端（Qoder/Cursor/
 // 自注册）的地址不是"一条 baseUrl 派生多条协议路径"的形态，探也是白探。
+// autoDetectProtocolsEnabled 检查是否启用保存 Provider 时的后台自动协议与模型探测（默认开启）。
+func (s *Server) autoDetectProtocolsEnabled() bool {
+	return !s.router.BackgroundAuto().ProtocolAutoDetectDisabled
+}
+
 func (s *Server) autoDetectProviderProtocols(provider domain.Provider) {
+	if !s.autoDetectProtocolsEnabled() {
+		return
+	}
 	if provider.AuthType != domain.AuthTypeAPIKey {
 		return
 	}

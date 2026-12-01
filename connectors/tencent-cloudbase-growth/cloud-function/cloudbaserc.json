@@ -5,7 +5,7 @@
   "functions": [
     {
       "name": "aiProxy",
-      "timeout": 120,
+      "timeout": 900,
       "runtime": "Nodejs20.19",
       "handler": "index.main",
       "memorySize": 512,

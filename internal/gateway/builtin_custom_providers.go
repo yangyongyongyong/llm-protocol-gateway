@@ -37,7 +37,7 @@ func builtinCustomProviders() []domain.CustomProvider {
 			Source:                string(source),
 			HealthPath:            "/health",
 			MaxConcurrentRequests: 4,
-			RequestTimeoutSec:     150,
+			RequestTimeoutSec:     300,
 		},
 	}}
 }
@@ -93,10 +93,12 @@ func RefreshBuiltinCustomProviderInstanceScripts(state *domain.GatewayState) (in
 			continue
 		}
 		upstream := provider.ProviderScript.UpstreamBaseURL
+		upstreamImage := provider.ProviderScript.UpstreamImageURL
 		port := provider.ProviderScript.ListenPort
 		startCommand := provider.ProviderScript.StartCommand
 		script := template.Script
 		script.UpstreamBaseURL = upstream
+		script.UpstreamImageURL = upstreamImage
 		script.ListenPort = port
 		script.StartCommand = startCommand
 		provider.ProviderScript = &script

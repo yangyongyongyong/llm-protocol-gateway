@@ -1131,7 +1131,9 @@ func (s *Server) StartPeerUpstreamBackgroundRefresh(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-timer.C:
-				s.refreshAllPeerUpstreams()
+				if !s.router.BackgroundAuto().PeerUpstreamSyncDisabled {
+					s.refreshAllPeerUpstreams()
+				}
 				timer.Reset(peerUpstreamRefreshInterval)
 			}
 		}

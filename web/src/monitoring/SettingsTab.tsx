@@ -1,4 +1,5 @@
 import { useEffect, useId, useState } from 'react';
+import { API_BASE, readUIUsageAutoPollEnabled, writeUIUsageAutoPollEnabled } from '../lib';
 import { Switch } from '../components/ui';
 import type {
   MonitorChannelInput,
@@ -118,6 +119,52 @@ export function SettingsTab(props: SettingsTabProps) {
   const [form, setForm] = useState<MonitorDispatchConfig | null>(dispatch);
   /** 新增表单默认收起；点「新增渠道」展开，「取消」收回。编辑时固定展开。 */
   const [createOpen, setCreateOpen] = useState(false);
+  const [autoSettings, setAutoSettings] = useState<{
+    oauthUsageRefresh: boolean;
+    failoverRecovery: boolean;
+    peerUpstreamSync: boolean;
+    protocolAutoDetect: boolean;
+  } | null>(null);
+  const [autoBusy, setAutoBusy] = useState(false);
+  const [autoNotice, setAutoNotice] = useState('');
+  const [uiUsageAutoPoll, setUiUsageAutoPoll] = useState(() => readUIUsageAutoPollEnabled());
+
+  useEffect(() => {
+    let active = true;
+    void fetch(`${API_BASE}/__settings/background-auto`, { credentials: 'same-origin' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && data) setAutoSettings(data);
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, []);
+
+  async function toggleBackgroundAuto(patch: Partial<{
+    oauthUsageRefresh: boolean;
+    failoverRecovery: boolean;
+    peerUpstreamSync: boolean;
+    protocolAutoDetect: boolean;
+  }>) {
+    setAutoBusy(true);
+    setAutoNotice('');
+    try {
+      const res = await fetch(`${API_BASE}/__settings/background-auto`, {
+        method: 'PATCH',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const next = await res.json();
+      setAutoSettings(next);
+      setAutoNotice('已保存并生效');
+    } catch (err) {
+      setAutoNotice(`保存失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setAutoBusy(false);
+    }
+  }
 
   useEffect(() => setForm(dispatch), [dispatch]);
 
@@ -376,6 +423,54 @@ export function SettingsTab(props: SettingsTabProps) {
           >
             {'保存探测配置'}
           </button>
+        </div>
+      </section>
+
+      {/* ── 后台自动请求开关（默认全开） ─────────────────────────────── */}
+      <section className="mon-set-card">
+        <header className="mon-set-head">
+          <div>
+            <h3>{'后台自动请求开关'}</h3>
+            <p className="mon-set-sub">
+              {'默认全部开启以保持额度实时、首选恢复与自动探测体验；若希望减少对上游的非业务请求，可按项单独关闭（热生效，不需重启）。'}
+            </p>
+          </div>
+          <span className="mon-set-inline" role="status">{autoNotice}</span>
+        </header>
+        <div className="mon-set-switches">
+          <Switch
+            checked={autoSettings?.oauthUsageRefresh ?? true}
+            disabled={autoBusy || !autoSettings}
+            label="后台定时刷新 OAuth 额度、Token 与 Cursor 模型"
+            onChange={(value) => void toggleBackgroundAuto({ oauthUsageRefresh: value })}
+          />
+          <Switch
+            checked={autoSettings?.failoverRecovery ?? true}
+            disabled={autoBusy || !autoSettings}
+            label="故障转移后自动探测恢复"
+            onChange={(value) => void toggleBackgroundAuto({ failoverRecovery: value })}
+          />
+          <Switch
+            checked={autoSettings?.peerUpstreamSync ?? true}
+            disabled={autoBusy || !autoSettings}
+            label="网关互联上游定时同步"
+            onChange={(value) => void toggleBackgroundAuto({ peerUpstreamSync: value })}
+          />
+          <Switch
+            checked={autoSettings?.protocolAutoDetect ?? true}
+            disabled={autoBusy || !autoSettings}
+            label="保存 Provider 时自动探测协议与模型"
+            onChange={(value) => void toggleBackgroundAuto({ protocolAutoDetect: value })}
+          />
+          <Switch
+            checked={uiUsageAutoPoll}
+            label="打开页面时自动刷新账号额度"
+            onChange={(value) => {
+              setUiUsageAutoPoll(value);
+              writeUIUsageAutoPollEnabled(value);
+              setAutoNotice(value ? '已开启页面额度自动刷新' : '已关闭页面额度自动刷新（仍可点击卡片上的「刷新」）');
+            }}
+          />
         </div>
       </section>
 

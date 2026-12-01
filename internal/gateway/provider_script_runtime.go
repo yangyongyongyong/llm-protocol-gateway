@@ -174,6 +174,7 @@ func (r *ProviderScriptRuntime) start(ctx context.Context, provider domain.Provi
 		"PROVIDER_SCRIPT_REQUEST_TIMEOUT_SEC=" + strconv.Itoa(max(script.RequestTimeoutSec, 0)),
 		"PROVIDER_SCRIPT_ENTRYPOINT=" + entry,
 		"UPSTREAM_BASE_URL=" + strings.TrimSpace(script.UpstreamBaseURL),
+		"UPSTREAM_IMAGE_URL=" + strings.TrimSpace(script.UpstreamImageURL),
 		"UPSTREAM_API_KEY=" + resolveProviderAuth(provider),
 		"UPSTREAM_AUTH_HEADER=" + firstNonEmpty(provider.AuthHeader, "Authorization"),
 	}
@@ -270,7 +271,9 @@ func (s *Server) StartProviderScripts() {
 			s.logs.AddApp("info", "provider script restored", p.ID)
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			s.autoFetchProviderModels(ctx, p)
+			if s.autoDetectProtocolsEnabled() {
+				s.autoFetchProviderModels(ctx, p)
+			}
 		}()
 	}
 }

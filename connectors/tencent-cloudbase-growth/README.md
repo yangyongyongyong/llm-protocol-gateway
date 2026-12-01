@@ -40,6 +40,7 @@ Agent → Gateway → 本地 adapter.py → aiProxy 云函数 → @cloudbase/nod
 | OpenAI Chat Completions | `POST /v1/chat/completions` | 文本、SSE、工具调用 |
 | OpenAI Responses | `POST /v1/responses` | 文本、SSE、并行工具、namespace、客户端工具搜索和 custom 工具；支持本地缓存的 `previous_response_id` |
 | Anthropic Messages | `POST /v1/messages` | 文本、SSE、tool_use / tool_result；本地提供 `count_tokens` 估算 |
+| OpenAI Images | `POST /v1/images/generations`（及 `/v1/images/edits`） | `hy-image-v3.5-preview` 文生图、参考图生图（支持 `url` 与 `b64_json`，透传 `size`/`seed`/`footnote`/`session`） |
 
 网关创建 Route 时把输出协议设为 `Claude` 或 `OpenAI Responses`，并选择这个 Provider，
 就会优先走对应原生入口。后台协议探测会通过 `/v1/responses` 和 `/v1/messages` 的
@@ -108,7 +109,14 @@ go test ./internal/gateway -run 'Test(CloudBaseConnectorArtifactsMatch|BuiltinCl
 - 云函数 HTTP 入口不支持真流式；客户端看到的是 adapter 按协议合成的 SSE，首字延迟约等于完整生成时间。
 - `@cloudbase/ai` 的 `generateText` 当前没有可靠的 `max_tokens` 入参，网关传入的输出上限不会严格限制云端生成长度；云函数 120 秒超时是最终硬边界。
 - Responses 的 `previous_response_id` 只保存在 adapter 内存中，TTL 24 小时、最多 128 条；adapter 重启后需要客户端重新发送完整历史。
-- 图片输入目前只保留文本占位；工具结果里的图片不会完整还原成多模态内容。
+- `hy-image-v3.5-preview` 生图同时支持 `POST /v1/images/generations`（需 `openai_chat` 路由）以及在 Chat / Responses / Claude 对话中直接指定 `model: "hy-image-v3.5-preview"`；文本模型对话仍把图片输入转为文本占位。
 - 工具调用、Responses 状态语义和 Claude cache 字段是兼容层实现，不等同于 CloudBase 官方直连的完整云端语义。
 - 云函数默认 120 秒超时，超长输出仍可能被截断。
 - 成长计划额度有有效期；到期后需切换资源点套餐或把云函数 provider 改为 `cloudbase`。
+
+## 独立生图云函数（如 `generateImage-*`）
+
+如果环境里通过控制台「一键创建云函数」单独创建了生图云函数（如 `https://<ENV_ID>.api.tcloudbasegateway.com/v1/functions/generateImage-N9pKF6`），可在 Provider 的 `providerScript.upstreamImageUrl`（对应环境变量 `UPSTREAM_IMAGE_URL`）填写该函数地址；无需重新部署 `aiProxy`，适配器会自动路由 `hy-image-v3.5-preview` 生图请求并兼容其 `{ success, imageUrl, assembledHistory }` 返回结构。
+
+- **多轮连续改图（Chat / Responses / Claude）**：adapter 会以生成图片 URL 与 `response_id` 为键缓存 12 小时内的 `assembledHistory` 与 `session`；当客户端在后续轮次提交修改指令时，自动过滤 Codex 的 `# AGENTS.md` / `<environment_context>` 前导并将上一轮 `assembledHistory` 与 `session` 回灌给 `hy-image-v3.5-preview`（即使进程重启缓存失效，也会自动将上一轮助手回复的图片 URL 提取为 `image_url` 参考图继续编辑）。
+- **生图串行排队与 429 限流识别**：adapter 对 `hy-image-v3.5-preview` 采用本地单并发串行排队（不阻塞普通文本模型并发），并从 `request_error` 嵌套报错文本中识别 `EXCEED_CONCURRENT_REQUEST_LIMIT` 等限流错误映射为 HTTP `429`，避免触发无意义的协议回退重试与软熔断。

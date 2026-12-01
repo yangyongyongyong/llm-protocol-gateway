@@ -17,6 +17,8 @@ import {
     isZCodeConnectKind,
     OAUTH_USAGE_POLL_MS,
     OAUTH_USAGE_STORAGE_PREFIX,
+    readUIUsageAutoPollEnabled,
+    UI_USAGE_AUTO_POLL_EVENT,
     peerProviderCardAuthLabel,
     providerConnectKind,
     resetHint,
@@ -209,6 +211,7 @@ function usagePollSchedule() {
     if (typeof window === 'undefined') return;
     if (usageTimer != null) window.clearTimeout(usageTimer);
     usageTimer = null;
+    if (!readUIUsageAutoPollEnabled()) return;
     let delay = Infinity;
     const now = Date.now();
     for (const entry of usageEntries.values()) {
@@ -229,6 +232,7 @@ function usagePollTick() {
 
 /** 发掉所有到期的额度请求；refresh=true 时订阅着的全部强制刷新。 */
 function sendUsageRequests(refresh: boolean) {
+    if (!refresh && !readUIUsageAutoPollEnabled()) return;
     const gateOpen = usageGateOpen();
     for (const [accountKey, entry] of usageEntries) {
         if (entry.listeners.size === 0) continue;
@@ -356,7 +360,13 @@ export function useAccountUsageReport<T extends { available?: boolean; error?: s
     entry.listeners.add(publish);
     publish();
     usagePollSchedule();
+    const onToggle = () => {
+      if (readUIUsageAutoPollEnabled()) usagePollSchedule();
+      else if (usageTimer != null) { window.clearTimeout(usageTimer); usageTimer = null; }
+    };
+    window.addEventListener(UI_USAGE_AUTO_POLL_EVENT, onToggle);
     return () => {
+      window.removeEventListener(UI_USAGE_AUTO_POLL_EVENT, onToggle);
       entry.listeners.delete(publish);
       if (entry.listeners.size === 0) releaseUsageAccount(accountKey);
       else usagePollSchedule();

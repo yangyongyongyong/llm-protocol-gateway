@@ -62,6 +62,8 @@ func (s *Server) buildMonitoringService() (*monitoring.Service, *monitoringSourc
 // MonitoringService exposes the running service (nil before StartMonitoring).
 func (s *Server) MonitoringService() *monitoring.Service { return s.monitoring }
 
+// startModelMonitor 仅在用户显式开启监控自动探测（事件驱动或每日巡检）时
+// 周期拉取账号模型列表，默认不主动向外发起任何请求。
 func (s *Server) startModelMonitor(ctx context.Context) {
 	timer := time.NewTimer(modelMonitorFirstDelay)
 	defer timer.Stop()
@@ -70,7 +72,12 @@ func (s *Server) startModelMonitor(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			s.runModelMonitor()
+			if s.monitoringStore != nil {
+				cfg := monitoring.NewConfig(s.monitoringStore).Probe()
+				if cfg.EventDriven.Enabled || cfg.Daily.Enabled {
+					s.runModelMonitor()
+				}
+			}
 			timer.Reset(modelMonitorInterval)
 		}
 	}

@@ -200,3 +200,49 @@ func TestRunProbeTickWithoutTrafficSendsNothing(t *testing.T) {
 		t.Fatalf("the tick must not write a probe config: %s", raw)
 	}
 }
+
+// TestDisabledProbeSwitchesStopAllAutomaticProbes 验证将事件驱动与每日巡检开关关闭后，
+// 即使处在巡检窗口且有近期真实流量，后台 tick 也绝不自动发探测请求。
+func TestDisabledProbeSwitchesStopAllAutomaticProbes(t *testing.T) {
+	calls := 0
+	upstream := chatUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{}`)
+	})
+	db := newProberTestStore(t)
+	raw, _ := json.Marshal(map[string]any{
+		"eventDriven": map[string]any{"enabled": false},
+		"daily":       map[string]any{"enabled": false, "windowStart": "00:00", "windowEnd": "23:59"},
+	})
+	if err := db.SetSetting("monitor_probe", string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	server, _ := newQuotaTestServer(t, upstream.URL)
+	server.monitoringStore = db
+	server.requestLogStore = &quotaStubLogStore{query: func(query monitor.RequestLogQuery) (monitor.RequestLogPage, error) {
+		if query.Status != "2xx" || query.ProviderID == "" {
+			return monitor.RequestLogPage{}, nil
+		}
+		return monitor.RequestLogPage{Items: []monitor.RequestLog{{ProviderID: query.ProviderID, Status: 200, Time: time.Now().Add(-time.Hour)}}}, nil
+	}}
+
+	server.runProbeTick(context.Background(), time.Date(2026, 11, 27, 4, 30, 0, 0, time.Local).UTC())
+	server.runProbeTick(context.Background(), time.Date(2026, 11, 27, 16, 1, 10, 0, time.Local).UTC())
+	if calls != 0 {
+		t.Fatalf("disabled probe switches sent %d automatic probes, want 0", calls)
+	}
+}
+
+// TestLiveProbeTargetsExcludesPeerProviders 验证即使下游开启了监控轻探测，也不会把
+// authType=peer 的上游网关互联成员列入自动探测列表。
+func TestLiveProbeTargetsExcludesPeerProviders(t *testing.T) {
+	server, _ := newQuotaTestServer(t, "https://example.com",
+		domain.Provider{ID: "local-api", Name: "local", Protocol: domain.ProtocolOpenAIChat, AuthType: domain.AuthTypeAPIKey, BaseURL: "https://a.example/v1", DefaultModel: "m1"},
+		domain.Provider{ID: "peer-upstream", Name: "peer", Protocol: domain.ProtocolOpenAIChat, AuthType: domain.AuthTypePeer, BaseURL: "https://up.example", DefaultModel: "Dalle3"},
+	)
+	targets := server.liveProbeTargets()
+	if len(targets) != 1 || targets[0].ID != "local-api" {
+		t.Fatalf("liveProbeTargets = %+v, want only [local-api]", targets)
+	}
+}

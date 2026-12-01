@@ -201,6 +201,80 @@ func apiKeyCatalogModelIDs(key domain.APIKey) []string {
 	return out
 }
 
+// desktopAliasCandidatesForChain 汇总路由整条链路各 Provider 的模型与 Key 自定义目录，
+// 供 provider_index 模式下反查 Claude Desktop 的 anthropic/gw-<hash> 别名。
+func desktopAliasCandidatesForChain(router *Router, route domain.Route, key domain.APIKey, gatewayKeyMatched bool) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, 32)
+	appendID := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[strings.ToLower(id)] {
+			return
+		}
+		seen[strings.ToLower(id)] = true
+		out = append(out, id)
+	}
+	if router != nil {
+		for _, entry := range apiKeyProviderEntries(route.ProviderID, key) {
+			if p, err := router.ProviderByID(entry.ProviderID); err == nil {
+				for _, item := range desktopAliasCandidates(p, key, gatewayKeyMatched) {
+					appendID(item)
+				}
+			}
+		}
+	}
+	if len(out) == 0 {
+		if p, err := router.ProviderForRoute(route); err == nil {
+			for _, item := range desktopAliasCandidates(p, key, gatewayKeyMatched) {
+				appendID(item)
+			}
+		}
+	}
+	return out
+}
+
+// chainHasExactModel 检查链路上是否有任意 Provider 在其模型目录中直接声明了该 ID（含 [1m] 等后缀）。
+func chainHasExactModel(router *Router, route domain.Route, key domain.APIKey, model string) bool {
+	if router == nil || strings.TrimSpace(model) == "" {
+		return false
+	}
+	for _, entry := range apiKeyProviderEntries(route.ProviderID, key) {
+		if p, err := router.ProviderByID(entry.ProviderID); err == nil && providerHasModel(p, model) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveExplicitModelForProviderIndex 在 provider_index 模式下解析客户端直接请求的非 pN/default 具体模型名：
+// 还原 Desktop 哈希别名、按需剥离 [1m] 标记并应用 Claude/Key 模型别名映射，但绝不拿第 1 行的
+// key.ModelOverride 或旧会话模型覆盖请求本身。
+func resolveExplicitModelForProviderIndex(router *Router, route domain.Route, key domain.APIKey, rawRequestModel string) (model string, logModel string) {
+	clientModel := strings.TrimSpace(rawRequestModel)
+	saidModel := clientModel
+	if resolved := desktopModelForAlias(clientModel, desktopAliasCandidatesForChain(router, route, key, true)); resolved != clientModel {
+		clientModel = resolved
+	}
+	if trimmed := stripClaudeContextTag(clientModel); trimmed != clientModel && !chainHasExactModel(router, route, key, clientModel) {
+		clientModel = trimmed
+	}
+	working := resolveClaudeModelAlias(clientModel)
+	working, _ = resolveAPIKeyModelAlias(key.ModelAliases, working)
+	model = strings.TrimSpace(working)
+	if model == "" {
+		model = "request-model-not-set"
+	}
+	logModel = model
+	if saidModel != "" && saidModel != model {
+		if strings.EqualFold(stripClaudeContextTag(saidModel), model) {
+			logModel = model
+		} else {
+			logModel = saidModel + " -> " + model
+		}
+	}
+	return model, logModel
+}
+
 func resolveConsumerModel(router *Router, route domain.Route, key domain.APIKey, gatewayKeyMatched bool, rawRequestModel string) (model string, logModel string) {
 	provider, err := router.ProviderForRoute(route)
 	if err != nil {
@@ -216,12 +290,13 @@ func resolveConsumerModel(router *Router, route domain.Route, key domain.APIKey,
 	// first using the same candidate set /models published.
 	if gatewayKeyMatched && isScheduleModeProviderIndex(key.ScheduleMode) {
 		candidate := strings.TrimSpace(rawRequestModel)
-		if resolved := desktopModelForAlias(candidate, desktopAliasCandidates(provider, key, true)); resolved != candidate {
+		if resolved := desktopModelForAlias(candidate, desktopAliasCandidatesForChain(router, route, key, true)); resolved != candidate {
 			candidate = resolved
 		}
 		if _, ok := providerIndexAliasIndex(candidate); ok {
 			return candidate, candidate
 		}
+		return resolveExplicitModelForProviderIndex(router, route, key, rawRequestModel)
 	}
 	return resolveConsumerModelOnProvider(provider, key, gatewayKeyMatched, rawRequestModel)
 }

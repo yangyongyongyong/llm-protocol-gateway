@@ -105,3 +105,97 @@ test('截断不交付残缺调用，畸形并行结果报错', async () => {
     assert.equal(proxy.requests(), 1)
   }
 })
+
+
+function makeImageProxy(generateImage) {
+  /** 构造模拟 createImageModel 的隔离云函数实例，验证 hy-image-v3.5-preview 协议。 */
+  const exports = {}
+  let usedProvider = ""
+  let requests = 0
+  runInNewContext(source, {
+    exports,
+    process: { env: { TCB_ENV: "test-only" } },
+    require(id) {
+      assert.equal(id, "@cloudbase/node-sdk")
+      return {
+        init: () => ({
+          ai: () => ({
+            createModel: () => ({ generateText: async () => ({}) }),
+            createImageModel: (provider) => {
+              usedProvider = provider
+              return {
+                generateImage(input) {
+                  requests++
+                  return generateImage(input)
+                },
+              }
+            },
+          }),
+        }),
+      }
+    },
+  })
+  return {
+    main: exports.main,
+    provider: () => usedProvider,
+    requests: () => requests,
+  }
+}
+
+test("ping 默认模型包含 hy-image-v3.5-preview 且声明 images 能力", async () => {
+  const proxy = makeProxy(async () => ({}))
+  const res = JSON.parse(JSON.stringify(await proxy.main({ action: "ping" })))
+  assert.equal(res.ok, true)
+  assert.ok(res.models.includes("hy-image-v3.5-preview"))
+  assert.ok(res.protocols.includes("images"))
+})
+
+test("hy-image-v3.5-preview 文生图与图生图透传参数并返回图片元信息", async () => {
+  const proxy = makeImageProxy(async (input) => {
+    assert.equal(input.model, "hy-image-v3.5-preview")
+    assert.equal(input.size, "4096x4096")
+    assert.equal(input.seed, 42)
+    assert.equal(input.footnote, "CloudBase")
+    assert.equal(input.session, "sess-1")
+    assert.equal(input.use_search_tool.value, true)
+    assert.equal(input.messages[0].content[1].image_url.url, "https://example.com/ref.png")
+    return {
+      id: "img_1",
+      created: 1700000000,
+      choices: [{ index: 0, delta: { image: { url: "https://cdn.example.com/out.png", width: 4096, height: 4096, source: "hunyuan", tool_call_id: "tc_1" } }, finish_reason: null }],
+      tokenhub_usage: { total_tokens: 100 },
+      assembled_history: [{ role: "assistant", content: "done" }],
+      request_id: "req_img_1",
+    }
+  })
+  const res = JSON.parse(JSON.stringify(await proxy.main({
+    action: "image",
+    model: "hy-image-v3.5-preview",
+    prompt: "参考风格画一只猫",
+    image: "https://example.com/ref.png",
+    size: "4096x4096",
+    seed: 42,
+    footnote: "CloudBase",
+    session: "sess-1",
+    use_search_tool: true,
+  })))
+  assert.equal(proxy.provider(), "cloudbase")
+  assert.equal(proxy.requests(), 1)
+  assert.equal(res.image.url, "https://cdn.example.com/out.png")
+  assert.equal(res.image.width, 4096)
+  assert.equal(res.image.height, 4096)
+  assert.equal(res.usage.total_tokens, 100)
+  assert.equal(res.assembled_history.length, 1)
+  assert.equal(res.request_id, "req_img_1")
+})
+
+test("生图响应缺少 image.url 时报 INVALID_UPSTREAM_RESPONSE 且不重试其他通道", async () => {
+  const proxy = makeImageProxy(async () => ({ choices: [{ delta: {} }] }))
+  const res = JSON.parse(JSON.stringify(await proxy.main({
+    action: "image",
+    model: "hy-image-v3.5-preview",
+    prompt: "draw a cat",
+  })))
+  assert.equal(res.error.code, "INVALID_UPSTREAM_RESPONSE")
+  assert.equal(proxy.requests(), 1)
+})

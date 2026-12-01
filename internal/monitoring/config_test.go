@@ -86,3 +86,11 @@ func TestDigestIntervalBoundsAndFallback(t *testing.T) {
 		t.Fatalf("stored out-of-range digestMinutes read back as %d, want 15", got)
 	}
 }
+
+// TestDefaultProbeConfigEnablesProbesWithSwitches 验证监控轻探测默认开启，且可通过开关关闭。
+func TestDefaultProbeConfigEnablesProbesWithSwitches(t *testing.T) {
+	cfg := DefaultProbeConfig()
+	if !cfg.EventDriven.Enabled || !cfg.Daily.Enabled {
+		t.Fatalf("default probe config must enable switches by default, got %+v", cfg)
+	}
+}

@@ -1185,6 +1185,14 @@ type RouteDecision struct {
 
 // DataPaths lists absolute filesystem locations for user-level gateway data.
 // All of these live outside the macOS .app bundle so App updates keep state.
+// BackgroundAutoSettings 记录后台自动向外部/上游发请求的各类开关（零值 = 默认开启）。
+type BackgroundAutoSettings struct {
+	OAuthUsageRefreshDisabled  bool `json:"oauthUsageRefreshDisabled,omitempty"`
+	FailoverRecoveryDisabled   bool `json:"failoverRecoveryDisabled,omitempty"`
+	PeerUpstreamSyncDisabled   bool `json:"peerUpstreamSyncDisabled,omitempty"`
+	ProtocolAutoDetectDisabled bool `json:"protocolAutoDetectDisabled,omitempty"`
+}
+
 type DataPaths struct {
 	DataDir             string `json:"dataDir"`
 	ConfigFile          string `json:"configFile"`
@@ -1235,6 +1243,9 @@ type GatewayState struct {
 	// HostMetricsDisabled turns off the machine-status sampler and its endpoints.
 	// False (the zero value) preserves the historical always-on behavior.
 	HostMetricsDisabled bool `json:"hostMetricsDisabled,omitempty"`
+	// BackgroundAuto 控制后台周期刷新、故障恢复探测、互联同步与保存时自动协议探测；
+	// 各字段使用 *Disabled 语义，零值即默认开启，保证开箱体验且可在控制台随时关闭。
+	BackgroundAuto BackgroundAutoSettings `json:"backgroundAuto,omitempty"`
 	// WebExposed controls whether the HTTP server binds all interfaces (0.0.0.0)
 	// so LAN / tunnel clients can reach the management UI and APIs. When false,
 	// the server listens on 127.0.0.1 only (local App / loopback).

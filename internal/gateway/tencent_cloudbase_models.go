@@ -39,6 +39,7 @@ var tencentCloudBaseGrowthModelBudgets = map[string]tencentCloudBaseModelBudget{
 	"hy4-preview":              {contextLength: 1_000_000, maxOutputTokens: 16_384},
 	"deepseek-v4.1-flash":      {contextLength: 1_000_000, maxOutputTokens: 16_384},
 	"deepseek-v4.1-flash-1017": {contextLength: 1_000_000, maxOutputTokens: 16_384},
+	"hy-image-v3.5-preview":    {contextLength: 128_000, maxOutputTokens: 16_384},
 }
 
 type tencentCloudBaseProxyPing struct {

@@ -180,3 +180,137 @@ func TestProviderIndexDesktopHashAliasResolvesToPN(t *testing.T) {
 		t.Fatalf("desktop hash alias resolved to %q/%q, want p3", model, logModel)
 	}
 }
+
+// TestProviderIndexExplicitModelsBypassSessionPinAndRow1Override 验证在 provider_index 模式下：
+// 1) 同一会话内切换 pN 或直接请求具体模型时，绝不优先沿用会话之前的 Provider 或模型（也不写入 sessionPin）；
+// 2) 客户端直接请求第 2/3 行锁定的模型或某行目录模型时，精确映射到对应行与模型，不被第 1 行的 ModelOverride 覆盖；
+// 3) Key 级 ModelAliases（例如 fast -> m2）同样按目标模型准确映射到匹配行。
+func TestProviderIndexExplicitModelsBypassSessionPinAndRow1Override(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	type hit struct {
+		provider string
+		model    string
+	}
+	var hits []hit
+
+	makeUpstream := func(providerName string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var payload map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			model, _ := payload["model"].(string)
+			mu.Lock()
+			hits = append(hits, hit{provider: providerName, model: model})
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "chatcmpl-explicit", "object": "chat.completion",
+				"choices": []any{map[string]any{"index": 0, "finish_reason": "stop", "message": map[string]any{"role": "assistant", "content": providerName + ":" + model}}},
+				"usage":   map[string]any{"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+			})
+		}))
+	}
+
+	up1 := makeUpstream("prov1")
+	defer up1.Close()
+	up2 := makeUpstream("prov2")
+	defer up2.Close()
+
+	providers := []domain.Provider{
+		{
+			ID: "prov1", Name: "prov1", Protocol: domain.ProtocolOpenAIChat,
+			AuthType: domain.AuthTypeAPIKey, BaseURL: up1.URL + "/v1", APIKeySource: "literal:sk-1",
+			DefaultModel: "m1",
+			Models: []domain.Model{
+				{ID: "m1", ProviderID: "prov1", Protocol: domain.ProtocolOpenAIChat},
+				{ID: "m3", ProviderID: "prov1", Protocol: domain.ProtocolOpenAIChat},
+			},
+		},
+		{
+			ID: "prov2", Name: "prov2", Protocol: domain.ProtocolOpenAIChat,
+			AuthType: domain.AuthTypeAPIKey, BaseURL: up2.URL + "/v1", APIKeySource: "literal:sk-2",
+			DefaultModel: "m2",
+			Models: []domain.Model{
+				{ID: "m2", ProviderID: "prov2", Protocol: domain.ProtocolOpenAIChat},
+				{ID: "m-catalog", ProviderID: "prov2", Protocol: domain.ProtocolOpenAIChat},
+			},
+		},
+	}
+	route := domain.Route{ID: "r1", Name: "r1", ProviderID: "prov1", OutputProtocol: domain.ProtocolOpenAIChat, Enabled: true}
+	key := domain.APIKey{
+		ID:                  "k-explicit",
+		Name:                "explicit",
+		Key:                 "sk-gw-explicit",
+		RouteID:             route.ID,
+		ModelOverride:       "m1",
+		ModelAliases:        map[string]string{"fast": "m2"},
+		FallbackProviderIDs: []string{"prov2", "prov1"},
+		FallbackModels:      []string{"m2", "m3"},
+		ScheduleMode:        scheduleModeProviderIndex,
+		Enabled:             true,
+		StreamEnabled:       true,
+	}
+	router := NewRouter(domain.GatewayState{
+		Providers: providers,
+		Routes:    []domain.Route{route},
+		APIKeys:   []domain.APIKey{key},
+	})
+	server := NewServer(router, monitor.NewStore())
+
+	call := func(model string) {
+		t.Helper()
+		body := `{"model":"` + model + `","stream":false,"messages":[{"role":"user","content":"hi"}]}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer sk-gw-explicit")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Session_id", "same-session-id")
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("model=%q status=%d body=%s", model, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 同一个 session_id 下连续切换模型：每次必须精确按请求模型映射，绝不沿用前一次模型或写 sessionPin。
+	call("p1")
+	call("p2")
+	call("m3")
+	call("m-catalog")
+	call("fast")
+	call("m1")
+
+	want := []hit{
+		{provider: "prov1", model: "m1"},
+		{provider: "prov2", model: "m2"},
+		{provider: "prov1", model: "m3"},
+		{provider: "prov2", model: "m-catalog"},
+		{provider: "prov2", model: "m2"},
+		{provider: "prov1", model: "m1"},
+	}
+	mu.Lock()
+	got := append([]hit(nil), hits...)
+	mu.Unlock()
+	if len(got) != len(want) {
+		t.Fatalf("hits len=%d want=%d (%#v)", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("turn %d hit=%+v, want %+v", i, got[i], want[i])
+		}
+	}
+	sessionKey := sessionAffinityKey(
+		httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
+		map[string]any{"session_id": "same-session-id"},
+		key.ID, route.ProviderID, key.ScheduleMode, key.FallbackProviderIDs...,
+	)
+	if pinned := server.sessionPins.sessionPin(sessionKey); pinned != "" {
+		t.Fatalf("provider_index must never write sessionPin, got %q", pinned)
+	}
+
+	// Desktop 哈希别名指向第 2 行目录模型时也要正确反查，不被第 1 行 ModelOverride 盖掉。
+	hashed := desktopModelAlias("m-catalog")
+	resolved, _ := resolveConsumerModel(router, route, key, true, hashed)
+	if resolved != "m-catalog" {
+		t.Fatalf("desktop hash for row2 catalog model = %q, want m-catalog", resolved)
+	}
+}

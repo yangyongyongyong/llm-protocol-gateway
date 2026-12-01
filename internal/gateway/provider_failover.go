@@ -1490,10 +1490,11 @@ func (s *Server) executeProtocolFlowWithFailover(
 		return status, usage, body, decision, model, err
 	}
 
+	providerIndexMode := isScheduleModeProviderIndex(matchedKey.ScheduleMode)
 	var providerIndexBinding providerChainEntry
 	providerIndexNumber := 0
 	providerIndexBound := false
-	if isScheduleModeProviderIndex(matchedKey.ScheduleMode) {
+	if providerIndexMode {
 		if number, ok := providerIndexAliasIndex(model); ok {
 			entry, err := providerIndexEntryForKey(route, matchedKey, model)
 			if err != nil {
@@ -1563,8 +1564,29 @@ func (s *Server) executeProtocolFlowWithFailover(
 	sessionKey := ""
 	attempts := []string(nil)
 	pinnedProviderID := ""
+	var explicitEntries []providerChainEntry
+	providerIndexExplicit := providerIndexMode && !providerIndexBound
 	if providerIndexBound {
 		attempts = []string{providerIndexBinding.ProviderID}
+	} else if providerIndexExplicit {
+		// provider_index 模式下不读取也不写入会话粘性：不优先沿用会话之前的 Provider 或模型，
+		// 而是严格按照本次请求的模型准确映射到链路中匹配的行/Provider。
+		allowedSet := make(map[string]bool, len(chain))
+		for _, id := range chain {
+			allowedSet[id] = true
+		}
+		allEntries := apiKeyProviderEntries(route.ProviderID, matchedKey)
+		filteredEntries := make([]providerChainEntry, 0, len(allEntries))
+		for _, entry := range allEntries {
+			if allowedSet[entry.ProviderID] {
+				filteredEntries = append(filteredEntries, entry)
+			}
+		}
+		explicitEntries, _ = s.selectProviderIndexExplicitEntries(route, matchedKey, filteredEntries, model)
+		attempts = make([]string, len(explicitEntries))
+		for idx, entry := range explicitEntries {
+			attempts[idx] = entry.ProviderID
+		}
 	} else {
 		sessionKey = sessionAffinityKey(r, req, matchedKey.ID, route.ProviderID, matchedKey.ScheduleMode, matchedKey.FallbackProviderIDs...)
 		attempts = s.failoverAttemptOrder(scheduleInput{
@@ -1583,7 +1605,7 @@ func (s *Server) executeProtocolFlowWithFailover(
 	// candidate skipped, or the whole chain failing) must not leave the
 	// conversation anchored to an account that never answered it.
 	reservedProviderID := ""
-	if !providerIndexBound && isScheduleModeSpread(matchedKey.ScheduleMode) && sessionKey != "" && pinnedProviderID == "" && len(attempts) > 0 {
+	if !providerIndexMode && isScheduleModeSpread(matchedKey.ScheduleMode) && sessionKey != "" && pinnedProviderID == "" && len(attempts) > 0 {
 		reservedProviderID = attempts[0]
 		s.setSessionPinFor(sessionKey, reservedProviderID, spreadSessionAffinityTTL)
 	}
@@ -1643,6 +1665,15 @@ func (s *Server) executeProtocolFlowWithFailover(
 				continue
 			}
 			attemptKey.ModelOverride = override
+		} else if providerIndexExplicit {
+			// 显式模型请求在 provider_index 下只使用按模型匹配得到的精确覆盖（非锁定行时清空
+			// ModelOverride），绝不用第 1 行的固定模型或其它行的模型覆盖客户端请求的模型。
+			attemptKey.ModelOverride = explicitEntries[i].ModelOverride
+			if providerID != strings.TrimSpace(route.ProviderID) && !attemptServesClientProtocol(attemptDecision, clientProtocol, attemptProvider) {
+				s.logs.AddApp("warn", "provider failover skipped unsupported conversion", fmt.Sprintf("key=%s provider=%s %s->%s", matchedKey.ID, providerID, clientProtocol, attemptDecision.InputProtocol))
+				noteScheduleAttempt(r.Context(), monitor.RequestAttempt{ProviderID: providerID, Reason: attemptReasonUnsupportedConversion, Skipped: true})
+				continue
+			}
 		} else if providerID != strings.TrimSpace(route.ProviderID) {
 			override := apiKeyFallbackModelForProvider(matchedKey, providerID)
 			// 跨协议备选不再强制要求锁定模型：模型解析会按备选自己的目录兜底
@@ -1705,7 +1736,9 @@ func (s *Server) executeProtocolFlowWithFailover(
 					respBody = nativeWriter.BufferedBody()
 				}
 				s.noteKeyServingProvider(matchedKey.ID, providerID)
-				s.setSessionPinFor(sessionKey, providerID, s.sessionPinTTL(matchedKey.ScheduleMode))
+				if !providerIndexMode {
+					s.setSessionPinFor(sessionKey, providerID, s.sessionPinTTL(matchedKey.ScheduleMode))
+				}
 				served = true
 				qoderBlameBucketFrom(r.Context()).flush(s)
 				s.noteProviderUsage(providerID, usage)
@@ -1929,12 +1962,12 @@ func (s *Server) executeProtocolFlowWithFailover(
 		if providerID != strings.TrimSpace(route.ProviderID) {
 			desiredActive = providerID
 		}
-		pinnedThisTurn := providerIndexBound || (pinnedProviderID != "" && providerID == pinnedProviderID)
+		pinnedThisTurn := providerIndexMode || (pinnedProviderID != "" && providerID == pinnedProviderID)
 		// Spread mode is per conversation by definition: every conversation on
 		// this key sits somewhere else, so letting each of them write the
 		// key-level sticky provider would make it flip on every request (one
 		// row write each) and the value would mean nothing.
-		if !providerIndexBound && isScheduleModeSpread(matchedKey.ScheduleMode) && sessionKey != "" {
+		if !providerIndexMode && isScheduleModeSpread(matchedKey.ScheduleMode) && sessionKey != "" {
 			pinnedThisTurn = true
 		}
 		if !pinnedThisTurn && strings.TrimSpace(matchedKey.ActiveProviderID) != desiredActive {
@@ -1952,7 +1985,7 @@ func (s *Server) executeProtocolFlowWithFailover(
 		// not an answer: pinning the conversation to it would keep sending the
 		// next turns to an account that just refused this one.
 		if !attemptFailoverWorthy {
-			if !providerIndexBound {
+			if !providerIndexMode {
 				s.setSessionPinFor(sessionKey, providerID, s.sessionPinTTL(matchedKey.ScheduleMode))
 			}
 			served = true
@@ -2036,10 +2069,14 @@ func (s *Server) StartProviderFailoverRecovery(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-recoveryTimer.C:
-				s.recoverAPIKeyPreferredProviders(context.Background())
+				if !s.router.BackgroundAuto().FailoverRecoveryDisabled {
+					s.recoverAPIKeyPreferredProviders(context.Background())
+				}
 				recoveryTimer.Reset(providerRecoveryProbeInterval)
 			case <-reprobeTimer.C:
-				s.reprobeUnavailableProviders(context.Background())
+				if !s.router.BackgroundAuto().FailoverRecoveryDisabled {
+					s.reprobeUnavailableProviders(context.Background())
+				}
 				reprobeTimer.Reset(providerFailoverRecoveryInterval)
 			}
 		}
@@ -2235,6 +2272,93 @@ func (s *Server) decisionForAPIKey(route domain.Route, key domain.APIKey, fallba
 // 协议必须一路传到底：这里重算的那份 decision 决定了日志归属，也决定了
 // pass_through 还是 convert。用不带协议的老调用会把 route 上的 OutputProtocol
 // 又捡回来，等于把「一把 Key 多种协议」在临门一脚处废掉。
+// providerSupportsExplicitModel 检查 Provider 的模型目录或模型映射表是否覆盖了请求模型。
+func providerSupportsExplicitModel(provider domain.Provider, targetModel string) bool {
+	target := strings.TrimSpace(targetModel)
+	if target == "" {
+		return false
+	}
+	if providerHasModel(provider, target) {
+		return true
+	}
+	strippedTag := stripClaudeContextTag(target)
+	if strippedTag != target && providerHasModel(provider, strippedTag) {
+		return true
+	}
+	strippedPrefix := stripProviderModelPrefix(provider, strippedTag)
+	if strippedPrefix != strippedTag && providerHasModel(provider, strippedPrefix) {
+		return true
+	}
+	if mapped := applyProviderModelMapping(provider, strippedTag); mapped != strippedTag && strings.TrimSpace(mapped) != "" {
+		return true
+	}
+	return false
+}
+
+// selectProviderIndexExplicitEntries 在 provider_index 模式下按客户请求的真实模型准确映射链路行：
+//  1. 优先匹配行内锁定模型（ModelOverride 或缺省时的 DefaultModel）恰好等于请求模型的行；
+//  2. 其次匹配 Provider 模型目录或映射表包含该请求模型的行（清空行级 ModelOverride，避免覆盖请求模型）；
+//  3. 再次按链路顺序退回目录为空的透传 Provider，最后按链路顺序兜底（同样不注入其他行的 ModelOverride）。
+//
+// 整个过程绝不参考会话历史模型或会话粘性。
+func (s *Server) selectProviderIndexExplicitEntries(route domain.Route, key domain.APIKey, entries []providerChainEntry, rawRequestModel string) ([]providerChainEntry, string) {
+	resolvedModel, _ := resolveExplicitModelForProviderIndex(s.router, route, key, rawRequestModel)
+	target := strings.TrimSpace(resolvedModel)
+	if target == "" || target == "request-model-not-set" {
+		target = strings.TrimSpace(rawRequestModel)
+	}
+	targetBase := stripClaudeContextTag(target)
+
+	var exactMatches []providerChainEntry
+	var catalogMatches []providerChainEntry
+	var emptyCatalogMatches []providerChainEntry
+	var fallbackMatches []providerChainEntry
+	seenCatalog := map[string]bool{}
+	seenEmpty := map[string]bool{}
+	seenFallback := map[string]bool{}
+
+	for _, entry := range entries {
+		provider, err := s.router.ProviderByID(entry.ProviderID)
+		locked := strings.TrimSpace(entry.ModelOverride)
+		if locked == "" && err == nil {
+			locked = strings.TrimSpace(provider.DefaultModel)
+		}
+		if locked != "" && target != "" {
+			lockedBase := stripClaudeContextTag(locked)
+			mappedTarget := target
+			if err == nil {
+				mappedTarget = applyProviderModelMapping(provider, targetBase)
+			}
+			if strings.EqualFold(locked, target) || strings.EqualFold(lockedBase, targetBase) || strings.EqualFold(locked, mappedTarget) {
+				exactMatches = append(exactMatches, providerChainEntry{ProviderID: entry.ProviderID, ModelOverride: locked})
+			}
+		}
+		if !seenCatalog[entry.ProviderID] && err == nil && providerSupportsExplicitModel(provider, target) {
+			seenCatalog[entry.ProviderID] = true
+			catalogMatches = append(catalogMatches, providerChainEntry{ProviderID: entry.ProviderID})
+		}
+		if !seenEmpty[entry.ProviderID] && err == nil && len(provider.Models) == 0 {
+			seenEmpty[entry.ProviderID] = true
+			emptyCatalogMatches = append(emptyCatalogMatches, providerChainEntry{ProviderID: entry.ProviderID})
+		}
+		if !seenFallback[entry.ProviderID] {
+			seenFallback[entry.ProviderID] = true
+			fallbackMatches = append(fallbackMatches, providerChainEntry{ProviderID: entry.ProviderID})
+		}
+	}
+
+	if len(exactMatches) > 0 {
+		return exactMatches, target
+	}
+	if len(catalogMatches) > 0 {
+		return catalogMatches, target
+	}
+	if len(emptyCatalogMatches) > 0 {
+		return emptyCatalogMatches, target
+	}
+	return fallbackMatches, target
+}
+
 func (s *Server) decisionForAPIKeyProtocolRequest(route domain.Route, key domain.APIKey, fallback domain.RouteDecision, sessionKey string, clientProtocol domain.Protocol, requestModel string) domain.RouteDecision {
 	if isScheduleModeProviderIndex(key.ScheduleMode) {
 		if _, ok := providerIndexAliasIndex(requestModel); ok {
@@ -2247,6 +2371,32 @@ func (s *Server) decisionForAPIKeyProtocolRequest(route domain.Route, key domain
 			}
 			return fallback
 		}
+		allEntries := apiKeyProviderEntries(route.ProviderID, key)
+		rawChain := make([]string, len(allEntries))
+		for idx, entry := range allEntries {
+			rawChain[idx] = entry.ProviderID
+		}
+		allowed := s.allowedProviderChainForKey(key, rawChain)
+		allowedSet := make(map[string]bool, len(allowed))
+		for _, id := range allowed {
+			allowedSet[id] = true
+		}
+		filtered := make([]providerChainEntry, 0, len(allEntries))
+		for _, entry := range allEntries {
+			if allowedSet[entry.ProviderID] {
+				filtered = append(filtered, entry)
+			}
+		}
+		if len(filtered) == 0 {
+			return fallback
+		}
+		explicit, _ := s.selectProviderIndexExplicitEntries(route, key, filtered, requestModel)
+		if len(explicit) > 0 {
+			if decision, err := s.router.DecideForProviderProtocol(route.ID, explicit[0].ProviderID, clientProtocol); err == nil {
+				return decision
+			}
+		}
+		return fallback
 	}
 	return s.decisionForAPIKeyProtocol(route, key, fallback, sessionKey, clientProtocol)
 }

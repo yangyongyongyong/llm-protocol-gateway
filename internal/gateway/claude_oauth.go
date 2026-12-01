@@ -630,6 +630,9 @@ func (s *Server) finishClaudeOAuthExchange(providerID, flowID string, pending cl
 // connected Claude OAuth providers (one-shot at startup; older connections
 // were created before the profile fetch existed).
 func (s *Server) BackfillClaudeOAuthAccountLabels() {
+	if s.router.BackgroundAuto().OAuthUsageRefreshDisabled {
+		return
+	}
 	go func() {
 		for _, provider := range s.router.State().Providers {
 			if provider.Deleted {

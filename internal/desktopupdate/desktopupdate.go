@@ -78,6 +78,8 @@ type Settings struct {
 	RollbackGraceMinutes int  `json:"rollbackGraceMinutes"`
 }
 
+// DefaultSettings 返回桌面端更新默认设置：默认开启自动检查、下载与安装，
+// 用户可随时在桌面端「更新设置」中按需关闭。
 func DefaultSettings() Settings {
 	return Settings{
 		AutoCheck:            true,

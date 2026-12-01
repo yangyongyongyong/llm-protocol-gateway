@@ -579,6 +579,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /__settings/log-2xx-bodies", s.handleSetLog2xxBodies)
 	mux.HandleFunc("PATCH /__settings/usage-batch", s.handleSetUsageBatch)
 	mux.HandleFunc("PATCH /__settings/host-metrics", s.handleSetHostMetrics)
+	mux.HandleFunc("GET /__settings/background-auto", s.handleGetBackgroundAuto)
+	mux.HandleFunc("PATCH /__settings/background-auto", s.handleSetBackgroundAuto)
 	// Monitoring center: the unified event stream. The legacy /__alerts* routes
 	// and their scanner are gone; multi_ip/concurrent_ip detection now runs in
 	// the monitoring collector, and MigrateMonitoringV1 still folds the frozen
@@ -2133,6 +2135,65 @@ func (s *Server) handleSetLog2xxBodies(w http.ResponseWriter, r *http.Request) {
 // when it launches, so changing them live would race with it.
 // handleSetHostMetrics toggles the machine-status sampler. The setting is
 // persisted with the rest of the gateway state, so a restart keeps the choice.
+// backgroundAutoResponse 把 *Disabled 配置转成前端友好的“已开启”布尔值。
+func backgroundAutoResponse(cfg domain.BackgroundAutoSettings) map[string]bool {
+	return map[string]bool{
+		"oauthUsageRefresh":  !cfg.OAuthUsageRefreshDisabled,
+		"failoverRecovery":   !cfg.FailoverRecoveryDisabled,
+		"peerUpstreamSync":   !cfg.PeerUpstreamSyncDisabled,
+		"protocolAutoDetect": !cfg.ProtocolAutoDetectDisabled,
+	}
+}
+
+// handleGetBackgroundAuto 返回后台自动请求各类开关当前状态（默认全开）。
+func (s *Server) handleGetBackgroundAuto(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, backgroundAutoResponse(s.router.BackgroundAuto()))
+}
+
+// handleSetBackgroundAuto 更新并持久化后台自动请求开关（支持局部字段修改，热生效）。
+func (s *Server) handleSetBackgroundAuto(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	var payload struct {
+		OAuthUsageRefresh  *bool `json:"oauthUsageRefresh"`
+		FailoverRecovery   *bool `json:"failoverRecovery"`
+		PeerUpstreamSync   *bool `json:"peerUpstreamSync"`
+		ProtocolAutoDetect *bool `json:"protocolAutoDetect"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid background-auto json: "+err.Error())
+		return
+	}
+	prev := s.router.BackgroundAuto()
+	next := prev
+	if payload.OAuthUsageRefresh != nil {
+		next.OAuthUsageRefreshDisabled = !*payload.OAuthUsageRefresh
+	}
+	if payload.FailoverRecovery != nil {
+		next.FailoverRecoveryDisabled = !*payload.FailoverRecovery
+	}
+	if payload.PeerUpstreamSync != nil {
+		next.PeerUpstreamSyncDisabled = !*payload.PeerUpstreamSync
+	}
+	if payload.ProtocolAutoDetect != nil {
+		next.ProtocolAutoDetectDisabled = !*payload.ProtocolAutoDetect
+	}
+	s.router.SetBackgroundAuto(next)
+	if err := s.saveState(); err != nil {
+		s.router.SetBackgroundAuto(prev)
+		writeOpenAIError(w, http.StatusInternalServerError, "failed to save background-auto setting: "+err.Error())
+		return
+	}
+	if s.logs != nil {
+		s.logs.AddApp("info", "background auto-request settings updated", fmt.Sprintf("%+v", backgroundAutoResponse(next)))
+	}
+	writeJSON(w, http.StatusOK, backgroundAutoResponse(next))
+}
+
 func (s *Server) handleSetHostMetrics(w http.ResponseWriter, r *http.Request) {
 	var payload struct {
 		Enabled *bool `json:"enabled"`
@@ -3095,6 +3156,9 @@ func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			writeOpenAIError(w, http.StatusBadRequest, err.Error())
 			return
+		}
+		if providerScriptSet && scriptPatch != nil && strings.TrimSpace(scriptPatch.UpstreamImageURL) != "" {
+			hydrated.ProviderScript.UpstreamImageURL = strings.TrimSpace(scriptPatch.UpstreamImageURL)
 		}
 		provider.CustomProviderID = hydrated.CustomProviderID
 		provider.Protocol = hydrated.Protocol
@@ -5891,6 +5955,15 @@ func (s *Server) handleClaudeCountTokens(w http.ResponseWriter, r *http.Request)
 				return
 			}
 			logModel = finalizeRequestLogModel(logModel, model, model)
+		} else if provider, providerErr := s.router.ProviderByID(decision.ProviderID); providerErr == nil {
+			// 显式模型请求在 provider_index 下不套用首选行的 ModelOverride，按选中 Provider 精确映射。
+			clearedKey := matchedKey
+			clearedKey.ModelOverride = ""
+			resolved, _ := resolveConsumerModelOnProvider(provider, clearedKey, true, model)
+			if strings.TrimSpace(resolved) != "" {
+				model = resolved
+				logModel = finalizeRequestLogModel(logModel, model, model)
+			}
 		}
 	}
 	if model == "" || model == "request-model-not-set" {

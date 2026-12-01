@@ -22,7 +22,9 @@ func (s *Server) StartOAuthUsageBackgroundRefresh(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-timer.C:
-				s.refreshAllOAuthUsage(context.Background())
+				if !s.router.BackgroundAuto().OAuthUsageRefreshDisabled {
+					s.refreshAllOAuthUsage(context.Background())
+				}
 				timer.Reset(time.Hour)
 			}
 		}
@@ -48,7 +50,9 @@ func (s *Server) StartChatGPTTokenBackgroundRefresh(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-timer.C:
-				s.refreshAllChatGPTTokens()
+				if !s.router.BackgroundAuto().OAuthUsageRefreshDisabled {
+					s.refreshAllChatGPTTokens()
+				}
 				timer.Reset(15 * time.Minute)
 			}
 		}
@@ -102,7 +106,9 @@ func (s *Server) StartClaudeTokenBackgroundRefresh(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-timer.C:
-				s.refreshAllClaudeTokens()
+				if !s.router.BackgroundAuto().OAuthUsageRefreshDisabled {
+					s.refreshAllClaudeTokens()
+				}
 				timer.Reset(15 * time.Minute)
 			}
 		}

@@ -448,7 +448,8 @@ func (s *Server) liveProbeTargets() []domain.Provider {
 	state := s.router.State()
 	out := make([]domain.Provider, 0, len(state.Providers))
 	for _, provider := range state.Providers {
-		if provider.Deleted || provider.Disabled {
+		if provider.Deleted || provider.Disabled || provider.AuthType == domain.AuthTypePeer {
+			// 对端互联成员由上游网关自行监控，不在下游自动探测，避免空闲时持续打上游。
 			continue
 		}
 		if lightProbeModel(provider) == "" {

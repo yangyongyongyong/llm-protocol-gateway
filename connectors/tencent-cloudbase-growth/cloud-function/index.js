@@ -13,6 +13,8 @@
 
 const tcb = require('@cloudbase/node-sdk')
 
+const IMAGE_MODEL_ID = 'hy-image-v3.5-preview'
+
 const DEFAULT_MODELS = [
   'hy3',
   'hy3-preview',
@@ -21,6 +23,7 @@ const DEFAULT_MODELS = [
   'hy4-preview',
   'deepseek-v4.1-flash',
   'deepseek-v4.1-flash-1017',
+  IMAGE_MODEL_ID,
 ]
 
 let app
@@ -47,6 +50,11 @@ function allowedModels() {
   return [...(configuredModels() || DEFAULT_MODELS)]
 }
 
+function isImageModel(model) {
+  /** 判断是否为 CloudBase 生图模型（目前主力支持 hy-image-v3.5-preview）。 */
+  return String(model || '').trim().toLowerCase() === IMAGE_MODEL_ID
+}
+
 function providerCandidates(event, model) {
   /** 按调用方提示、环境变量、模型系列依次选择 CloudBase SDK provider。 */
   const requested = []
@@ -56,6 +64,16 @@ function providerCandidates(event, model) {
   if (requested.length === 0) {
     requested.push(...(model.toLowerCase().startsWith('hy') ? ['hunyuan-v3', 'cloudbase'] : ['cloudbase', 'hunyuan-v3']))
   }
+  return [...new Set(requested.map((item) => String(item || '').trim()).filter(Boolean))]
+}
+
+function imageProviderCandidates(event) {
+  /** 生图模型 hy-image-v3.5-preview 官方约定走 cloudbase provider。 */
+  const requested = []
+  if (Array.isArray(event.providerHints)) requested.push(...event.providerHints)
+  if (typeof event.provider === 'string') requested.push(event.provider)
+  requested.push(...splitList(process.env.AI_PROXY_IMAGE_PROVIDERS))
+  if (requested.length === 0) requested.push('cloudbase')
   return [...new Set(requested.map((item) => String(item || '').trim()).filter(Boolean))]
 }
 
@@ -246,10 +264,114 @@ function generationCompletion(model, result, step, historyLength) {
   return completion(model, text, usage, calls, reason, reasoning)
 }
 
+function normalizeImageMessages(event) {
+  /** 把生图请求的 messages 或 prompt 归一成 hy-image-v3.5-preview 所需的多模态数组。 */
+  if (Array.isArray(event.messages) && event.messages.length > 0) {
+    return event.messages
+  }
+  const prompt = String(event.prompt || '').trim()
+  if (!prompt) return null
+  const content = [{ type: 'text', text: prompt }]
+  const refs = []
+  if (typeof event.image === 'string' && event.image.trim()) refs.push(event.image.trim())
+  if (Array.isArray(event.images)) {
+    for (const item of event.images) {
+      if (typeof item === 'string' && item.trim()) refs.push(item.trim())
+    }
+  }
+  for (const url of refs) {
+    content.push({ type: 'image_url', image_url: { url } })
+  }
+  return [{ role: 'user', content }]
+}
+
+function buildImageInput(model, messages, event) {
+  /** 构造 @cloudbase/node-sdk createImageModel().generateImage() 请求参数。 */
+  const input = { model, messages }
+  if (typeof event.size === 'string' && event.size.trim()) input.size = event.size.trim()
+  if (typeof event.seed === 'number' && Number.isFinite(event.seed) && event.seed >= 0) input.seed = Math.floor(event.seed)
+  if (typeof event.generate_max_pixels === 'number' && event.generate_max_pixels > 0) input.generate_max_pixels = Math.floor(event.generate_max_pixels)
+  if (typeof event.resize_max_pixels === 'number' && event.resize_max_pixels > 0) input.resize_max_pixels = Math.floor(event.resize_max_pixels)
+  if (typeof event.session === 'string' && event.session.trim()) input.session = event.session.trim()
+  if (typeof event.footnote === 'string' && event.footnote.trim()) input.footnote = event.footnote.trim().slice(0, 16)
+  if (event.use_search_tool && typeof event.use_search_tool === 'object') {
+    input.use_search_tool = { value: Boolean(event.use_search_tool.value) }
+  } else if (typeof event.use_search_tool === 'boolean') {
+    input.use_search_tool = { value: event.use_search_tool }
+  }
+  return input
+}
+
+function generationImageResult(model, result) {
+  /** 从 hy-image-v3.5-preview SDK 响应提取最终交付图片 URL、尺寸、历史和额度计数。 */
+  if (result?.error) {
+    const err = result.error
+    throw Object.assign(new Error(err.message || 'image generation failed'), {
+      code: err.code || 'UPSTREAM_ERROR',
+      request_id: err.request_id || result.request_id,
+    })
+  }
+  const choice = Array.isArray(result?.choices) ? result.choices[0] : null
+  const image = choice?.delta?.image
+  if (!image || typeof image.url !== 'string' || !image.url.trim()) {
+    invalidResponse('image model returned no image url')
+  }
+  const usageSource = result?.usage || result?.tokenhub_usage || {}
+  return {
+    id: result?.id || `img-cloudbase-${Date.now()}`,
+    object: 'image.chat.completion',
+    created: result?.created || Math.floor(Date.now() / 1000),
+    model,
+    image: {
+      url: image.url.trim(),
+      width: Number(image.width) || 0,
+      height: Number(image.height) || 0,
+      source: String(image.source || ''),
+      tool_call_id: String(image.tool_call_id || ''),
+    },
+    usage: chatUsage(usageSource, result?.usage),
+    assembled_history: Array.isArray(result?.assembled_history) ? result.assembled_history : [],
+    request_id: String(result?.request_id || ''),
+  }
+}
+
+async function handleImageGeneration(ai, model, event) {
+  /** 调用 @cloudbase/node-sdk createImageModel 执行文生图/图生图，并返回统一结构。 */
+  if (!isImageModel(model)) {
+    return { error: { code: 'MODEL_NOT_ALLOWED', message: `model ${model} does not support image generation` } }
+  }
+  const messages = normalizeImageMessages(event)
+  const invalid = validateMessages(messages)
+  if (invalid) return { error: { code: 'INVALID_REQUEST', message: invalid } }
+  if (typeof ai.createImageModel !== 'function') {
+    return { error: { code: 'UPSTREAM_ERROR', message: '@cloudbase/node-sdk does not provide ai.createImageModel; upgrade >= 3.18.3' } }
+  }
+
+  const input = buildImageInput(model, messages, event)
+  let lastError = null
+  const providers = imageProviderCandidates(event)
+  for (const provider of providers) {
+    try {
+      const result = await ai.createImageModel(provider).generateImage(input)
+      return generationImageResult(model, result)
+    } catch (error) {
+      lastError = error
+      if (errorCode(error) === 'INVALID_UPSTREAM_RESPONSE') break
+    }
+  }
+  return {
+    error: {
+      code: errorCode(lastError),
+      message: errorMessage(lastError),
+      providerHints: providers,
+    },
+  }
+}
+
 exports.main = async (event = {}) => {
-  /** 云函数入口：ping 不消耗模型额度，chat 只走允许的 SDK 通道。 */
+  /** 云函数入口：ping 不消耗模型额度，chat/image 走对应的 SDK 通道。 */
   if (event.action === 'ping') {
-    return { ok: true, envId: envId(), models: [...allowedModels()], protocols: ['chat', 'responses', 'claude'] }
+    return { ok: true, envId: envId(), models: [...allowedModels()], protocols: ['chat', 'responses', 'claude', 'images'] }
   }
 
   const model = String(event.model || '').trim()
@@ -258,17 +380,22 @@ exports.main = async (event = {}) => {
   if (allowed && !allowed.has(model)) {
     return { error: { code: 'MODEL_NOT_ALLOWED', message: `model ${model} is not allowed by AI_PROXY_ALLOWED_MODELS` } }
   }
-  const messages = event.messages
-  const invalid = validateMessages(messages)
-  if (invalid) return { error: { code: 'INVALID_REQUEST', message: invalid } }
 
   const currentEnv = envId()
   if (!currentEnv) return { error: { code: 'TCB_ENV_MISSING', message: 'TCB_ENV or ENV_ID is not available in the cloud function' } }
   if (!app || initializedEnv !== currentEnv) {
-    app = tcb.init({ env: currentEnv, timeout: 120000 })
+    app = tcb.init({ env: currentEnv, timeout: 900000 })
     initializedEnv = currentEnv
   }
   const ai = app.ai()
+
+  if (event.action === 'image' || (!event.action && isImageModel(model))) {
+    return handleImageGeneration(ai, model, event)
+  }
+
+  const messages = event.messages
+  const invalid = validateMessages(messages)
+  if (invalid) return { error: { code: 'INVALID_REQUEST', message: invalid } }
   let lastError = null
   const tools = normalizeTools(event.tools)
   const toolChoice = normalizeToolChoice(event.tool_choice)

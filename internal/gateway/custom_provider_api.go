@@ -249,6 +249,9 @@ func (s *Server) hydrateProviderFromCustomProvider(provider domain.Provider, tem
 	}
 	script := template.Script
 	script.UpstreamBaseURL = upstreamURL
+	if provider.ProviderScript != nil {
+		script.UpstreamImageURL = strings.TrimSpace(provider.ProviderScript.UpstreamImageURL)
+	}
 	script.ListenPort = 0
 	provider.CustomProviderID = template.ID
 	provider.Protocol = template.Protocol

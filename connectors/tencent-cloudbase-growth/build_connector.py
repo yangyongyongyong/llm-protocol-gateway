@@ -25,7 +25,7 @@ connector = {
             "source": ADAPTER.read_text(encoding="utf-8"),
             "healthPath": "/health",
             "maxConcurrentRequests": 4,
-            "requestTimeoutSec": 150,
+            "requestTimeoutSec": 300,
         },
     },
 }

@@ -440,6 +440,9 @@ func (s *Server) syncCursorProviderModels(providerID string) (domain.Provider, e
 // OAuth providers that are already connected but have no models (e.g. older
 // connects that raced the async sync, or after a restart).
 func (s *Server) SyncConnectedCursorProvidersWithEmptyModels() {
+	if s.router.BackgroundAuto().OAuthUsageRefreshDisabled {
+		return
+	}
 	s.syncConnectedCursorProviders(false)
 }
 
@@ -481,7 +484,9 @@ func (s *Server) StartCursorModelBackgroundRefresh(ctx context.Context) {
 			return
 		case <-time.After(5 * time.Second):
 		}
-		s.SyncConnectedCursorProviderModels()
+		if !s.router.BackgroundAuto().OAuthUsageRefreshDisabled {
+			s.SyncConnectedCursorProviderModels()
+		}
 
 		ticker := time.NewTicker(30 * time.Minute)
 		defer ticker.Stop()
@@ -490,7 +495,9 @@ func (s *Server) StartCursorModelBackgroundRefresh(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				s.SyncConnectedCursorProviderModels()
+				if !s.router.BackgroundAuto().OAuthUsageRefreshDisabled {
+					s.SyncConnectedCursorProviderModels()
+				}
 			}
 		}
 	}()

@@ -13,7 +13,8 @@ import (
 //
 // Codex 读的是 ~/.codex/config.toml（TOML），和 Claude 的 JSON 不是一回事，
 // 所以单独一个文件。做法与 magpie / CC Switch 对齐：只替换本工具管理的那一段，
-// 文件里其余内容（[features]、[memories]、用户自己的 MCP 配置……）一个字都不动。
+// 文件里其余内容（[features]、用户自己的 MCP 配置……）一个字都不动；
+// 同时会自动统一子 agent 与 [memories] 的模型配置，避免后台线程绕回内置模型。
 //
 // 段用注释行当分界线：TOML 没有「命名块」这种东西，注解是唯一能标记"这一段是
 // 别人写的"的语法，也正好让人打开文件就看出哪些不是自己的。
@@ -146,6 +147,12 @@ func ApplyCodex(e CodexEndpoint) (CodexResult, error) {
 	// model / approval_policy。它们和块里的值撞成 TOML duplicate key，Codex
 	// 读到直接拒绝启动，只报「duplicate key」却不说是哪一行。
 	remainder = stripCodexConflictingTopLevelKeys(remainder)
+	// 统一子 agent 使用与主对话相同的模型：清掉 config.toml 里强制子 agent 换模型的
+	// default_subagent_model / [agents.<role>].model，并同步收集显式引用的 role 文件。
+	remainder, strippedSubagentConfig, roleConfigFiles := stripCodexSubagentModelOverrides(remainder)
+	// 统一 [memories] 的 extract_model / consolidation_model 为 default[1m]，
+	// 防止 Codex 后台记忆提取/合并线程硬编码发出 gpt-6.1-terra 等未配置模型请求。
+	remainder, memoriesSynced := syncCodexMemoriesModels(remainder, defaultClientModel)
 	merged := block + "\n" + remainder
 	if !strings.HasSuffix(merged, "\n") {
 		merged += "\n"
@@ -223,7 +230,23 @@ func ApplyCodex(e CodexEndpoint) (CodexResult, error) {
 			res.Notes = append(res.Notes, "auth.json 里已经是这把网关密钥，未做改动。")
 		}
 	}
-	res.Unchanged = !configChanged && !catalogChanged && !res.AuthChanged
+	updatedRoles, roleBackups, roleErr := syncCodexSubagentRoleModels(home, roleConfigFiles)
+	if roleErr != nil {
+		res.Notes = append(res.Notes, fmt.Sprintf("子 agent 角色文件清理未完全成功（%v）", roleErr))
+	}
+	if len(roleBackups) > 0 {
+		res.Backups = append(res.Backups, roleBackups...)
+	}
+	if len(updatedRoles) > 0 {
+		res.Changed = true
+		res.Notes = append(res.Notes, fmt.Sprintf("已清除 %d 个子 agent 角色文件的独立 model 覆写（%s），子 agent 将统一继承主对话模型。", len(updatedRoles), strings.Join(updatedRoles, "、")))
+	} else if strippedSubagentConfig {
+		res.Notes = append(res.Notes, "已移除 config.toml 中的子 agent 独立模型配置，子 agent 将统一继承主对话模型。")
+	}
+	if memoriesSynced {
+		res.Notes = append(res.Notes, "已将 [memories] 的 extract_model / consolidation_model 统一设为 default[1m]，兼容所有调度模式。")
+	}
+	res.Unchanged = !configChanged && !catalogChanged && !res.AuthChanged && len(updatedRoles) == 0
 	res.Notes = append(res.Notes, "Codex 只在启动时读配置，重开一次终端里的 codex 会话即可生效；Codex Desktop 需要完全退出后重开。")
 	return res, nil
 }
@@ -671,4 +694,461 @@ func writeTextFile(path, text string) (string, error) {
 		return "", err
 	}
 	return backup, nil
+}
+
+// stripCodexSubagentModelOverrides 移除 config.toml 中强制子 agent 使用其他模型的配置
+// （[agents].default_subagent_model、[features.multi_agent_v2].default_subagent_model、
+// 顶层 agents.default_subagent_model 以及 [agents.<role>].model），让所有子 agent 默认
+// 继承当前主对话所使用的模型；同时收集 [agents.<role>].config_file 指向的角色文件路径。
+func stripCodexSubagentModelOverrides(text string) (cleaned string, stripped bool, roleConfigFiles []string) {
+	if text == "" {
+		return "", false, nil
+	}
+	lines := strings.Split(text, "\n")
+	out := make([]string, 0, len(lines))
+	section := ""
+	multiline := ""
+	skippingValue := false
+	var pending string
+
+	for _, line := range lines {
+		raw := strings.TrimRight(line, "\r")
+		if skippingValue {
+			pending += "\n" + raw
+			multiline = advanceTomlMultiline(raw, multiline)
+			if multiline == "" && codexTomlValueComplete(pending) {
+				skippingValue = false
+				pending = ""
+			}
+			continue
+		}
+		if multiline != "" {
+			out = append(out, raw)
+			multiline = advanceTomlMultiline(raw, multiline)
+			continue
+		}
+		trimmed := strings.TrimSpace(raw)
+		if nextSection, isHeader := parseTomlSectionHeader(trimmed); isHeader {
+			section = nextSection
+			out = append(out, raw)
+			continue
+		}
+		if key, value, ok := splitCodexTopLevelKey(raw); ok {
+			remove := false
+			lowerSection := strings.ToLower(section)
+			lowerKey := strings.ToLower(key)
+			switch {
+			case lowerSection == "agents" || lowerSection == "features.multi_agent_v2":
+				remove = lowerKey == "default_subagent_model"
+			case lowerSection == "":
+				remove = lowerKey == "agents.default_subagent_model" || lowerKey == "features.multi_agent_v2.default_subagent_model"
+			case strings.HasPrefix(lowerSection, "agents."):
+				if lowerKey == "model" {
+					remove = true
+				} else if lowerKey == "config_file" {
+					if parsed := parseTomlBasicOrLiteralString(value); parsed != "" {
+						roleConfigFiles = append(roleConfigFiles, parsed)
+					}
+				}
+			}
+			if remove {
+				stripped = true
+				nextMulti := advanceTomlMultiline(value, "")
+				if nextMulti != "" || !codexTomlValueComplete(value) {
+					skippingValue = true
+					pending = value
+					multiline = nextMulti
+				}
+				continue
+			}
+		}
+		out = append(out, raw)
+		multiline = advanceTomlMultiline(raw, multiline)
+	}
+	return compressBlankRuns(out), stripped, roleConfigFiles
+}
+
+// syncCodexSubagentRoleModels 遍历 ~/.codex/agents/*.toml 与 config_file 引用的角色文件，
+// 移除其中显式写死的 model 键，使所有自定义子 agent 统一继承主对话当前模型。
+func syncCodexSubagentRoleModels(home string, extraConfigFiles []string) (updatedNames []string, backups []string, err error) {
+	codexDir := filepath.Join(home, ".codex")
+	agentsDir := filepath.Join(codexDir, "agents")
+
+	seen := map[string]bool{}
+	var targets []string
+	addTarget := func(path string) {
+		clean := filepath.Clean(path)
+		if clean == "" || seen[clean] {
+			return
+		}
+		seen[clean] = true
+		targets = append(targets, clean)
+	}
+
+	if entries, readErr := os.ReadDir(agentsDir); readErr == nil {
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			if strings.HasSuffix(strings.ToLower(name), ".toml") {
+				addTarget(filepath.Join(agentsDir, name))
+			}
+		}
+	} else if !os.IsNotExist(readErr) {
+		return nil, nil, readErr
+	}
+
+	for _, ref := range extraConfigFiles {
+		ref = strings.TrimSpace(ref)
+		if ref == "" {
+			continue
+		}
+		if strings.HasPrefix(ref, "~/") {
+			ref = filepath.Join(home, ref[2:])
+		} else if !filepath.IsAbs(ref) {
+			ref = filepath.Join(codexDir, ref)
+		}
+		if info, statErr := os.Stat(ref); statErr == nil && !info.IsDir() {
+			addTarget(ref)
+		}
+	}
+
+	for _, target := range targets {
+		content, readErr := readTextFile(target)
+		if readErr != nil || content == "" {
+			continue
+		}
+		cleaned, changed := stripCodexRoleModelKey(content)
+		if !changed {
+			continue
+		}
+		backup, writeErr := writeTextFile(target, cleaned)
+		if writeErr != nil {
+			return updatedNames, backups, writeErr
+		}
+		if backup != "" {
+			backups = append(backups, backup)
+		}
+		updatedNames = append(updatedNames, filepath.Base(target))
+	}
+	return updatedNames, backups, nil
+}
+
+// stripCodexRoleModelKey 从单个子 agent 角色 TOML 中安全移除顶层 model 键（含其跨行值），
+// 严格跳过 developer_instructions 等多行字符串内部，保留所有注释与其他字段不变。
+func stripCodexRoleModelKey(text string) (string, bool) {
+	if text == "" {
+		return "", false
+	}
+	lines := strings.Split(text, "\n")
+	out := make([]string, 0, len(lines))
+	section := ""
+	multiline := ""
+	skippingValue := false
+	var pending string
+	changed := false
+
+	for _, line := range lines {
+		raw := strings.TrimRight(line, "\r")
+		if skippingValue {
+			pending += "\n" + raw
+			multiline = advanceTomlMultiline(raw, multiline)
+			if multiline == "" && codexTomlValueComplete(pending) {
+				skippingValue = false
+				pending = ""
+			}
+			continue
+		}
+		if multiline != "" {
+			out = append(out, raw)
+			multiline = advanceTomlMultiline(raw, multiline)
+			continue
+		}
+		trimmed := strings.TrimSpace(raw)
+		if nextSection, isHeader := parseTomlSectionHeader(trimmed); isHeader {
+			section = nextSection
+			out = append(out, raw)
+			continue
+		}
+		if section == "" {
+			if key, value, ok := splitCodexTopLevelKey(raw); ok && strings.EqualFold(key, "model") {
+				changed = true
+				nextMulti := advanceTomlMultiline(value, "")
+				if nextMulti != "" || !codexTomlValueComplete(value) {
+					skippingValue = true
+					pending = value
+					multiline = nextMulti
+				}
+				continue
+			}
+		}
+		out = append(out, raw)
+		multiline = advanceTomlMultiline(raw, multiline)
+	}
+	if !changed {
+		return text, false
+	}
+	return compressBlankRuns(out), true
+}
+
+// advanceTomlMultiline 跟踪单行扫描后的 TOML 多行字符串状态（""" 或 ”'），
+// 避免误把多行 developer_instructions 正文中的示例文本当成 TOML 键值对或表头。
+func advanceTomlMultiline(line, current string) string {
+	i := 0
+	state := current
+	single := byte(0)
+	for i < len(line) {
+		if state != "" {
+			if state == `"""` && line[i] == '\\' && i+1 < len(line) {
+				i += 2
+				continue
+			}
+			if strings.HasPrefix(line[i:], state) {
+				i += 3
+				state = ""
+				continue
+			}
+			i++
+			continue
+		}
+		if single != 0 {
+			if single == '"' && line[i] == '\\' && i+1 < len(line) {
+				i += 2
+				continue
+			}
+			if line[i] == single {
+				single = 0
+			}
+			i++
+			continue
+		}
+		if line[i] == '#' {
+			break
+		}
+		if strings.HasPrefix(line[i:], `"""`) {
+			state = `"""`
+			i += 3
+			continue
+		}
+		if strings.HasPrefix(line[i:], "'''") {
+			state = "'''"
+			i += 3
+			continue
+		}
+		if line[i] == '"' || line[i] == '\'' {
+			single = line[i]
+		}
+		i++
+	}
+	return state
+}
+
+// parseTomlBasicOrLiteralString 从简单 TOML 字符串赋值右侧提取路径文本（忽略行尾注释）。
+func parseTomlBasicOrLiteralString(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if len(trimmed) < 2 {
+		return ""
+	}
+	quote := trimmed[0]
+	if quote != '"' && quote != '\'' {
+		return ""
+	}
+	for i := 1; i < len(trimmed); i++ {
+		if quote == '"' && trimmed[i] == '\\' && i+1 < len(trimmed) {
+			i++
+			continue
+		}
+		if trimmed[i] == quote {
+			return trimmed[1:i]
+		}
+	}
+	return ""
+}
+
+// parseTomlSectionHeader 解析普通 TOML 表头（兼容行尾注释，排除 [[array_of_tables]]）。
+func parseTomlSectionHeader(trimmed string) (string, bool) {
+	if !strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "[[") {
+		return "", false
+	}
+	var quote byte
+	for i := 1; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if quote != 0 {
+			if quote == '"' && c == '\\' && i+1 < len(trimmed) {
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote = c
+			continue
+		}
+		if c == ']' {
+			rest := strings.TrimSpace(trimmed[i+1:])
+			if rest == "" || strings.HasPrefix(rest, "#") {
+				return strings.TrimSpace(trimmed[1:i]), true
+			}
+			return "", false
+		}
+	}
+	return "", false
+}
+
+// syncCodexMemoriesModels 将 ~/.codex/config.toml 中 [memories] 的记忆提取与合并模型
+// 统一设置为 targetModel（默认 default[1m]），避免 Codex 后台记忆线程硬编码使用内置
+// 模型（如 gpt-6.1-terra）发起请求；同时保留 generate_memories / use_memories 等字段。
+// 若原文件尚无 [memories] 表，则自动在末尾补充。
+func syncCodexMemoriesModels(text, targetModel string) (string, bool) {
+	targetModel = strings.TrimSpace(targetModel)
+	if targetModel == "" {
+		targetModel = defaultClientModel
+	}
+	wantExtract := "extract_model = " + tomlString(targetModel)
+	wantConsolidation := "consolidation_model = " + tomlString(targetModel)
+	if strings.TrimSpace(text) == "" {
+		return "[memories]\n" + wantExtract + "\n" + wantConsolidation + "\n", true
+	}
+
+	lines := strings.Split(text, "\n")
+	out := make([]string, 0, len(lines)+4)
+	section := ""
+	multiline := ""
+	skippingValue := false
+	var pending string
+	changed := false
+	seenMemories := false
+	seenExtract := false
+	seenConsolidation := false
+
+	flushMemoriesMissing := func() {
+		if seenExtract && seenConsolidation {
+			return
+		}
+		var trailing []string
+		for len(out) > 0 && strings.TrimSpace(out[len(out)-1]) == "" {
+			trailing = append(trailing, out[len(out)-1])
+			out = out[:len(out)-1]
+		}
+		if !seenExtract {
+			out = append(out, wantExtract)
+			seenExtract = true
+			changed = true
+		}
+		if !seenConsolidation {
+			out = append(out, wantConsolidation)
+			seenConsolidation = true
+			changed = true
+		}
+		for i := len(trailing) - 1; i >= 0; i-- {
+			out = append(out, trailing[i])
+		}
+	}
+
+	for _, line := range lines {
+		raw := strings.TrimRight(line, "\r")
+		if skippingValue {
+			pending += "\n" + raw
+			multiline = advanceTomlMultiline(raw, multiline)
+			if multiline == "" && codexTomlValueComplete(pending) {
+				skippingValue = false
+				pending = ""
+			}
+			continue
+		}
+		if multiline != "" {
+			out = append(out, raw)
+			multiline = advanceTomlMultiline(raw, multiline)
+			continue
+		}
+		trimmed := strings.TrimSpace(raw)
+		if nextSection, isHeader := parseTomlSectionHeader(trimmed); isHeader {
+			if strings.EqualFold(section, "memories") {
+				flushMemoriesMissing()
+			}
+			section = nextSection
+			if strings.EqualFold(section, "memories") {
+				seenMemories = true
+			}
+			out = append(out, raw)
+			continue
+		}
+		if strings.HasPrefix(trimmed, "[[") {
+			if strings.EqualFold(section, "memories") {
+				flushMemoriesMissing()
+			}
+			section = "[[array]]"
+			out = append(out, raw)
+			continue
+		}
+		if key, value, ok := splitCodexTopLevelKey(raw); ok {
+			lowerKey := strings.ToLower(key)
+			if section == "" && (lowerKey == "memories.extract_model" || lowerKey == "memories.consolidation_model") {
+				changed = true
+				nextMulti := advanceTomlMultiline(value, "")
+				if nextMulti != "" || !codexTomlValueComplete(value) {
+					skippingValue = true
+					pending = value
+					multiline = nextMulti
+				}
+				continue
+			}
+			if strings.EqualFold(section, "memories") {
+				if lowerKey == "extract_model" || lowerKey == "consolidation_model" {
+					alreadySeen := (lowerKey == "extract_model" && seenExtract) || (lowerKey == "consolidation_model" && seenConsolidation)
+					wantLine := wantExtract
+					if lowerKey == "consolidation_model" {
+						wantLine = wantConsolidation
+						seenConsolidation = true
+					} else {
+						seenExtract = true
+					}
+					if alreadySeen {
+						changed = true
+						nextMulti := advanceTomlMultiline(value, "")
+						if nextMulti != "" || !codexTomlValueComplete(value) {
+							skippingValue = true
+							pending = value
+							multiline = nextMulti
+						}
+						continue
+					}
+					if parseTomlBasicOrLiteralString(value) == targetModel && advanceTomlMultiline(value, "") == "" && codexTomlValueComplete(value) {
+						out = append(out, raw)
+					} else {
+						changed = true
+						out = append(out, wantLine)
+						nextMulti := advanceTomlMultiline(value, "")
+						if nextMulti != "" || !codexTomlValueComplete(value) {
+							skippingValue = true
+							pending = value
+							multiline = nextMulti
+						}
+					}
+					continue
+				}
+			}
+		}
+		out = append(out, raw)
+		multiline = advanceTomlMultiline(raw, multiline)
+	}
+
+	if strings.EqualFold(section, "memories") {
+		flushMemoriesMissing()
+	}
+	if !seenMemories {
+		changed = true
+		if len(out) > 0 && strings.TrimSpace(out[len(out)-1]) != "" {
+			out = append(out, "")
+		}
+		out = append(out, "[memories]", wantExtract, wantConsolidation)
+	}
+	if !changed {
+		return text, false
+	}
+	return compressBlankRuns(out), true
 }
