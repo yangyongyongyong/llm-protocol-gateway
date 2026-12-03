@@ -176,13 +176,15 @@ func validateProviderScriptPython(entry, source string) (bool, string) {
 	if err := os.WriteFile(file, []byte(source), 0o600); err != nil {
 		return false, "无法写入脚本校验临时文件: " + err.Error()
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// Windows CI / 杀毒软件扫描下 Python 冷启动可能超过 10 秒；放宽到 30 秒，
+	// 正常脚本仍然毫秒级返回。
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, python, "-m", "py_compile", entry)
 	cmd.Dir = dir
 	output, err := cmd.CombinedOutput()
 	if ctx.Err() == context.DeadlineExceeded {
-		return false, "Python 语法校验超时（10 秒）"
+		return false, "Python 语法校验超时（30 秒）"
 	}
 	if err == nil {
 		return true, ""

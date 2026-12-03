@@ -134,8 +134,10 @@ func writeTestFile(path string, body []byte) error {
 // 验证 CloudBase aiProxy 返回 HTTP 413（含 JSON 与非 JSON 页面）时适配器准确返回 413，不再伪装成 502。
 func TestBuiltinCloudBaseAdapterPreserves413PayloadTooLarge(t *testing.T) {
 	python := findPython(t)
-	script := `import importlib.util
-spec = importlib.util.spec_from_file_location("adapter", "__ADAPTER_PATH__")
+	// 适配器路径通过环境变量传入：Windows 路径里的反斜杠直接拼进 Python
+	// 字符串会被当成 \U 转义，导致 SyntaxError。
+	script := `import importlib.util, os
+spec = importlib.util.spec_from_file_location("adapter", os.environ["ADAPTER_PATH"])
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 
@@ -157,9 +159,9 @@ print("OK")
 	if err := writeTestFile(adapterPath, mustReadBuiltinCloudBaseAdapter(t)); err != nil {
 		t.Fatal(err)
 	}
-	script = strings.ReplaceAll(script, "__ADAPTER_PATH__", adapterPath)
 	cmd := exec.Command(python, "-B", "-c", script)
-	cmd.Env = append(cmd.Environ(), "PROVIDER_SCRIPT_PORT=0", "PROVIDER_SCRIPT_MAX_CONCURRENCY=0", "UPSTREAM_API_KEY=mock-key")
+	cmd.Env = append(cmd.Environ(), "ADAPTER_PATH="+adapterPath,
+		"PROVIDER_SCRIPT_PORT=0", "PROVIDER_SCRIPT_MAX_CONCURRENCY=0", "UPSTREAM_API_KEY=mock-key")
 	out, err := cmd.CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "OK") {
 		t.Fatalf("413 preservation test failed: %v\n%s", err, out)
