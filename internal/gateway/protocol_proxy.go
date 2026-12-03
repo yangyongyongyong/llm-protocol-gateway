@@ -196,6 +196,7 @@ func (s *Server) doOpenAIProviderRequest(ctx context.Context, r *http.Request, p
 			applyProviderAuth(request, provider, incomingAuth)
 		}
 		applyOpenCodeZenHeaders(request, provider, requestBody)
+		applyOpenCodeGoOpenAISessionHeaders(request, provider, requestBody)
 		applyRequestAdapterHeaders(request, provider, model)
 		return doHTTPWithTiming(ctx, &http.Client{Timeout: 0}, request)
 	}

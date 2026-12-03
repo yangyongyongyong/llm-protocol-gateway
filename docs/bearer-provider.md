@@ -438,7 +438,8 @@ curl -X PATCH https://<网关公网域名>/__providers/<id>/self-register \
 
 - 结构与常量：`internal/domain/types.go`
 - 鉴权注入 / 密钥解析：`internal/gateway/server.go`（`applyProviderAuth` / `resolveProviderAuth`）
-- 模型地址推导：`internal/gateway/server.go`（`deriveModelsURL` / `fetchProviderModels`）
+- 模型地址推导：`internal/gateway/server.go`（`deriveModelsURL` / `fetchProviderModels`）；模型列表窗口解析同时兼容 `limit.context` / `limit.input`（OpenCode Go 等格式）
+- OpenCode Go 路由与会话头：`internal/gateway/opencode_zen.go`（`applyOpenCodeGoOpenAISessionHeaders` / `openCodeGoNativeResponsesModel`）
 - 异常判定与后台重探：`internal/gateway/provider_failover.go`
 - 候选排序 / 会话粘性 / 负载与额度 / 并发闸门 / 轨迹：`internal/gateway/provider_schedule.go`、
   `provider_affinity.go`、`provider_load.go`、`provider_lanes.go`、`schedule_trace.go`

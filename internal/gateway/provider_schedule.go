@@ -281,6 +281,12 @@ func (s *Server) healthyFirst(chain []string) []string {
 // 覆盖。当前只对 api_key 型上游启用：订阅 OAuth、对端网关、专有客户端的
 // “多协议”不是同一条 baseUrl 派生多条路径的形态。
 func nativeProtocolForProvider(provider domain.Provider, clientProtocol domain.Protocol) (domain.Protocol, bool) {
+	return nativeProtocolForProviderForModel(provider, clientProtocol, "")
+}
+
+// nativeProtocolForProviderForModel 在 nativeProtocolForProvider 基础上结合目标模型
+// 判定是否适合直通，避免仅推荐 Chat Completions 的模型走 OpenCode Go 的 /responses 转接层。
+func nativeProtocolForProviderForModel(provider domain.Provider, clientProtocol domain.Protocol, model string) (domain.Protocol, bool) {
 	if clientProtocol == "" || provider.Protocol == clientProtocol {
 		return "", false
 	}
@@ -289,7 +295,7 @@ func nativeProtocolForProvider(provider domain.Provider, clientProtocol domain.P
 	if provider.AuthType != domain.AuthTypeAPIKey && provider.AuthType != domain.AuthTypePeer {
 		return "", false
 	}
-	if providerSupportsProtocol(provider, clientProtocol) {
+	if providerSupportsProtocolForModel(provider, clientProtocol, model) {
 		return clientProtocol, true
 	}
 	return "", false
@@ -298,8 +304,19 @@ func nativeProtocolForProvider(provider domain.Provider, clientProtocol domain.P
 // providerSupportsProtocol 报告这台上游能否按 protocol 直通：声明协议一致，
 // 或者实测支持清单里包含它。
 func providerSupportsProtocol(provider domain.Provider, protocol domain.Protocol) bool {
+	return providerSupportsProtocolForModel(provider, protocol, "")
+}
+
+// providerSupportsProtocolForModel 按具体模型判断能否直通指定协议：对于 OpenCode Go 的
+// 非 Responses 原生模型（如 deepseek-v4.1-flash 等），不直通 /responses 而回落到网关转换器。
+func providerSupportsProtocolForModel(provider domain.Provider, protocol domain.Protocol, model string) bool {
 	if protocol == "" || provider.Protocol == protocol {
 		return true
+	}
+	if isOpenCodeGoProvider(provider) && protocol == domain.ProtocolOpenAIResponses && strings.TrimSpace(model) != "" {
+		if !openCodeGoNativeResponsesModel(model) {
+			return false
+		}
 	}
 	for _, supported := range provider.ProtocolSupport {
 		if domain.Protocol(strings.TrimSpace(supported)) == protocol {

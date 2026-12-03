@@ -151,6 +151,10 @@ func (s *Server) authenticatePeerCredential(r *http.Request, prefix string) (pee
 // 真正的身份来自凭据，头可以被伪造，所以任何决策都不能只依赖它。
 const peerIdentityHeader = "X-Gateway-Id"
 
+// peerModelOverriddenHeader 标记父网关本次对请求套用了“模型/Provider 覆盖”，
+// 下游据此避免把上游被覆盖模型的拒绝（如 403/413/502）误记成整个对端网关通道故障。
+const peerModelOverriddenHeader = "X-Gateway-Model-Overridden"
+
 // writePeerAuthError 把失败统一成一种对外表述，内部原因写日志。
 func (s *Server) writePeerAuthError(w http.ResponseWriter, r *http.Request, reason string, err error) {
 	if s != nil && s.logs != nil {

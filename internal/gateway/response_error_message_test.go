@@ -23,3 +23,23 @@ func TestExtractResponseErrorMessageIgnoresNilError(t *testing.T) {
 		t.Fatalf("successful code envelope must not look like an error: %q", got)
 	}
 }
+
+func TestExtractResponseErrorMessageHandlesSSEErrorsWithoutFalsePositives(t *testing.T) {
+	failedSSE := "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\n" +
+		"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"context window exceeded\"}}}\n\n"
+	if got := extractResponseErrorMessage([]byte(failedSSE)); got != "context_length_exceeded: context window exceeded" {
+		t.Fatalf("failedSSE = %q, want context_length_exceeded: context window exceeded", got)
+	}
+
+	errSSE := "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"MissingSessionID\",\"message\":\"Request is missing x-opencode-session\"}}\n\n"
+	if got := extractResponseErrorMessage([]byte(errSSE)); got != "MissingSessionID: Request is missing x-opencode-session" {
+		t.Fatalf("errSSE = %q", got)
+	}
+
+	normalSSE := "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r2\",\"error\":null}}\n\n" +
+		"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"checking error handling\"}\n\n" +
+		"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"error\":null}}\n\ndatadata: [DONE]\n\n"
+	if got := extractResponseErrorMessage([]byte(normalSSE)); got != "" {
+		t.Fatalf("normalSSE falsely treated as error: %q", got)
+	}
+}

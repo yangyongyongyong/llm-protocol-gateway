@@ -2,12 +2,14 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/luca/llm-protocol-gateway/internal/domain"
 	"github.com/luca/llm-protocol-gateway/internal/monitor"
@@ -224,5 +226,178 @@ func TestPeerOverrideExecution(t *testing.T) {
 	})
 	if rec4.Code != http.StatusForbidden {
 		t.Fatalf("revoked override provider must be rejected with 403, got %d (%s)", rec4.Code, rec4.Body.String())
+	}
+}
+
+// TestPeerZeroUsageNeverEstimatesFromSummaryAndCapturesSSEError 验证：
+//  1. 走真实 /__peer/chat/completions 透传时，若上游返回 HTTP 200 SSE 错误流（无 usage），
+//     父网关绝不能拿 100 字节左右的 peer 摘要估算成 29 token 并计费，且必须提取错误摘要；
+//  2. 正常无 error 的 2xx 零 usage 对端日志同样不得从摘要估算 token。
+func TestPeerZeroUsageNeverEstimatesFromSummaryAndCapturesSSEError(t *testing.T) {
+	sseFailedUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\n")
+		_, _ = io.WriteString(w, "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"too long\"}}}\n\n")
+	}))
+	defer sseFailedUpstream.Close()
+
+	server := newPeerTestServer(t,
+		domain.Provider{
+			ID: "p-resp", Name: "Resp", Protocol: domain.ProtocolOpenAIResponses,
+			AuthType: domain.AuthTypeAPIKey, APIKeySource: "literal:sk-resp",
+			BaseURL: sseFailedUpstream.URL,
+			Models:  []domain.Model{{ID: "gemini-4-hydrogen", ProviderID: "p-resp", Protocol: domain.ProtocolOpenAIResponses, InMenu: true}},
+		},
+	)
+	server.router.SetPeerRegistrationAllowCIDRs("127.0.0.1/32")
+	_, reg := peerRegister(t, server, peerRegisterPayload(map[string]any{
+		"requestedProviderIds": []string{"p-resp"},
+	}))
+
+	rec := peerForwardWithProtocol(t, server, reg.Token, "p-resp", domain.ProtocolOpenAIResponses, map[string]any{
+		"model":  "gemini-4-hydrogen",
+		"stream": true,
+		"input":  "big context payload",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected HTTP 200 SSE passthrough, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 再测一条无 error 的 2xx 零 usage 对端日志，同样不得拿 summary 估成 29 token
+	user, err := server.userStore.UserByID(reg.UserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	apiKey, ok := server.router.APIKeyByToken(reg.Token)
+	if !ok {
+		t.Fatal("peer api key missing")
+	}
+	req := httptest.NewRequest(http.MethodPost, peerEndpointPrefix+"chat/completions", nil)
+	server.recordPeerRequestLog(req, time.Now(), peerAccount{User: user, Key: apiKey},
+		domain.Provider{ID: "p-resp", Protocol: domain.ProtocolOpenAIResponses},
+		"gemini-4-hydrogen", http.StatusOK, TokenUsage{}, []byte(`{"input":"big"}`), nil)
+
+	items := server.logs.List(10)
+	if len(items) != 2 {
+		t.Fatalf("expected 2 log items, got %d", len(items))
+	}
+	foundErr := false
+	for _, item := range items {
+		if item.InputTokens != 0 || item.OutputTokens != 0 || item.CostMicros != 0 {
+			t.Fatalf("peer log must not estimate tokens/cost from summary, got in=%d out=%d cost=%d (err=%q)",
+				item.InputTokens, item.OutputTokens, item.CostMicros, item.ErrorDescription)
+		}
+		if strings.Contains(item.ErrorDescription, "context_length_exceeded") {
+			foundErr = true
+		}
+	}
+	if !foundErr {
+		t.Fatalf("expected SSE error description in peer logs, got %+v", items)
+	}
+}
+
+func TestParseModelsResponseReadsOpenCodeLimitContext(t *testing.T) {
+	body := []byte(`{"object":"list","data":[{"id":"deepseek-v4.1-flash","limit":{"context":1000000,"output":384000}},{"id":"gpt-5.6-luna","limit":{"context":1050000,"input":922000,"output":128000}}]}`)
+	models, err := parseModelsResponse(body, domain.Provider{ID: "opencode-go", Protocol: domain.ProtocolOpenAIChat})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(models) != 2 {
+		t.Fatalf("got %d models", len(models))
+	}
+	if models[0].ContextLength != 1000000 {
+		t.Fatalf("deepseek-v4.1-flash ContextLength = %d, want 1000000", models[0].ContextLength)
+	}
+	if models[1].ContextLength != 1050000 {
+		t.Fatalf("gpt-5.6-luna ContextLength = %d, want 1050000", models[1].ContextLength)
+	}
+}
+
+// TestPeerOverrideFailureDoesNotPoisonDownstreamGateway 验证：
+//  1. 413 / 502(HTTP 413) 属于单次请求体积拒绝，不累计软失败也不冷却 Provider；
+//  2. 父网关配置了请求覆盖且返回 X-Gateway-Model-Overridden 时，下游收到 403/502 仍可
+//     向上兼容/失败转移，但绝不会把下游本地的对端 Provider 或原始模型标为不可用。
+func TestPeerOverrideFailureDoesNotPoisonDownstreamGateway(t *testing.T) {
+	parent := newPeerTestServer(t,
+		domain.Provider{
+			ID: "up-ok", Name: "OK", Protocol: domain.ProtocolOpenAIResponses,
+			AuthType: domain.AuthTypeAPIKey, APIKeySource: "literal:sk-ok",
+			BaseURL: "https://example.invalid/v1",
+			Models:  []domain.Model{{ID: "gemini-4-hydrogen", ProviderID: "up-ok", Protocol: domain.ProtocolOpenAIResponses, InMenu: true}},
+		},
+		domain.Provider{
+			ID: "up-bad", Name: "Bad", Protocol: domain.ProtocolOpenAIResponses,
+			AuthType: domain.AuthTypeAPIKey, APIKeySource: "literal:sk-bad",
+			BaseURL: "https://127.0.0.1:1/bad",
+			Models:  []domain.Model{{ID: "gemini-4-neon", ProviderID: "up-bad", Protocol: domain.ProtocolOpenAIResponses, InMenu: true}},
+		},
+	)
+	badUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"error":{"message":"gemini-4-neon 该模型未授权","type":"permission_error"}}`)
+	}))
+	defer badUpstream.Close()
+	_, _ = parent.router.UpdateProvider("up-bad", domain.Provider{BaseURL: badUpstream.URL})
+
+	parent.SetGatewayID(otherID)
+	parent.router.SetPeerRegistrationAllowCIDRs("127.0.0.1/32")
+	_, reg := peerRegister(t, parent, peerRegisterPayload(map[string]any{
+		"requestedProviderIds": []string{"up-ok", "up-bad"},
+	}))
+	if rec := adminCall(t, parent.handleSetPeerOverride, http.MethodPatch, "/__peers/"+reg.UserID+"/override",
+		map[string]any{"providerId": "up-bad", "model": "gemini-4-neon"},
+		map[string]string{"id": reg.UserID}); rec.Code != http.StatusOK {
+		t.Fatalf("set override failed: %d %s", rec.Code, rec.Body.String())
+	}
+	parentHTTP := httptest.NewServer(parent.Handler())
+	defer parentHTTP.Close()
+
+	child := newPeerTestServer(t, domain.Provider{
+		ID: "peer-parent", Name: "parent-door", Protocol: domain.ProtocolOpenAIResponses,
+		AuthType: domain.AuthTypePeer, BaseURL: parentHTTP.URL,
+		APIKeySource: "literal:" + reg.Token,
+		PeerGrants:   &domain.PeerUpstreamGrants{ParentGatewayID: otherID, GrantedProviderIDs: []string{"up-ok"}},
+		Models:       []domain.Model{{ID: "gemini-4-hydrogen", ProviderID: "peer-parent", Protocol: domain.ProtocolOpenAIResponses, InMenu: true}},
+	})
+	child.SetGatewayID(gwID)
+
+	peerProv, err := child.router.ProviderByID("peer-parent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/openai/v1/responses", nil)
+	timing := newRequestTiming(time.Now())
+	req = req.WithContext(withRequestTiming(req.Context(), timing))
+
+	resp, err := child.sendPeerDoor(req.Context(), req, peerProv, "gemini-4-hydrogen", []byte(`{"model":"gemini-4-hydrogen","input":"hi"}`), "application/json")
+	if err != nil {
+		t.Fatalf("sendPeerDoor error: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 from overridden upstream, got %d body=%s", resp.StatusCode, body)
+	}
+	if resp.Header.Get(peerModelOverriddenHeader) != "" {
+		t.Fatalf("internal header %s must be stripped on child", peerModelOverriddenHeader)
+	}
+
+	_ = child.applyProviderFailoverOutcomeForModelCtx(req.Context(), "peer-parent", "gemini-4-hydrogen", resp.StatusCode, body, "", nil)
+	if _, down := child.providerUnavailableSnapshot("peer-parent"); down {
+		t.Fatal("overridden peer refusal must not mark downstream peer provider unavailable")
+	}
+	if _, modelDown := child.modelUnavailableSnapshot("peer-parent", "gemini-4-hydrogen"); modelDown {
+		t.Fatal("overridden peer refusal must not mark downstream requested model unavailable")
+	}
+
+	// 验证 413 与包装后的 502(HTTP 413) 不累计软失败、不标记冷却
+	for i := 0; i < 5; i++ {
+		_ = child.applyProviderFailoverOutcomeForModelCtx(context.Background(), "peer-parent", "gemini-4-hydrogen", http.StatusBadGateway, []byte(`{"error":{"message":"aiProxy returned HTTP 413"}}`), "", nil)
+		_ = child.applyProviderFailoverOutcomeForModelCtx(context.Background(), "peer-parent", "gemini-4-hydrogen", http.StatusRequestEntityTooLarge, []byte(`{"error":{"message":"payload too large"}}`), "", nil)
+	}
+	if _, down := child.providerUnavailableSnapshot("peer-parent"); down {
+		t.Fatal("413 payload-too-large must never mark provider unavailable")
 	}
 }

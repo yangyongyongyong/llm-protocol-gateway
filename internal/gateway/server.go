@@ -1848,7 +1848,9 @@ func (s *Server) recordRequestLogEx(r *http.Request, started time.Time, matchedK
 	// 失败回包不带 usage，按正文长度估一个数会把 200KB 的 429 记成几十万 token
 	// 并计费，而上游其实一分钱没收。只有真正调用到模型的失败（客户端中途断开
 	// 的流）才保留上游报的 usage。
-	if usage.InputTokens == 0 && usage.OutputTokens == 0 && !treatAsFailure {
+	// 对端请求日志（action == "peer"）的 requestBody 是约 100 字节的内部摘要，
+	// 绝不能拿它按 len/4 估成 29 token 并计费。
+	if usage.InputTokens == 0 && usage.OutputTokens == 0 && !treatAsFailure && action != "peer" {
 		usage = EstimateTokenUsage(requestBody, responseBody)
 	}
 	latency := time.Since(started).Milliseconds()
@@ -6579,6 +6581,11 @@ func parseModelsResponse(body []byte, provider domain.Provider) ([]domain.Model,
 			ContextLength  int    `json:"context_length"`
 			ContextWindow  int    `json:"context_window"`
 			MaxInputTokens int    `json:"max_input_tokens"`
+			Limit          struct {
+				Context int `json:"context"`
+				Input   int `json:"input"`
+				Output  int `json:"output"`
+			} `json:"limit"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
@@ -6592,7 +6599,8 @@ func parseModelsResponse(body []byte, provider domain.Provider) ([]domain.Model,
 			continue
 		}
 		seen[id] = true
-		reported := max(item.ContextLength, max(item.ContextWindow, item.MaxInputTokens))
+		limitCtx := max(item.Limit.Input, item.Limit.Context)
+		reported := max(item.ContextLength, max(item.ContextWindow, max(item.MaxInputTokens, limitCtx)))
 		contextLength := resolveModelContextLength(id, reported)
 		models = append(models, domain.Model{ID: id, ProviderID: provider.ID, Protocol: provider.Protocol, ContextLength: contextLength, InMenu: true})
 	}
@@ -6602,6 +6610,57 @@ func parseModelsResponse(body []byte, provider domain.Provider) ([]domain.Model,
 	return models, nil
 }
 
+// extractSSEErrorMessage 从流式 SSE 响应体中提取显式的错误事件（如 event: error、
+// response.failed 或顶层带 error 对象的 chunk），避免误把正常输出正文中的字样当作报错。
+func extractSSEErrorMessage(text string) string {
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		raw := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if raw == "" || raw == "[DONE]" || raw[0] != '{' {
+			continue
+		}
+		var payload map[string]any
+		if json.Unmarshal([]byte(raw), &payload) != nil {
+			continue
+		}
+		eventType := strings.TrimSpace(stringValue(payload["type"]))
+		switch eventType {
+		case "error":
+			if errMap, ok := payload["error"].(map[string]any); ok {
+				if msg := formatAPIErrorMessage(errMap); msg != "" {
+					return msg
+				}
+			}
+			if msg := strings.TrimSpace(stringValue(payload["message"])); msg != "" {
+				return msg
+			}
+			return "upstream stream error"
+		case "response.failed":
+			if resp, ok := payload["response"].(map[string]any); ok {
+				if errMap, ok := resp["error"].(map[string]any); ok {
+					if msg := formatAPIErrorMessage(errMap); msg != "" {
+						return msg
+					}
+				}
+			}
+			return "response failed"
+		}
+		if eventType == "" && payload["error"] != nil && payload["choices"] == nil && payload["output"] == nil && payload["delta"] == nil {
+			if errMap, ok := payload["error"].(map[string]any); ok {
+				if msg := formatAPIErrorMessage(errMap); msg != "" {
+					return msg
+				}
+			} else if msg := strings.TrimSpace(fmt.Sprint(payload["error"])); msg != "" && msg != "<nil>" {
+				return msg
+			}
+		}
+	}
+	return ""
+}
+
 func extractResponseErrorMessage(responseBody []byte) string {
 	text := strings.TrimSpace(string(responseBody))
 	if text == "" {
@@ -6609,9 +6668,8 @@ func extractResponseErrorMessage(responseBody []byte) string {
 	}
 	var payload map[string]any
 	if err := json.Unmarshal(responseBody, &payload); err != nil {
-		text := strings.TrimSpace(string(responseBody))
 		if strings.Contains(text, "data:") {
-			return ""
+			return extractSSEErrorMessage(text)
 		}
 		if len(text) > 500 {
 			return text[:500]
@@ -7167,6 +7225,7 @@ func (s *Server) proxyOpenAIChat(w http.ResponseWriter, r *http.Request, provide
 		}
 		applyProviderAuth(request, provider, incomingAuth)
 		applyOpenCodeZenHeaders(request, provider, requestBody)
+		applyOpenCodeGoOpenAISessionHeaders(request, provider, requestBody)
 		applyRequestAdapterHeaders(request, provider, model)
 		return doHTTPWithTiming(r.Context(), &http.Client{Timeout: 0}, request)
 	}

@@ -264,7 +264,8 @@ func (s *Server) forwardPeerRequest(w http.ResponseWriter, r *http.Request, acco
 			return
 		}
 		logModel := finalizeRequestLogModel(model, model, overrideModel)
-		if protocol == "" || providerSupportsProtocol(provider, protocol) {
+		w.Header().Set(peerModelOverriddenHeader, "1")
+		if protocol == "" || providerSupportsProtocolForModel(provider, protocol, overrideModel) {
 			decision := peerDecisionFor(provider, protocol)
 			s.servePeerProtocolWithLogModel(w, r, account, decision, overrideModel, logModel, payload)
 			return

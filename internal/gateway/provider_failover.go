@@ -173,6 +173,9 @@ func classifyProviderFailover(status int, body []byte, transportErr error, fiveH
 	hardQuota := containsAnyHint(msg, hardQuotaHints)
 	hardAuth := containsAnyHint(msg, hardAuthHints)
 	softThrottle := containsAnyHint(msg, softThrottleHints)
+	if payloadTooLargeRefusal(status, body, transportErr) {
+		return failoverPromptRefusal, "payload_too_large"
+	}
 	if busyRefusalText(msg) {
 		return failoverBusy, "model_busy"
 	}
@@ -214,6 +217,27 @@ func classifyProviderFailover(status int, body []byte, transportErr error, fiveH
 // busyRefusalText reports whether a refusal message says the model is busy
 // rather than the account being at fault. Matching is done on the lowercased
 // text callers already build.
+// payloadTooLargeRefusal 判断响应是否属于“单次请求体过大”（如 HTTP 413 或 CloudBase 413 包装报错），
+// 此类拒绝属于单次请求自身维度，只应让当前请求换路或透传，绝不应把整条 Provider 或对端网关判为故障。
+func payloadTooLargeRefusal(status int, body []byte, err error) bool {
+	if status == http.StatusRequestEntityTooLarge {
+		return true
+	}
+	if status < http.StatusBadRequest && err == nil {
+		return false
+	}
+	text := strings.ToLower(string(body))
+	if err != nil {
+		text += " " + strings.ToLower(err.Error())
+	}
+	return strings.Contains(text, "http 413") ||
+		strings.Contains(text, "payload too large") ||
+		strings.Contains(text, "entity too large") ||
+		strings.Contains(text, "payload_too_large") ||
+		strings.Contains(text, "messages are too large") ||
+		strings.Contains(text, "request body too large")
+}
+
 func busyRefusalText(msg string) bool {
 	return strings.Contains(msg, upstreamBusyErrorType) ||
 		strings.Contains(msg, "10605") ||
@@ -1333,6 +1357,11 @@ func (s *Server) applyProviderFailoverOutcomeForModelCtx(ctx context.Context, pr
 		// trip completed.
 		return false
 	}
+	// 若本次对端转发在上游已被“请求覆盖”改写了目标模型/Provider（且并非对端自身 401 鉴权或传输中断），
+	// 则上游模型/后端拒绝（如 403/429/502）不应污染下游的对端网关通道或原请求模型冷却账本。
+	if err == nil && status != http.StatusUnauthorized && requestTimingFrom(ctx).peerModelOverriddenFor(providerID) {
+		scope = availabilityScopeRequest
+	}
 	if scope == availabilityScopeModel {
 		if model != "" {
 			s.markModelUnavailable(providerID, model, class == failoverHard, reason, retryAfter, body)
@@ -1711,7 +1740,7 @@ func (s *Server) executeProtocolFlowWithFailover(
 		// 这台上游实测支持客户端协议时，先按客户端协议直通一次：直通只搬字节，
 		// 不经过转换器，长尾字段与流式事件最不容易被改写。失败且尚未向客户端
 		// 提交任何字节时，再退回它声明的协议做转换重试——转换是保底，不是首选。
-		if nativeProtocol, ok := nativeProtocolForProvider(attemptProvider, clientProtocol); ok {
+		if nativeProtocol, ok := nativeProtocolForProviderForModel(attemptProvider, clientProtocol, attemptModel); ok {
 			nativeDecision := attemptDecision
 			nativeDecision.Action = "pass_through"
 			nativeDecision.InputProtocol = nativeProtocol

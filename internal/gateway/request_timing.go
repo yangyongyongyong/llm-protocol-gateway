@@ -78,6 +78,8 @@ type requestTiming struct {
 	// when the response header never arrives (cancellation/timeout), and never
 	// overrides an identity learned from the live response.
 	peerEgressFallback string
+	// peerModelOverriddenProviderID 记录父网关在响应头里声明执行了覆盖的下游 ProviderID。
+	peerModelOverriddenProviderID string
 }
 
 // beginPeerEgressAttempt 标记一个具体 Provider 即将走对端网关，并清掉上一个
@@ -92,6 +94,7 @@ func (t *requestTiming) beginPeerEgressAttempt(providerID string) {
 	t.peerEgressProviderID = strings.TrimSpace(providerID)
 	t.peerEgress = ""
 	t.peerEgressFallback = ""
+	t.peerModelOverriddenProviderID = ""
 	t.peerEgressMu.Unlock()
 }
 
@@ -134,6 +137,34 @@ func (t *requestTiming) notePeerEgressFallback(providerID, gatewayID string) {
 // peerEgressSnapshotForProvider 只在最终服务方就是发起过 egress 的那个
 // Provider 时返回链路信息。前面的候选即使已经拿到过父网关身份，也不能写进
 // 最终请求日志，否则会出现“Provider 列是本地 OpenCode，链路却指向上游网关”。
+// notePeerModelOverridden 记录父网关本次响应实际套用了请求覆盖规则。
+func (t *requestTiming) notePeerModelOverridden(providerID string) {
+	if t == nil {
+		return
+	}
+	providerID = strings.TrimSpace(providerID)
+	if providerID == "" {
+		return
+	}
+	t.peerEgressMu.Lock()
+	t.peerModelOverriddenProviderID = providerID
+	t.peerEgressMu.Unlock()
+}
+
+// peerModelOverriddenFor 判断指定对端 Provider 的本次失败是否发生在父网关强制模型覆盖之后。
+func (t *requestTiming) peerModelOverriddenFor(providerID string) bool {
+	if t == nil {
+		return false
+	}
+	providerID = strings.TrimSpace(providerID)
+	if providerID == "" {
+		return false
+	}
+	t.peerEgressMu.Lock()
+	defer t.peerEgressMu.Unlock()
+	return t.peerModelOverriddenProviderID == providerID
+}
+
 func (t *requestTiming) peerEgressSnapshotForProvider(providerID string) (string, bool) {
 	if t == nil {
 		return "", false

@@ -96,6 +96,12 @@ func (s *Server) sendPeerDoor(ctx context.Context, r *http.Request, provider dom
 		notePeerEgress(ctx, provider.ID, gatewayID)
 		response.Header.Del(peerIdentityHeader)
 	}
+	if strings.TrimSpace(response.Header.Get(peerModelOverriddenHeader)) != "" {
+		if t := requestTimingFrom(ctx); t != nil {
+			t.notePeerModelOverridden(provider.ID)
+		}
+		response.Header.Del(peerModelOverriddenHeader)
+	}
 	return response, err
 }
 

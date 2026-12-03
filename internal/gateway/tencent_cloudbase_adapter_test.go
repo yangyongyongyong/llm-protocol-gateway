@@ -130,3 +130,38 @@ func findPython(t *testing.T) string {
 func writeTestFile(path string, body []byte) error {
 	return os.WriteFile(path, body, 0o600)
 }
+
+// 验证 CloudBase aiProxy 返回 HTTP 413（含 JSON 与非 JSON 页面）时适配器准确返回 413，不再伪装成 502。
+func TestBuiltinCloudBaseAdapterPreserves413PayloadTooLarge(t *testing.T) {
+	python := findPython(t)
+	script := `import importlib.util
+spec = importlib.util.spec_from_file_location("adapter", "__ADAPTER_PATH__")
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+
+s1, c1 = m.resolve_cloudbase_error_status("UPSTREAM_ERROR", "aiProxy returned HTTP 413", 413)
+assert (s1, c1) == (413, "PAYLOAD_TOO_LARGE"), (s1, c1)
+s2, c2 = m.resolve_cloudbase_error_status("UPSTREAM_ERROR", "aiProxy returned HTTP 413", 502)
+assert (s2, c2) == (413, "PAYLOAD_TOO_LARGE"), (s2, c2)
+
+orig_post = m.post_function
+try:
+    m.post_function = lambda payload, timeout, url="": (413, b"<html>413 Request Entity Too Large</html>", "text/html")
+    comp, err = m.call_cloudbase_chat([{"role": "user", "content": "hi"}], "deepseek-v4.1-flash-1017")
+    assert comp is None and err[0] == 413 and err[1] == "PAYLOAD_TOO_LARGE", err
+finally:
+    m.post_function = orig_post
+print("OK")
+`
+	adapterPath := filepath.Join(t.TempDir(), "adapter.py")
+	if err := writeTestFile(adapterPath, mustReadBuiltinCloudBaseAdapter(t)); err != nil {
+		t.Fatal(err)
+	}
+	script = strings.ReplaceAll(script, "__ADAPTER_PATH__", adapterPath)
+	cmd := exec.Command(python, "-B", "-c", script)
+	cmd.Env = append(cmd.Environ(), "PROVIDER_SCRIPT_PORT=0", "PROVIDER_SCRIPT_MAX_CONCURRENCY=0", "UPSTREAM_API_KEY=mock-key")
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "OK") {
+		t.Fatalf("413 preservation test failed: %v\n%s", err, out)
+	}
+}

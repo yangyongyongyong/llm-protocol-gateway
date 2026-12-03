@@ -124,9 +124,9 @@ func (s *Server) servePeerConverted(
 func (s *Server) recordPeerRequestLog(r *http.Request, started time.Time, account peerAccount, provider domain.Provider, model string, status int, usage TokenUsage, requestBody, responseBody []byte) {
 	summary := fmt.Sprintf(`{"peerGatewayId":%q,"providerId":%q,"model":%q}`, account.gatewayIDValue(), provider.ID, model)
 	var errorBody []byte
-	if status < 200 || status >= 300 {
-		// 失败原因要留：它是父网关自己排障时唯一能看到的线索，而且错误正文
-		// 比对话正文小几个数量级，脱敏后留存不成问题。
+	if status < 200 || status >= 300 || extractResponseErrorMessage(responseBody) != "" {
+		// 失败原因要留：包含 HTTP >= 400 或 HTTP 200 SSE 流内错误帧，它是父网关
+		// 自己排障时唯一能看到的线索，正常无错 2xx 对话仍不留存正文。
 		errorBody = responseBody
 	}
 	s.recordRequestLogFromRequest(r, started, account.Key, true, "", provider.ID, model, "peer",

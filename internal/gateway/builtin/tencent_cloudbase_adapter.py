@@ -91,6 +91,7 @@ STATUS_BY_CODE = {
     "UPSTREAM_ERROR": 502,
     "INVALID_UPSTREAM_RESPONSE": 502,
     "CONTENT_FILTERED": 422,
+    "PAYLOAD_TOO_LARGE": 413,
 }
 INCOMPLETE_REASONS = {"length": "max_output_tokens", "content_filter": "content_filter"}
 TOOL_SEARCH_KEY = ("tool_search", "", "tool_search")
@@ -158,11 +159,15 @@ def claude_error_payload(code: str, message: str) -> dict[str, Any]:
 
 
 def resolve_cloudbase_error_status(code: str, message: str, default_status: int = 502) -> tuple[int, str]:
-    """从 CloudBase 错误码或嵌套报错文本中提取准确的 HTTP 状态码（如 429 限流不再误报为 502）。"""
+    """从 CloudBase 错误码或嵌套报错文本中提取准确的 HTTP 状态码（如 429 限流、413 请求体过大不再误报为 502）。"""
     normalized_code = str(code or "UPSTREAM_ERROR").strip() or "UPSTREAM_ERROR"
-    if normalized_code in STATUS_BY_CODE:
-        return STATUS_BY_CODE[normalized_code], normalized_code
     upper_msg = str(message or "").upper()
+    if default_status == 413 or "HTTP 413" in upper_msg or "PAYLOAD TOO LARGE" in upper_msg or "ENTITY TOO LARGE" in upper_msg:
+        return 413, (normalized_code if normalized_code != "UPSTREAM_ERROR" else "PAYLOAD_TOO_LARGE")
+    if normalized_code in STATUS_BY_CODE:
+        if normalized_code == "UPSTREAM_ERROR" and 400 <= default_status < 500:
+            return default_status, normalized_code
+        return STATUS_BY_CODE[normalized_code], normalized_code
     for known_code, http_status in STATUS_BY_CODE.items():
         if known_code in upper_msg:
             return http_status, known_code
@@ -494,8 +499,14 @@ def call_cloudbase_chat(
     try:
         data = json.loads(body.decode("utf-8"))
     except Exception:
+        if 400 <= status < 500:
+            mapped_status, mapped_code = resolve_cloudbase_error_status("UPSTREAM_ERROR", f"aiProxy returned HTTP {status}", status)
+            return None, (mapped_status, mapped_code, f"aiProxy returned HTTP {status}")
         return None, (502, "UPSTREAM_ERROR", "aiProxy returned non-JSON response")
     if not isinstance(data, dict):
+        if 400 <= status < 500:
+            mapped_status, mapped_code = resolve_cloudbase_error_status("UPSTREAM_ERROR", f"aiProxy returned HTTP {status}", status)
+            return None, (mapped_status, mapped_code, f"aiProxy returned HTTP {status}")
         return None, (502, "UPSTREAM_ERROR", "aiProxy returned an invalid response")
     if status < 200 or status >= 300:
         error = data.get("error") if isinstance(data.get("error"), dict) else {}
@@ -877,8 +888,14 @@ def call_cloudbase_image(
     try:
         data = json.loads(body.decode("utf-8"))
     except Exception:
+        if 400 <= status < 500:
+            mapped_status, mapped_code = resolve_cloudbase_error_status("UPSTREAM_ERROR", f"CloudBase image function returned HTTP {status}", status)
+            return None, (mapped_status, mapped_code, f"CloudBase image function returned HTTP {status}")
         return None, (502, "UPSTREAM_ERROR", "CloudBase image function returned non-JSON response")
     if not isinstance(data, dict):
+        if 400 <= status < 500:
+            mapped_status, mapped_code = resolve_cloudbase_error_status("UPSTREAM_ERROR", f"CloudBase image function returned HTTP {status}", status)
+            return None, (mapped_status, mapped_code, f"CloudBase image function returned HTTP {status}")
         return None, (502, "UPSTREAM_ERROR", "CloudBase image function returned an invalid response")
     if isinstance(data.get("result"), dict):
         data = data["result"]

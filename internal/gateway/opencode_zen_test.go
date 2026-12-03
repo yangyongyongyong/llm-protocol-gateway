@@ -298,3 +298,25 @@ func TestApplyOpenCodeGoClaudeHeaders(t *testing.T) {
 		t.Fatalf("session 不稳定：%q != %q", got, want)
 	}
 }
+
+func TestOpenCodeGoSessionHeadersAndModelProtocolSupport(t *testing.T) {
+	provider := domain.Provider{
+		ID:              "opencode-go",
+		Protocol:        domain.ProtocolOpenAIChat,
+		BaseURL:         "https://opencode.ai/zen/go/v1",
+		AuthType:        domain.AuthTypeAPIKey,
+		ProtocolSupport: []string{"openai_chat", "openai_responses", "claude"},
+	}
+	req, _ := http.NewRequest(http.MethodPost, "https://opencode.ai/zen/go/v1/chat/completions", nil)
+	applyOpenCodeGoOpenAISessionHeaders(req, provider, []byte(`{"model":"deepseek-v4.1-flash","prompt_cache_key":"thread-abc"}`))
+	if got := req.Header.Get("x-opencode-session"); !openCodeZenRealSession(got) {
+		t.Fatalf("expected derived x-opencode-session, got %q", got)
+	}
+	// Chat-only 模型不应把 OpenAI Responses 直通给 /zen/go/v1/responses 兼容层
+	if providerSupportsProtocolForModel(provider, domain.ProtocolOpenAIResponses, "deepseek-v4.1-flash") {
+		t.Fatal("deepseek-v4.1-flash on OpenCode Go must convert to openai_chat instead of native /responses")
+	}
+	if !providerSupportsProtocolForModel(provider, domain.ProtocolOpenAIResponses, "gpt-6-luna") {
+		t.Fatal("gpt-6-luna on OpenCode Go should stay eligible for native /responses")
+	}
+}
