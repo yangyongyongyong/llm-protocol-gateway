@@ -763,8 +763,7 @@ export function PeersPage({
           {peers.length > 0 ? (
             <div className="peer-upstream-list">
               <div className="peer-upstream-row peer-upstream-row-head peer-downstream-row">
-                <span>下游</span>
-                <span>网关身份</span>
+                <span>网关名称 / 身份</span>
                 <span>管理页公网地址</span>
                 <span>所属用户 / 最近授权</span>
                 <span>授权 Provider</span>
@@ -773,15 +772,15 @@ export function PeersPage({
               </div>
               {peers.map((peer) => (
                 <div className="peer-upstream-row peer-downstream-row" key={peer.userId}>
-                  <div className="peer-upstream-main">
+                  <div className="peer-downstream-gateway">
                     <div className="peer-upstream-name">
                       {peer.name?.trim() || peer.username}
                       {peer.enabled ? null : <Badge tone={peer.keyEnabled ? 'amber' : 'slate'}>{peer.keyEnabled ? '待审批' : '已吊销'}</Badge>}
                       {peer.keyEnabled ? <Badge tone="green">凭据有效</Badge> : null}
                     </div>
                     <div className="peer-upstream-url" title={peer.username}>{peer.username}</div>
+                    <code className="peer-gateway-code peer-downstream-gateway-id" title="下游网关身份">{peer.gatewayId || '—'}</code>
                   </div>
-                  <div><code className="peer-gateway-code">{peer.gatewayId || '—'}</code></div>
                   <div>
                     <PeerManagementLink url={peer.managementUrl} />
                   </div>
