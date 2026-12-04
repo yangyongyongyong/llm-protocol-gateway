@@ -41,6 +41,9 @@ type peerRegisterRequest struct {
 	// 权限始终由上游管理员决定，这里只是给一个初始授权清单，方便上游在
 	// 「用户管理」里对着它勾。
 	RequestedProviderIDs []string `json:"requestedProviderIds,omitempty"`
+	// ManagementURL 是下游管理页的公网地址。pointer 用来区分旧版下游没传
+	// （保持旧值）和新版下游明确传空（清除已经失效的地址）。
+	ManagementURL *string `json:"managementUrl,omitempty"`
 }
 
 // peerRegisterResponse 是注册成功后返回的内容。
@@ -56,6 +59,9 @@ type peerRegisterResponse struct {
 	// 自己的身份（上游把你记成了谁），这里回答的是另一个问题：是谁在为你服务。
 	// 下游把它存进授权快照，界面显示出来，运维才能对上"上游那一台"。
 	ParentGatewayID string `json:"parentGatewayId"`
+	// ParentManagementURL 是上游管理页的公网地址；没有启用管理页公网入口时
+	// 为空。下游只展示和跳转，不拿它做鉴权。
+	ParentManagementURL string `json:"parentManagementUrl,omitempty"`
 	// UserID 是上游为这个对端建的账号 ID。下游记下来，排查时能直接对上
 	// 上游用户管理页里的那一行。
 	UserID string `json:"userId"`
@@ -137,7 +143,11 @@ func (s *Server) handlePeerRegister(w http.ResponseWriter, r *http.Request) {
 			writeOpenAIError(w, http.StatusConflict, "username already exists")
 			return
 		}
-		account, err = s.createPeerAccount(gatewayID, username, password, payload.Name)
+		managementURL := ""
+		if payload.ManagementURL != nil {
+			managementURL = normalizePeerManagementURL(*payload.ManagementURL)
+		}
+		account, err = s.createPeerAccount(gatewayID, username, password, payload.Name, managementURL)
 		if err != nil {
 			writeOpenAIError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -157,11 +167,22 @@ func (s *Server) handlePeerRegister(w http.ResponseWriter, r *http.Request) {
 	// 吊销过的账号：重新注册就是它的恢复路径（界面上「吊销」写明了这一点），
 	// 所以这里要把它重新启用。凭据还没换发就已经验过用户名密码了，所以这不
 	// 是一条绕过吊销的口子——能走到这里的人本来就知道那组密码。
+	accountChanged := false
+	if payload.ManagementURL != nil {
+		managementURL := normalizePeerManagementURL(*payload.ManagementURL)
+		if account.User.PeerManagementURL != managementURL {
+			account.User.PeerManagementURL = managementURL
+			accountChanged = true
+		}
+	}
 	if !account.User.Enabled {
 		// When approval is required, a re-registration remains pending until an
 		// administrator explicitly approves it. The normal policy keeps the
 		// historical behavior where knowing the password restores a revoked peer.
 		account.User.Enabled = !s.peerApprovalRequired()
+		accountChanged = true
+	}
+	if accountChanged {
 		if err := s.userStore.UpdateUser(account.User); err != nil {
 			writeOpenAIError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -215,10 +236,11 @@ func (s *Server) handlePeerRegister(w http.ResponseWriter, r *http.Request) {
 		GatewayID:    gatewayID,
 		// 上游自己的身份。老版本下游不认这个字段，忽略即可；新版本据此在
 		// 「已连接的上游」里显示对面是哪台机器。
-		ParentGatewayID:    s.GatewayID(),
-		UserID:             account.User.ID,
-		Username:           account.User.Username,
-		GrantedProviderIDs: granted,
+		ParentGatewayID:     s.GatewayID(),
+		ParentManagementURL: s.peerManagementPublicURL(),
+		UserID:              account.User.ID,
+		Username:            account.User.Username,
+		GrantedProviderIDs:  granted,
 	})
 }
 
@@ -266,13 +288,14 @@ func (s *Server) handlePeerRenew(w http.ResponseWriter, r *http.Request) {
 	}
 	s.logs.AddApp("info", "peer gateway auto renewed", fmt.Sprintf("%s (%s)", account.User.Username, account.User.GatewayID))
 	writeJSON(w, http.StatusOK, peerRegisterResponse{
-		Token:              token,
-		RefreshToken:       refreshToken,
-		GatewayID:          account.User.GatewayID,
-		ParentGatewayID:    s.GatewayID(),
-		UserID:             account.User.ID,
-		Username:           account.User.Username,
-		GrantedProviderIDs: granted,
+		Token:               token,
+		RefreshToken:        refreshToken,
+		GatewayID:           account.User.GatewayID,
+		ParentGatewayID:     s.GatewayID(),
+		ParentManagementURL: s.peerManagementPublicURL(),
+		UserID:              account.User.ID,
+		Username:            account.User.Username,
+		GrantedProviderIDs:  granted,
 	})
 }
 
@@ -322,13 +345,14 @@ func (s *Server) handlePeerIssueRefreshToken(w http.ResponseWriter, r *http.Requ
 	_, granted := s.peerGrantState(account.User.ID)
 	s.logs.AddApp("info", "peer gateway refresh credential issued", fmt.Sprintf("%s (%s)", account.User.Username, account.User.GatewayID))
 	writeJSON(w, http.StatusOK, peerRegisterResponse{
-		Token:              token,
-		RefreshToken:       refreshToken,
-		GatewayID:          account.User.GatewayID,
-		ParentGatewayID:    s.GatewayID(),
-		UserID:             account.User.ID,
-		Username:           account.User.Username,
-		GrantedProviderIDs: granted,
+		Token:               token,
+		RefreshToken:        refreshToken,
+		GatewayID:           account.User.GatewayID,
+		ParentGatewayID:     s.GatewayID(),
+		ParentManagementURL: s.peerManagementPublicURL(),
+		UserID:              account.User.ID,
+		Username:            account.User.Username,
+		GrantedProviderIDs:  granted,
 	})
 }
 
@@ -347,7 +371,7 @@ func peerPasswordMatches(account domain.User, password string) bool {
 // 显式拒绝（见 handleAdminLogin / sessionFromRequest），所以这份摘要只服务于
 // 「重新注册时校验同一个下游」这一个用途。保留它而不是丢弃，是因为没有它
 // 任何人都能凭一个公开的网关 ID 顶替别人的注册。
-func (s *Server) createPeerAccount(gatewayID, username, password, displayName string) (peerAccount, error) {
+func (s *Server) createPeerAccount(gatewayID, username, password, displayName, managementURL string) (peerAccount, error) {
 	hash, err := bcryptHash(password)
 	if err != nil {
 		return peerAccount{}, err
@@ -368,13 +392,14 @@ func (s *Server) createPeerAccount(gatewayID, username, password, displayName st
 		Username:     username,
 		PasswordHash: hash,
 		// 对端账号用最低权限角色：它只能按被授予的 provider 走，不能看控制台。
-		Role:        domain.UserRoleUser,
-		RoleID:      domain.RoleIDUser,
-		DisplayName: strings.TrimSpace(displayName),
-		Enabled:     !s.peerApprovalRequired(),
-		CreatedAt:   nowRFC3339(),
-		Kind:        domain.UserKindPeer,
-		GatewayID:   gatewayID,
+		Role:              domain.UserRoleUser,
+		RoleID:            domain.RoleIDUser,
+		DisplayName:       strings.TrimSpace(displayName),
+		Enabled:           !s.peerApprovalRequired(),
+		CreatedAt:         nowRFC3339(),
+		Kind:              domain.UserKindPeer,
+		GatewayID:         gatewayID,
+		PeerManagementURL: normalizePeerManagementURL(managementURL),
 	}
 	if user.DisplayName == "" {
 		user.DisplayName = gatewayID

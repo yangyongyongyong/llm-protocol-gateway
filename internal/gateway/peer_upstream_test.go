@@ -437,7 +437,7 @@ func TestPeerUpstreamRefreshKeepsCredential(t *testing.T) {
 	child := newPeerTestServer(t)
 	child.SetGatewayID(gwID)
 	client := newPeerClient()
-	registration, err := client.register(t.Context(), parentHTTP.URL, gwID, "vps1", "sub-gw", "a-strong-password", []string{"parent-model"})
+	registration, err := client.register(t.Context(), parentHTTP.URL, gwID, "vps1", "sub-gw", "a-strong-password", "", []string{"parent-model"})
 	if err != nil {
 		t.Fatalf("register: %v", err)
 	}
@@ -633,7 +633,7 @@ func TestPeerUpstreamRefreshKeepsAccountIdentity(t *testing.T) {
 	child := newPeerTestServer(t)
 	child.SetGatewayID(gwID)
 	registration, err := newPeerClient().register(
-		t.Context(), parentHTTP.URL, gwID, "vps1", "sub-gw", "a-strong-password", []string{"ds-claude"})
+		t.Context(), parentHTTP.URL, gwID, "vps1", "sub-gw", "a-strong-password", "", []string{"ds-claude"})
 	if err != nil {
 		t.Fatalf("register: %v", err)
 	}
@@ -686,7 +686,7 @@ func TestPeerUpstreamFetchModelsUsesProvidersEndpoint(t *testing.T) {
 	child := newPeerTestServer(t)
 	child.SetGatewayID(gwID)
 	client := newPeerClient()
-	registration, err := client.register(t.Context(), parentHTTP.URL, gwID, "vps1", "sub-gw", "a-strong-password", []string{"parent-model"})
+	registration, err := client.register(t.Context(), parentHTTP.URL, gwID, "vps1", "sub-gw", "a-strong-password", "", []string{"parent-model"})
 	if err != nil {
 		t.Fatalf("register: %v", err)
 	}
@@ -761,7 +761,7 @@ func TestPeerUpstreamUpdateKeepsExistingPeerProvider(t *testing.T) {
 
 	child := newPeerTestServer(t)
 	child.SetGatewayID(gwID)
-	registration, err := newPeerClient().register(t.Context(), parentHTTP.URL, gwID, "vps1", "sub-gw", "a-strong-password", []string{"parent-model"})
+	registration, err := newPeerClient().register(t.Context(), parentHTTP.URL, gwID, "vps1", "sub-gw", "a-strong-password", "", []string{"parent-model"})
 	if err != nil {
 		t.Fatalf("register: %v", err)
 	}

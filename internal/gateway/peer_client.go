@@ -48,6 +48,9 @@ type peerRegistration struct {
 	// 注意别和注册响应里的 GatewayID 搞混：那个回显的是本机自己的身份，
 	// 也就是上游把我们记成了谁。两个方向刚好相反。
 	ParentGatewayID string `json:"parentGatewayId"`
+	// ParentManagementURL 是上游管理页的公网地址；空表示上游没有开启管理页
+	// 公网入口。它只用于本机控制台展示与跳转。
+	ParentManagementURL string `json:"parentManagementUrl,omitempty"`
 }
 
 // peerRegisterClientRequest 是下游发起注册时发的内容。
@@ -57,6 +60,9 @@ type peerRegisterClientRequest struct {
 	Username             string   `json:"username"`
 	Password             string   `json:"password"`
 	RequestedProviderIDs []string `json:"requestedProviderIds,omitempty"`
+	// 新版下游总是发送这个字段（即使当前为空），让上游能清除已经从公网
+	// 撤下的旧管理页地址；旧版客户端不带字段时上游保留原值。
+	ManagementURL string `json:"managementUrl"`
 }
 
 // peerClient 是对上游 /__peer/* 的最小客户端。
@@ -114,7 +120,7 @@ func resolvePeerParentURL(provider domain.Provider) string {
 }
 
 // register 用「网关身份 + 用户名 + 密码」换一把对端凭据。
-func (c *peerClient) register(ctx context.Context, parentURL, selfID, name, username, password string, requested []string) (peerRegistration, error) {
+func (c *peerClient) register(ctx context.Context, parentURL, selfID, name, username, password, managementURL string, requested []string) (peerRegistration, error) {
 	root, err := normalizePeerParentURL(parentURL)
 	if err != nil {
 		return peerRegistration{}, err
@@ -125,6 +131,7 @@ func (c *peerClient) register(ctx context.Context, parentURL, selfID, name, user
 		Username:             strings.TrimSpace(username),
 		Password:             password,
 		RequestedProviderIDs: requested,
+		ManagementURL:        normalizePeerManagementURL(managementURL),
 	}
 	var response peerRegisterResponse
 	if err := c.postJSON(ctx, root+peerEndpointPrefix+"register", "", payload, &response); err != nil {
@@ -144,7 +151,8 @@ func peerRegistrationFromResponse(root string, response peerRegisterResponse) pe
 		GrantedProviderIDs: response.GrantedProviderIDs,
 		// 上游自己的身份，界面显示出来，运维才能核对上游那一侧到底是哪台机器。
 		// 注册响应里的 GatewayID 是本机身份，两个方向别拿反。
-		ParentGatewayID: response.ParentGatewayID,
+		ParentGatewayID:     response.ParentGatewayID,
+		ParentManagementURL: normalizePeerManagementURL(response.ParentManagementURL),
 	}
 }
 

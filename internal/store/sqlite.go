@@ -404,6 +404,7 @@ func (s *Store) migrate() error {
 		{"peer_override_provider_id", "TEXT NOT NULL DEFAULT ''"},
 		{"peer_override_model", "TEXT NOT NULL DEFAULT ''"},
 		{"peer_override_thinking_depth", "TEXT NOT NULL DEFAULT ''"},
+		{"peer_management_url", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := addColumnIfMissing(tx, "users", column.name, column.definition); err != nil {
 			return fmt.Errorf("migrate users: %w", err)

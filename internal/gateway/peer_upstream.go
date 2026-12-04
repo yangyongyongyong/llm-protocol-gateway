@@ -87,6 +87,9 @@ type peerUpstreamSummary struct {
 	// 上游用户管理页里的那一行。
 	PeerUsername    string `json:"peerUsername,omitempty"`
 	ParentGatewayID string `json:"parentGatewayId,omitempty"`
+	// ParentManagementURL 是上游管理页的公网地址；空表示上游没有开启管理页
+	// 公网入口，界面按空值显示。
+	ParentManagementURL string `json:"parentManagementUrl,omitempty"`
 	// LoginUsername 是本机注册到该上游时使用的用户名；密码不在这里返回。
 	// CredentialsStored 只说明本机是否留有可自动填入的登录密码，真正的密码由
 	// GET /__peer-upstreams/{id}/credentials 单独向 peers.manage 调用者返回。
@@ -198,6 +201,7 @@ func (s *Server) peerUpstreamSummaries() []peerUpstreamSummary {
 			summary.GrantsSyncedAt = grants.SyncedAt
 			summary.PeerUsername = grants.Username
 			summary.ParentGatewayID = grants.ParentGatewayID
+			summary.ParentManagementURL = grants.ParentManagementURL
 			if grants.UpstreamName != "" {
 				summary.UpstreamName = grants.UpstreamName
 			}
@@ -398,7 +402,7 @@ func (s *Server) registerWithParent(r *http.Request, parentURL, name, username, 
 		registeredName = name
 	}
 	client := newPeerClient()
-	registration, err := client.register(r.Context(), root, s.GatewayID(), registeredName, username, password, requested)
+	registration, err := client.register(r.Context(), root, s.GatewayID(), registeredName, username, password, s.peerManagementPublicURL(), requested)
 	if err != nil {
 		return peerRegistration{}, nil, err
 	}
@@ -601,6 +605,7 @@ func peerRegistrationFromProvider(provider domain.Provider) peerRegistration {
 		registration.Username = grants.Username
 		registration.UserID = grants.UserID
 		registration.ParentGatewayID = grants.ParentGatewayID
+		registration.ParentManagementURL = grants.ParentManagementURL
 	}
 	return registration
 }
@@ -838,16 +843,27 @@ func peerGrantsFromRegistration(registration peerRegistration, granted []peerPro
 			Card:     view.Card,
 		})
 	}
+	// 新版上游会在每个 Provider 视图上带当前管理页地址；即使这次清单是空
+	// 切片，注册/续签响应里的地址也仍可作为兜底。指针非 nil 表示新版上游
+	// 明确回答了这个问题，空字符串就是“当前没有管理页公网入口”。
+	managementURL := normalizePeerManagementURL(registration.ParentManagementURL)
+	for _, view := range granted {
+		if view.ManagementURL != nil {
+			managementURL = normalizePeerManagementURL(*view.ManagementURL)
+			break
+		}
+	}
 	// 两份清单按 id 排序：上游响应顺序会变，快照不该跟着抖。
 	sort.Strings(ids)
 	sort.Slice(details, func(i, j int) bool { return details[i].ID < details[j].ID })
 	return &domain.PeerUpstreamGrants{
-		Username:           registration.Username,
-		UserID:             registration.UserID,
-		ParentGatewayID:    registration.ParentGatewayID,
-		GrantedProviderIDs: ids,
-		GrantedProviders:   details,
-		SyncedAt:           time.Now().UTC().Format(time.RFC3339),
+		Username:            registration.Username,
+		UserID:              registration.UserID,
+		ParentGatewayID:     registration.ParentGatewayID,
+		ParentManagementURL: managementURL,
+		GrantedProviderIDs:  ids,
+		GrantedProviders:    details,
+		SyncedAt:            time.Now().UTC().Format(time.RFC3339),
 	}
 }
 
@@ -1099,6 +1115,16 @@ func (s *Server) updatePeerUpstreamCredentialGroup(latest domain.Provider, renew
 		updated, updateErr := s.router.SetPeerUpstreamCredentials(member.ID, renewed.Token, renewed.RefreshToken)
 		if updateErr != nil {
 			return domain.Provider{}, updateErr
+		}
+		// 续签响应同时带回上游当前的管理页地址。更新整组的授权快照，
+		// 否则续签成功后列表还会一直显示旧地址。
+		if updated.PeerGrants != nil {
+			snapshot := updated.PeerGrants.Clone()
+			snapshot.ParentManagementURL = normalizePeerManagementURL(renewed.ParentManagementURL)
+			updated, updateErr = s.router.SetPeerGrants(member.ID, snapshot)
+			if updateErr != nil {
+				return domain.Provider{}, updateErr
+			}
 		}
 		if member.ID == latest.ID {
 			anchor = updated

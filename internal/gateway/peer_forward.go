@@ -77,6 +77,9 @@ type peerProviderView struct {
 	// 「同一台上游的多协议能力」丢掉，跨网关也就无法优先同协议直通。
 	ProtocolSupport []string `json:"protocolSupport,omitempty"`
 	Models          []string `json:"models"`
+	// ManagementURL 是上游管理页的公网地址。指针让新版上游能明确下发空值
+	//（管理页公网入口已关闭），旧版上游则完全不带这个字段。
+	ManagementURL *string `json:"managementUrl,omitempty"`
 	// Card 是卡片展示元数据与最近一次额度快照；只含可安全展示的字段。
 	Card *domain.PeerProviderCard `json:"card,omitempty"`
 }
@@ -101,12 +104,13 @@ func (s *Server) handlePeerProviders(w http.ResponseWriter, r *http.Request) {
 	for _, stats := range s.logs.TodayStats(time.Now()).ByProvider {
 		todayTokens[stats.ProviderID] = stats.InputTokens + stats.OutputTokens
 	}
+	managementURL := s.peerManagementPublicURL()
 	out := make([]peerProviderView, 0, len(allowed))
 	for _, provider := range state.Providers {
 		if provider.Disabled || provider.Deleted || !allowed[provider.ID] {
 			continue
 		}
-		view := peerProviderView{ID: provider.ID, Name: provider.Name, Protocol: string(provider.Protocol), Models: []string{}}
+		view := peerProviderView{ID: provider.ID, Name: provider.Name, Protocol: string(provider.Protocol), Models: []string{}, ManagementURL: &managementURL}
 		total := todayTokens[provider.ID]
 		view.Card = s.peerProviderCardFor(provider, &total)
 		if len(provider.ProtocolSupport) > 0 {

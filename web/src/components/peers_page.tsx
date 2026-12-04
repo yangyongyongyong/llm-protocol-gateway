@@ -55,6 +55,34 @@ function grantedProviderTitles(upstream: PeerUpstream): string {
   return `上游授权的 Provider：\n${granted.join('\n')}`;
 }
 
+/**
+ * 管理页公网地址。没有配置时渲染空节点，按需求不显示破折号或占位文案。
+ * 这里再做一次 scheme 校验，避免历史数据里的非 http(s) 值被浏览器当成链接执行。
+ */
+function ManagementURLCell({ url }: { url?: string }) {
+  const value = url?.trim();
+  if (!value) return null;
+  let safe = false;
+  try {
+    const parsed = new URL(value);
+    safe = parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    safe = false;
+  }
+  if (!safe) return <span className="peer-management-url" title={value}>{value}</span>;
+  return (
+    <a
+      className="peer-management-url"
+      href={value}
+      target="_blank"
+      rel="noreferrer"
+      title={value}
+    >
+      {value}
+    </a>
+  );
+}
+
 /** 本机身份：注册时发给上游的就是它，运维靠它核对"上游那一行是不是我"。 */
 function GatewayIdChip({ gatewayId }: { gatewayId: string }) {
   if (!gatewayId) {
@@ -570,6 +598,7 @@ export function PeersPage({
           <div className="peer-upstream-list">
             <div className="peer-upstream-row peer-upstream-row-head">
               <span>上游</span>
+              <span>管理页公网地址</span>
               <span>可用模型</span>
               <span>最近状态</span>
               <span />
@@ -599,6 +628,9 @@ export function PeersPage({
                     )}
                     {upstream.grantsSyncedAt ? <span>同步于 {formatTime(upstream.grantsSyncedAt)}</span> : null}
                   </div>
+                </div>
+                <div>
+                  <ManagementURLCell url={upstream.parentManagementUrl} />
                 </div>
                 <div className="peer-upstream-models">
                   {upstream.models.length === 0 ? (
@@ -760,6 +792,7 @@ export function PeersPage({
               <div className="peer-upstream-row peer-upstream-row-head peer-downstream-row">
                 <span>下游</span>
                 <span>网关身份</span>
+                <span>管理页公网地址</span>
                 <span>所属用户 / 最近授权</span>
                 <span>授权 Provider</span>
                 <span>最近送进来的请求</span>
@@ -776,6 +809,9 @@ export function PeersPage({
                     <div className="peer-upstream-url" title={peer.username}>{peer.username}</div>
                   </div>
                   <div><code className="peer-gateway-code">{peer.gatewayId || '—'}</code></div>
+                  <div>
+                    <ManagementURLCell url={peer.managementUrl} />
+                  </div>
                   <div className="peer-owner-cell">
                     {canManage ? (
                       <select

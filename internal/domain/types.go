@@ -449,6 +449,9 @@ type PeerUpstreamGrants struct {
 	// ParentGatewayID 是上游网关自己的身份；注册响应里回显的是"上游记录的
 	// 身份"（也就是我们），所以这里存的是谁在为我们服务。
 	ParentGatewayID string `json:"parentGatewayId,omitempty"`
+	// ParentManagementURL 是上游管理页的公网地址。空表示上游没有开启管理页
+	// 公网入口；它只用于下游控制台展示和跳转，不参与鉴权。
+	ParentManagementURL string `json:"parentManagementUrl,omitempty"`
 	// GrantedProviderIDs 是上游最近一次告诉我们的授权清单。为空是真实状态
 	// （上游一个都没授权），不是"未知"——未知由 SyncedAt 为空表示。
 	GrantedProviderIDs []string `json:"grantedProviderIds"`
@@ -1140,6 +1143,9 @@ type User struct {
 	// PeerOverrideThinkingDepth 仅用于 kind=peer：可选覆盖下游请求的思考深度
 	// （low / medium / high / xhigh / max）；为空表示按原请求透传。
 	PeerOverrideThinkingDepth string `json:"peerOverrideThinkingDepth,omitempty"`
+	// PeerManagementURL 仅用于 kind=peer：下游网关注册时上报的管理页公网地址。
+	// 未启用管理页公网入口时为空，上游页面显示空值。
+	PeerManagementURL string `json:"peerManagementUrl,omitempty"`
 }
 
 // PeerGrantAudit records one manual downstream-grant change. Actor identity is

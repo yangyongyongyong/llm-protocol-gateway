@@ -25,8 +25,11 @@ type peerSummary struct {
 	Username  string `json:"username"`
 	GatewayID string `json:"gatewayId"`
 	Name      string `json:"name,omitempty"`
-	Enabled   bool   `json:"enabled"`
-	CreatedAt string `json:"createdAt,omitempty"`
+	// ManagementURL 是下游网关注册时上报的管理页公网地址；空表示没有开启
+	// 管理页公网入口。此处只展示，不参与鉴权。
+	ManagementURL string `json:"managementUrl,omitempty"`
+	Enabled       bool   `json:"enabled"`
+	CreatedAt     string `json:"createdAt,omitempty"`
 	// OwnerUserID / OwnerName 是这个下游网关归属的真实用户，而不是 peer 账号
 	// 自己。空表示尚未人工归属；个人 Token 统计只认这里显式归属的流量。
 	OwnerUserID     string `json:"ownerUserId,omitempty"`
@@ -131,6 +134,7 @@ func (s *Server) handleListPeers(w http.ResponseWriter, r *http.Request) {
 			Username:              user.Username,
 			GatewayID:             strings.TrimSpace(user.GatewayID),
 			Name:                  strings.TrimSpace(user.DisplayName),
+			ManagementURL:         normalizePeerManagementURL(user.PeerManagementURL),
 			Enabled:               user.Enabled,
 			CreatedAt:             user.CreatedAt,
 			OwnerUserID:           strings.TrimSpace(user.OwnerUserID),

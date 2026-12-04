@@ -39,7 +39,7 @@ func TestPeerChainEndToEnd(t *testing.T) {
 	child.SetGatewayID(gwID)
 
 	client := newPeerClient()
-	registration, err := client.register(t.Context(), parentHTTP.URL, gwID, "国内网关", "sub-gw", "a-strong-password", []string{"parent-model"})
+	registration, err := client.register(t.Context(), parentHTTP.URL, gwID, "国内网关", "sub-gw", "a-strong-password", "", []string{"parent-model"})
 	if err != nil {
 		t.Fatalf("register: %v", err)
 	}
@@ -113,7 +113,7 @@ func TestPeerChainRefusesLoopAcrossTwoGateways(t *testing.T) {
 
 	// 直接把父自己的 ID 放进链路里：这正是 A→B→A 的第二跳会带的东西。
 	client := newPeerClient()
-	registration, err := client.register(t.Context(), parentHTTP.URL, gwID, "子", "sub-gw", "a-strong-password", nil)
+	registration, err := client.register(t.Context(), parentHTTP.URL, gwID, "子", "sub-gw", "a-strong-password", "", nil)
 	if err != nil {
 		t.Fatalf("register: %v", err)
 	}
@@ -165,7 +165,7 @@ func TestPeerChainClaudePassthrough(t *testing.T) {
 	child := newPeerTestServer(t)
 	child.SetGatewayID(gwID)
 	client := newPeerClient()
-	registration, err := client.register(t.Context(), parentHTTP.URL, gwID, "国内网关", "sub-gw", "a-strong-password", []string{"parent-claude"})
+	registration, err := client.register(t.Context(), parentHTTP.URL, gwID, "国内网关", "sub-gw", "a-strong-password", "", []string{"parent-claude"})
 	if err != nil {
 		t.Fatalf("register: %v", err)
 	}

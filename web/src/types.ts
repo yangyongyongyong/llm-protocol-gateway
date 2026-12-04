@@ -912,6 +912,8 @@ export type PeerGateway = {
   /** 下游的稳定身份（gw_…），重装 app 不变。 */
   gatewayId: string;
   name?: string;
+  /** 下游网关注册时上报的管理页公网地址；空 = 没有开启管理页公网入口。 */
+  managementUrl?: string;
   enabled: boolean;
   createdAt?: string;
   /** 它那把对端凭据的最后使用时间。 */
@@ -993,6 +995,8 @@ export type PeerUpstream = {
   credentialsStored?: boolean;
   /** 上游网关自己的身份。 */
   parentGatewayId?: string;
+  /** 上游管理页公网地址；空 = 上游没有开启管理页公网入口。 */
+  parentManagementUrl?: string;
   /** 分组键：同一次注册落下来的成员行共享它。 */
   upstreamKey?: string;
   /** 这条上游在子网关这边的显示名（注册时填的，或从主机名取）。 */
@@ -1043,6 +1047,8 @@ export type PeerUpstreamGrants = {
   username?: string;
   userId?: string;
   parentGatewayId?: string;
+  /** 上游管理页公网地址；空 = 没有开启管理页公网入口。 */
+  parentManagementUrl?: string;
   grantedProviderIds?: string[];
   grantedProviders?: PeerGrantedProvider[];
   /** 同一次注册落下来的成员行共享它，界面靠它把「一个上游」收成一组。 */
