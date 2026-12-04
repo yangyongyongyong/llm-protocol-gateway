@@ -13212,6 +13212,11 @@ html[data-theme="dark"] .wb-task-badge[data-tone="ok"] { color: #6ee7b7; border-
 }
 .provider-list > .provider-grid-divider { padding: 9px 14px 9px; margin-top: 0; border-top-style: solid; }
 .provider-grid-divider-name { font-size: var(--fs-base); font-weight: 600; color: var(--text); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.provider-grid-divider-url {
+  display: block; min-width: 0; max-width: min(48vw, 560px);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: var(--fs-sm); line-height: 1.45;
+}
 .provider-grid-divider-meta { font-size: var(--fs-sm); color: var(--subtle); min-width: 0; }
 @media (max-width: 560px) {
   /* 窄屏只留「上游网关 + 名字」：这两个决定了这一组是什么，其余挤不下。 */

@@ -246,6 +246,7 @@ import {
     ThemeSwitch,
     URLRow
 } from './components/ui';
+import {PeerManagementLink} from './components/peer_management_link';
 import {TerminalAuthGate} from './components/terminal_auth';
 import {RolesPage, useRoles} from './components/roles_page';
 import {ProfileModal, UsersPage} from './components/users_page';
@@ -1172,6 +1173,7 @@ function App() {
         provider.name,
         provider.id,
         provider.baseUrl || '',
+        provider.peerGrants?.parentManagementUrl || '',
         providerConnectLabel(providerConnectKind(provider)),
         protocolLabel(provider.protocol),
         providerAccountLabel(provider) || '',
@@ -1187,13 +1189,13 @@ function App() {
    * 「输入 Provider」页的渲染分组。
    *
    * 本地 Provider 照旧平铺；上游网关那一类按「属于哪个上游」收成若干组，每组
-   * 一个标题（上游名字 + 上游身份），组里的成员行仍然是完整的 Provider 卡片——
+   * 一个标题（上游名字 + 管理页公网地址），组里的成员行仍然是完整的 Provider 卡片——
    * 上游授权了哪些 provider，这里就应该一条条看得见，而不是只剩"一条链路"。
    * 这也正是它们在备选里能被单独选中的原因：它们本来就是一条条独立的 provider。
    */
   const providerRenderGroups = useMemo(() => {
     const regular: Provider[] = [];
-    const peerGroups = new Map<string, {key: string; title: string; parentId: string; items: Provider[]}>();
+    const peerGroups = new Map<string, {key: string; title: string; managementUrl: string; items: Provider[]}>();
     const peerOrder: string[] = [];
     for (const provider of filteredProviders) {
       if (providerConnectKind(provider) !== 'peer') {
@@ -1201,15 +1203,17 @@ function App() {
         continue;
       }
       const key = peerUpstreamGroupLabel(provider);
+      const managementUrl = (provider.peerGrants?.parentManagementUrl || '').trim();
       const existing = peerGroups.get(key);
       if (existing) {
         existing.items.push(provider);
+        if (!existing.managementUrl && managementUrl) existing.managementUrl = managementUrl;
         continue;
       }
       peerGroups.set(key, {
         key,
         title: peerUpstreamName(provider),
-        parentId: provider.peerGrants?.parentGatewayId || '',
+        managementUrl,
         items: [provider],
       });
       peerOrder.push(key);
@@ -6406,7 +6410,12 @@ function App() {
                       <div className="provider-grid-divider" title={`由「网关互联」页维护：${group.title}`}>
                         <Badge tone="cyan">上游网关</Badge>
                         <span className="provider-grid-divider-name">{group.title}</span>
-                        {group.parentId ? <code className="peer-gateway-code">{group.parentId}</code> : null}
+                        {group.managementUrl ? (
+                          <PeerManagementLink
+                            url={group.managementUrl}
+                            className="peer-management-url provider-grid-divider-url"
+                          />
+                        ) : null}
                         <span className="provider-grid-divider-meta">
                           {group.items.length} 个 Provider · 地址与授权在「网关互联」页
                         </span>
