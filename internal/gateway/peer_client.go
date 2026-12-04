@@ -51,6 +51,9 @@ type peerRegistration struct {
 	// ParentManagementURL 是上游管理页的公网地址；空表示上游没有开启管理页
 	// 公网入口。它只用于本机控制台展示与跳转。
 	ParentManagementURL string `json:"parentManagementUrl,omitempty"`
+	// ParentGatewayName 是上游管理页显示的本机名称。首次注册没填上游别名时，
+	// 本机用它生成默认显示名。
+	ParentGatewayName string `json:"parentGatewayName,omitempty"`
 }
 
 // peerRegisterClientRequest 是下游发起注册时发的内容。
@@ -153,6 +156,7 @@ func peerRegistrationFromResponse(root string, response peerRegisterResponse) pe
 		// 注册响应里的 GatewayID 是本机身份，两个方向别拿反。
 		ParentGatewayID:     response.ParentGatewayID,
 		ParentManagementURL: normalizePeerManagementURL(response.ParentManagementURL),
+		ParentGatewayName:   strings.TrimSpace(response.ParentGatewayName),
 	}
 }
 

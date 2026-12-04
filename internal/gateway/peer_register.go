@@ -62,6 +62,9 @@ type peerRegisterResponse struct {
 	// ParentManagementURL 是上游管理页的公网地址；没有启用管理页公网入口时
 	// 为空。下游只展示和跳转，不拿它做鉴权。
 	ParentManagementURL string `json:"parentManagementUrl,omitempty"`
+	// ParentGatewayName 是上游管理页显示的本机名称。下游注册时没填别名时，
+	// 用它作为上游网关的默认别名；旧版上游不带该字段时由下游按主机名兜底。
+	ParentGatewayName string `json:"parentGatewayName,omitempty"`
 	// UserID 是上游为这个对端建的账号 ID。下游记下来，排查时能直接对上
 	// 上游用户管理页里的那一行。
 	UserID string `json:"userId"`
@@ -238,6 +241,7 @@ func (s *Server) handlePeerRegister(w http.ResponseWriter, r *http.Request) {
 		// 「已连接的上游」里显示对面是哪台机器。
 		ParentGatewayID:     s.GatewayID(),
 		ParentManagementURL: s.peerManagementPublicURL(),
+		ParentGatewayName:   s.GatewayName(),
 		UserID:              account.User.ID,
 		Username:            account.User.Username,
 		GrantedProviderIDs:  granted,
@@ -293,6 +297,7 @@ func (s *Server) handlePeerRenew(w http.ResponseWriter, r *http.Request) {
 		GatewayID:           account.User.GatewayID,
 		ParentGatewayID:     s.GatewayID(),
 		ParentManagementURL: s.peerManagementPublicURL(),
+		ParentGatewayName:   s.GatewayName(),
 		UserID:              account.User.ID,
 		Username:            account.User.Username,
 		GrantedProviderIDs:  granted,
@@ -350,6 +355,7 @@ func (s *Server) handlePeerIssueRefreshToken(w http.ResponseWriter, r *http.Requ
 		GatewayID:           account.User.GatewayID,
 		ParentGatewayID:     s.GatewayID(),
 		ParentManagementURL: s.peerManagementPublicURL(),
+		ParentGatewayName:   s.GatewayName(),
 		UserID:              account.User.ID,
 		Username:            account.User.Username,
 		GrantedProviderIDs:  granted,

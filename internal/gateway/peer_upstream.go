@@ -32,7 +32,8 @@ type peerUpstreamRegisterRequest struct {
 	// 独立设置项中，供重连自动填入和显式查看/复制；普通列表与 Provider 快照不携带它。
 	Username string `json:"username"`
 	Password string `json:"password"`
-	// Name 是本机给这个上游起的名字，也是新建 provider 的名字。
+	// Name 是上游网关别名，也是新建成员 Provider 的前缀；留空时优先使用
+	// 上游管理页名称，旧版上游不返回名称时再回退到主机名。
 	Name string `json:"name,omitempty"`
 	// Protocol 是这条链路要说的协议。一条 provider 只能说一种，所以想同时用
 	// 上游的 OpenAI Chat 和 Claude 上游，就按两个协议各注册一次。
@@ -340,6 +341,9 @@ func (s *Server) handleRegisterPeerUpstream(w http.ResponseWriter, r *http.Reque
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadGateway, err.Error())
 		return
+	}
+	if name == "" {
+		name = strings.TrimSpace(registration.ParentGatewayName)
 	}
 	if name == "" {
 		name = peerUpstreamDefaultName(registration.ParentURL)

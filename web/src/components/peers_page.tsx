@@ -531,7 +531,7 @@ export function PeersPage({
           </div>
           <div className="panel-header-actions">
             {canManage ? (
-              <button className="btn primary" type="button" onClick={() => { setDraftError(''); setDraft({ ...emptyUpstreamDraft, name: localGatewayName }); }}>
+              <button className="btn primary" type="button" onClick={() => { setDraftError(''); setDraft({ ...emptyUpstreamDraft }); }}>
                 连接到上游网关
               </button>
             ) : null}
@@ -555,7 +555,7 @@ export function PeersPage({
             </span>
           ) : null}
           <span className="hint-text">
-            同一台机器上重装 app 身份不变；这个名称会显示在上游的下游列表里，并作为后续注册上游的默认名称。
+            同一台机器上重装 app 身份不变；这个名称会显示在上游的下游列表里。
           </span>
         </div>
 
@@ -1197,10 +1197,10 @@ function UpstreamDraftModal({
         {editing ? null : (
           <>
             <Field
-              label="显示名称"
-              hint="留空就用上游主机名。这条也是本机新建的 Provider 名字。"
+              label="上游网关别名"
+              hint="留空则用上游管理页名称"
               value={draft.name}
-              placeholder="vps1-远端"
+              placeholder="例如：公司主网关"
               onChange={(value) => onChange({ ...draft, name: value })}
             />
           </>

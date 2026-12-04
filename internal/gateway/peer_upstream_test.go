@@ -1288,3 +1288,50 @@ func TestRenamePeerMemberLabelPreservesProviderSuffix(t *testing.T) {
 		}
 	}
 }
+
+func TestPeerUpstreamBlankAliasUsesParentGatewayName(t *testing.T) {
+	parent := newPeerTestServer(t, domain.Provider{
+		ID: "parent-model", Name: "parent-model", Protocol: domain.ProtocolOpenAIChat,
+		BaseURL: "https://upstream.example.com",
+		Models:  []domain.Model{{ID: "m1", ProviderID: "parent-model", Protocol: domain.ProtocolOpenAIChat, InMenu: true}},
+	})
+	parent.SetGatewayIdentity(domain.GatewayIdentity{ID: otherID, Name: "香港主网关"})
+	parentHTTP := httptest.NewServer(parent.Handler())
+	defer parentHTTP.Close()
+
+	child := newPeerTestServer(t)
+	child.SetGatewayID(gwID)
+
+	body, _ := json.Marshal(map[string]any{
+		"parentUrl":            parentHTTP.URL,
+		"username":             "sub-gw",
+		"password":             "a-strong-password",
+		"requestedProviderIds": []string{"parent-model"},
+	})
+	request := httptest.NewRequest(http.MethodPost, "/__peer-upstreams", bytes.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	request.Host = "127.0.0.1"
+	request.RemoteAddr = "127.0.0.1:40000"
+	recorder := httptest.NewRecorder()
+	child.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusCreated {
+		t.Fatalf("register status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+
+	var created domain.Provider
+	for _, provider := range child.router.State().Providers {
+		if provider.AuthType == domain.AuthTypePeer {
+			created = provider
+			break
+		}
+	}
+	if created.ID == "" {
+		t.Fatal("注册后应创建 peer provider")
+	}
+	if created.PeerGrants == nil || created.PeerGrants.UpstreamName != "香港主网关" {
+		t.Fatalf("blank alias should use parent gateway name, got %+v", created.PeerGrants)
+	}
+	if created.Name != "香港主网关 · parent-model" {
+		t.Fatalf("provider name = %q, want parent name prefix", created.Name)
+	}
+}
