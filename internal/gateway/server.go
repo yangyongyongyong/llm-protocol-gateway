@@ -4809,6 +4809,12 @@ func (s *Server) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 	if !jsonHasKey(body, "streamEnabled") {
 		key.StreamEnabled = true
 	}
+	// New keys default to provider_index so the Codex p1..p6 aliases are
+	// meaningful immediately, including for callers that bypass the console.
+	// An explicit scheduleMode (including "order") is still honored.
+	if !jsonHasKey(body, "scheduleMode") {
+		key.ScheduleMode = scheduleModeProviderIndex
+	}
 	if identity.isAdmin() {
 		// Admin may assign any owner; validate the target user exists. An
 		// unassigned key belongs to the administrator's own account.

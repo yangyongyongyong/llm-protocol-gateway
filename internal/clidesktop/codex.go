@@ -1224,7 +1224,7 @@ func codexAgentsBlock(scheduleMode string) string {
 	var modeDetail string
 	if modeCode == "provider_index" {
 		modeDetail = fmt.Sprintf(
-			"- 当前 API Key 调度模式为「%s」：显式传 \"default\" 会固定落到第 1 行（`p1`）而不是主对话模型；仅在用户明确要求跨行指定模型时，从可用模型目录选择 `p1`～`p5` / `pN[1m]` 或具体模型名。",
+			"- 当前 API Key 调度模式为「%s」：显式传 \"default\" 会固定落到第 1 行（`p1`）而不是主对话模型；仅在用户明确要求跨行指定模型时，从可用模型目录选择 `p1`～`p6` / `pN[1m]` 或具体模型名。",
 			modeLabel,
 		)
 	} else {

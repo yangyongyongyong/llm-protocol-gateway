@@ -2305,6 +2305,9 @@ export const PROVIDER_CONNECT_FILTERS: Array<{ id: '' | ProviderConnectKind; lab
   { id: 'opencode_zen_free', label: 'OpenCode Zen 免费' },
 ];
 
+/** 新建 Key 的默认调度模式；列表/编辑仍以 Key 自身保存的值为准。 */
+export const DEFAULT_NEW_API_KEY_SCHEDULE_MODE = 'provider_index';
+
 export function buildApiKeyPatchBody(key: APIKey, patch: Partial<APIKey> = {}) {
   return {
     name: (patch.name ?? key.name).trim(),
@@ -2908,7 +2911,7 @@ export function buildApiKeyCodexModelCatalogJSON(key: APIKey, provider?: Provide
             : 'Extra high reasoning depth for complex problems',
   }));
   const defaultEffort = resolveCodexReasoningEffort(key);
-  const providerIndexEntries = codexProviderIndexReservedAliases(key);
+  const providerIndexEntries = codexProviderIndexReservedAliases();
   const reservedAliasCount = CODEX_RESERVED_ALIASES.length + providerIndexEntries.length;
 
   const models = [...slugs].map((slug, index) => codexCatalogEntry({
@@ -2953,17 +2956,17 @@ export const CODEX_RESERVED_ALIASES: ReadonlyArray<{slug: string; window: number
   {slug: 'default[1m]', window: 1_000_000, label: 'Platform default (1M context)', description: 'Platform default (1M) — 模型与 provider 在网关上切换'},
 ];
 
-/** Codex 模型菜单最多公布 5 个 pN 槽位；后端本身支持任意正整数 pN。 */
-export const PROVIDER_INDEX_MODEL_LIMIT = 5;
+/** Codex 模型菜单固定公布 p1..p6；后端本身支持任意正整数 pN。 */
+export const PROVIDER_INDEX_MODEL_LIMIT = 6;
 
 /**
- * provider_index 模式下给 Codex 的 p1/p1[1m]… 菜单。只有该模式才发布：
- * 普通调度里 pN 不是保留名，列出会让人误以为切了 provider。
+ * 给 Codex 的 p1/p1[1m]… 菜单。无论 Key 当前调度模式是什么都固定发布：
+ * 一键写入配置必须能在客户端直接选到全部六个行号，不能因为旧 Key 仍是
+ * order/rotate 就少写 pN，导致菜单与实际链路不一致。
  */
-export function codexProviderIndexReservedAliases(key: Pick<APIKey, 'scheduleMode'>): Array<{slug: string; window: number; label: string; description: string}> {
-  if ((key.scheduleMode || '') !== 'provider_index') return [];
+export function codexProviderIndexReservedAliases(): Array<{slug: string; window: number; label: string; description: string}> {
   const out: Array<{slug: string; window: number; label: string; description: string}> = [];
-  // 固定发布 p1..p5（含 [1m]），不按当前备选行数截断：增删链路行时客户端目录保持稳定。
+  // 固定发布 p1..p6（含 [1m]），不按当前备选行数截断：增删链路行时客户端目录保持稳定。
   for (let index = 1; index <= PROVIDER_INDEX_MODEL_LIMIT; index += 1) {
     const base = `p${index}`;
     out.push(
@@ -3756,7 +3759,7 @@ export function buildApiKeyCodexConfigPatchScript(
     'def _build_agents_block(mode: str) -> str:',
     '    mc, ml = _agents_mode_meta(mode)',
     '    if mc == "provider_index":',
-    '        detail = f"- 当前 API Key 调度模式为「{ml}」：显式传 \"default\" 会固定落到第 1 行（`p1`）而不是主对话模型；仅在用户明确要求跨行指定模型时，从可用模型目录选择 `p1`～`p5` / `pN[1m]` 或具体模型名。"',
+    '        detail = f"- 当前 API Key 调度模式为「{ml}」：显式传 \"default\" 会固定落到第 1 行（`p1`）而不是主对话模型；仅在用户明确要求跨行指定模型时，从可用模型目录选择 `p1`～`p6` / `pN[1m]` 或具体模型名。"',
     '    else:',
     '        detail = f"- 当前 API Key 调度模式为「{ml}」：省略 `model` 会自动继承父对话所选模型；显式传 \"default\" 会退回默认模型配置，仅在用户明确要求子 agent 使用其他模型时从可用模型目录选择。"',
     '    return "\n".join([AGENTS_BEGIN, f"<!-- lpg-codex-agents-version: 1; schedule-mode: {mc} -->", "## 子 agent 模型继承与路由约定（由 LLM Protocol Gateway 自动维护）", "- 调用 `spawn_agent` 派发子 agent 时，除非用户明确指定切换其他模型，否则**禁止填写 `model` 参数（尤其不要填 \"default\"）**，必须省略 `model` 字段以继承主对话当前使用的模型。", detail, AGENTS_END]) + "\n"',

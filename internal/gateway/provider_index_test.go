@@ -140,18 +140,18 @@ func TestProviderIndexDefaultAliasesBindToFirstRow(t *testing.T) {
 	}
 }
 
-func TestProviderIndexModelAliasesAreGeneratedForFiveRows(t *testing.T) {
+func TestProviderIndexModelAliasesAreGeneratedForSixRows(t *testing.T) {
 	t.Parallel()
 	key := domain.APIKey{
 		ScheduleMode:        scheduleModeProviderIndex,
 		FallbackProviderIDs: []string{"a", "b", "c", "d", "e", "f"},
 	}
 	got := providerIndexModelAliases(key, providerIndexCatalogLimit)
-	want := []string{"p1", "p1[1m]", "p2", "p2[1m]", "p3", "p3[1m]", "p4", "p4[1m]", "p5", "p5[1m]"}
+	want := []string{"p1", "p1[1m]", "p2", "p2[1m]", "p3", "p3[1m]", "p4", "p4[1m]", "p5", "p5[1m]", "p6", "p6[1m]"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("aliases=%v want=%v", got, want)
 	}
-	// 链路不足 5 行时也必须固定发布 p1..p5，不截断成 p1/p2。
+	// 链路不足 6 行时也必须固定发布 p1..p6，不截断成 p1/p2。
 	twoRows := domain.APIKey{
 		ScheduleMode:        scheduleModeProviderIndex,
 		FallbackProviderIDs: []string{"a"},

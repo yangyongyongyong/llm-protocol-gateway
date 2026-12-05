@@ -131,7 +131,7 @@ func providerIndexAliasIndex(raw string) (int, bool) {
 	return index, true
 }
 
-const providerIndexCatalogLimit = 5
+const providerIndexCatalogLimit = 6
 
 // providerIndexModelAliases returns the p1/p1[1m] menu entries exposed for a
 // key in provider_index mode. The backend accepts any positive pN, but the
@@ -143,7 +143,7 @@ func providerIndexModelAliases(key domain.APIKey, limit int) []string {
 	if limit <= 0 {
 		return nil
 	}
-	// 固定发布 p1..p5（含 [1m]），不按当前 FallbackProviderIDs 数量截断。
+	// 固定发布 p1..p6（含 [1m]），不按当前 FallbackProviderIDs 数量截断。
 	out := make([]string, 0, limit*2)
 	for i := 1; i <= limit; i++ {
 		alias := "p" + strconv.Itoa(i)

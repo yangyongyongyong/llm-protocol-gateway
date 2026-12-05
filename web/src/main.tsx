@@ -58,6 +58,7 @@ import {
     composeCustomDomain,
     copyToClipboard,
     defaultProviderChatTestOptions,
+    DEFAULT_NEW_API_KEY_SCHEDULE_MODE,
     DEFAULT_NEW_API_KEY_THINKING_DEPTH,
     defaultPublicAccess,
     defaultThinkingValueForField,
@@ -866,6 +867,7 @@ function App() {
     maxOutputTokens: 0,
     streamEnabled: true,
     codexForceFast: false,
+    scheduleMode: DEFAULT_NEW_API_KEY_SCHEDULE_MODE,
   });
   // 模型页的 Provider 筛选分两级：一级是服务商，二级是同一服务商下的账号。
   // 同一个服务商每多登一个账号就多一条同名记录，平铺时一排全是「WorkBuddy 订阅」，
@@ -3825,6 +3827,7 @@ function App() {
       maxOutputTokens: 0,
       streamEnabled: true,
       codexForceFast: false,
+      scheduleMode: DEFAULT_NEW_API_KEY_SCHEDULE_MODE,
     });
     setApiKeyModalOpen(true);
   }
@@ -3842,6 +3845,7 @@ function App() {
       maxOutputTokens: key.maxOutputTokens && key.maxOutputTokens > 0 ? key.maxOutputTokens : 0,
       streamEnabled: key.streamEnabled !== false,
       codexForceFast: key.codexForceFast === true,
+      scheduleMode: key.scheduleMode || DEFAULT_NEW_API_KEY_SCHEDULE_MODE,
     });
     setApiKeyModalOpen(true);
   }
@@ -4993,6 +4997,7 @@ function App() {
           maxOutputTokens: apiKeyDraft.maxOutputTokens > 0 ? apiKeyDraft.maxOutputTokens : 0,
           streamEnabled: apiKeyDraft.streamEnabled,
           codexForceFast: apiKeyDraft.codexForceFast === true,
+          scheduleMode: apiKeyDraft.scheduleMode,
           enabled: true,
         }),
       });

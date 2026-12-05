@@ -63,6 +63,10 @@ const pollers = await import(pathToFileURL(join(outDir, 'pollers.js')).href);
 const usagePoll = await import(pathToFileURL(join(outDir, 'usage_poll.js')).href);
 const modelMerge = await import(pathToFileURL(join(outDir, 'model_merge.js')).href);
 
+test('新建 API 密钥默认调度模式为 provider_index', () => {
+  assert.equal(lib.DEFAULT_NEW_API_KEY_SCHEDULE_MODE, 'provider_index');
+});
+
 test('新建 API 密钥默认思考深度为 max', () => {
   assert.equal(lib.DEFAULT_NEW_API_KEY_THINKING_DEPTH, 'max');
   assert.ok(lib.SELECTABLE_THINKING_DEPTHS.includes(lib.DEFAULT_NEW_API_KEY_THINKING_DEPTH));
@@ -871,7 +875,7 @@ test('Codex 模型目录：固定列出 default 与 default[1m]，普通 272K、
   assert.equal(bySlug['deepseek-v4.1-flash'].context_window, 128000);
 });
 
-test('Codex 模型目录：provider_index 模式发布 p1..p5 两种上下文，普通模式不发布', () => {
+test('Codex 模型目录：始终发布 p1..p6 两种上下文，不受调度模式影响', () => {
   const key = {
     name: 'k', key: 'sk-gw-x', modelOverride: 'm1', scheduleMode: 'provider_index',
     fallbackProviderIds: ['shared', 'shared', 'b', 'c', 'd', 'e'],
@@ -880,26 +884,29 @@ test('Codex 模型目录：provider_index 模式发布 p1..p5 两种上下文，
   const provider = {id: 'shared', name: 'Shared', models: []};
   const catalog = JSON.parse(lib.buildApiKeyCodexModelCatalogJSON(key, provider));
   const slugs = new Set(catalog.models.map((model) => model.slug));
-  for (let index = 1; index <= 5; index += 1) {
+  for (let index = 1; index <= 6; index += 1) {
     assert.ok(slugs.has(`p${index}`), `缺少 p${index}`);
     assert.ok(slugs.has(`p${index}[1m]`), `缺少 p${index}[1m]`);
   }
-  assert.ok(!slugs.has('p6'), '菜单上限按当前需求固定为 p1..p5');
+  assert.ok(!slugs.has('p7'), '菜单上限按当前需求固定为 p1..p6');
   const p3 = catalog.models.find((model) => model.slug === 'p3');
   const p3m = catalog.models.find((model) => model.slug === 'p3[1m]');
   assert.equal(p3.context_window, 272000);
   assert.equal(p3m.context_window, 1000000);
 
   const normal = JSON.parse(lib.buildApiKeyCodexModelCatalogJSON({...key, scheduleMode: 'rotate'}, provider));
-  assert.ok(!normal.models.some((model) => model.slug.startsWith('p1')), '普通调度不能误导用户以为 pN 生效');
+  for (let index = 1; index <= 6; index += 1) {
+    assert.ok(normal.models.some((model) => model.slug === `p${index}`), `普通模式也应写入 p${index}`);
+    assert.ok(normal.models.some((model) => model.slug === `p${index}[1m]`), `普通模式也应写入 p${index}[1m]`);
+  }
 
-  // 即使当前只有 1 或 2 行，provider_index 仍固定发布完整的 p1..p5，不按链路行数截断。
+  // 即使当前只有 1 或 2 行，仍固定发布完整的 p1..p6，不按链路行数截断。
   const twoRows = JSON.parse(lib.buildApiKeyCodexModelCatalogJSON({
     name: 'k', key: 'sk-gw-x', modelOverride: 'm1', scheduleMode: 'provider_index',
     fallbackProviderIds: ['b'],
   }, provider));
   const twoRowSlugs = new Set(twoRows.models.map((model) => model.slug));
-  for (let index = 1; index <= 5; index += 1) {
+  for (let index = 1; index <= 6; index += 1) {
     assert.ok(twoRowSlugs.has(`p${index}`), `两行链路也应发布 p${index}`);
     assert.ok(twoRowSlugs.has(`p${index}[1m]`), `两行链路也应发布 p${index}[1m]`);
   }
