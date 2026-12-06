@@ -106,7 +106,7 @@ OpenAI Chat、OpenAI Responses、Claude、Gemini 四个端点集中展示，附�
 - Claude 方向自动在工具尾块、system 尾块与倒数第二条 user 消息注入 `cache_control` 断点，保持上游 prompt 缓存命中。
 - 除对话外，还透传 `/v1/embeddings`、`/v1/audio/transcriptions|translations`、`/v1/images/generations`。
 
-### 2. 14 种接入方式，60 个常用预设
+### 2. 14 种接入方式，60+ 个常用预设
 
 | 连接方式 | 说明 |
 | --- | --- |
