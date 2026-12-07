@@ -208,9 +208,15 @@ Key 级（也可存进"方案" `KeyProfile`，切方案一起切），空 = 现�
 | `least_used` | 在飞请求数最少的先用，其次看近 6 分钟实际处理过的 token（**缓存命中不计**） |
 | `quota` | 额度余量多的先用，数据来自额度面板已缓存的快照（Claude / ChatGPT / Cursor / 智谱 / DeepSeek / OpenCode Go），读不到的排在中位，**绝不在请求路径上打上游** |
 | `spread` | **会话分散**：新会话落到「当前挂着的活跃会话数最少」的账号，同数再按在飞/近 6 分钟负载、最后按链路顺序；定下后由会话 pin 钉住，两小时滑动。两个会话两个账号就各占一个，失败照常沿链漂移并改钉到新账号 |
-| `provider_index` | **按行绑定**：客户端模型 `p1`/`p2`/…（以及 `p1[1m]`/`p2[1m]`）固定命中链路第 1/2/… 行，只在那一行发送，不读取也不写入会话粘性（不优先沿用会话之前的 Provider 或模型）；`default`/`default[1m]` 在该模式下分别等价于 `p1`/`p1[1m]`，同样固定命中第 1 行；客户端直接发送具体模型名时，优先映射到匹配的锁定行或目录 Provider；若请求的模型在各行均不可用（或对应行不可用/失败），网关按当前 Key 配置的第 1 行 Provider+Model、第 2 行 Provider+Model、第 3 行……依次辅助转换兜底，并在请求日志记录 `原模型 -> 实际模型`。Codex 一键模型目录与 `/models` 接口固定发布 `p1`～`p5`（每行普通/1M 两种，普通项按 Codex 的 272K 窗口，`[1m]` 项按 1M），不按当前备选行数截断；同一 Provider 可重复成多行并各锁不同模型。行号超出当前链路返回 400。`/v1/models`、`/openai/v1/models`、`/anthropic/v1/models` 同时注入 `default`/`default[1m]`、`pN`/`pN[1m]`、Key 固定模型、模型别名键与目标、`fallbackModels` 中各行的固定模型 |
+| `provider_index` | **按行绑定**：`pN[1m]` 与 `pN[4m]` 都只请求第 N 行，不读取或写入会话粘性；兼容旧客户端的裸 `pN`，以及固定命中第 1 行的 `default` / `default[1m]`。同一 Provider 可重复成多行并各锁不同模型，超出当前链路的行号返回 400。客户端直接发送具体模型名时，先匹配锁定行或目录 Provider；若模型或匹配行不可用，才按配置的 Provider + Model 行顺序依次转换兜底，并在日志显示 `原模型 -> 实际模型`。 |
 
-模型目录注入只影响客户端发现，不会把上游真实目录删掉；上游真实模型仍按原规则列出。
+Codex 序号绑定模式的一键配置默认选 `p1[1m]`。模型选择器固定显示 `p1[1m]`～`p6[1m]`，再显示 `p1[4m]`～`p6[4m]`，不按已配置行数截断；`default[1m]` 和真实模型的元数据仍保留，供后台记忆和已有会话使用。`[1m]` / `[4m]` 分别给客户端声明 `1,000,000` / `4,000,000` token 名义窗口，**不会扩大上游实际能力**。
+`/v1/models`、`/openai/v1/models`、`/anthropic/v1/models` 仍列出真实模型、`default` / `default[1m]` 和 Key 自定义模型；序号绑定时再注入上述两组，不新增裸 `pN`。Claude Code / Claude Desktop 的扩展窗口仍按它们支持的 1M 档识别。
+
+**OpenCode Go 的 4M 模型**：把网关密钥某一行固定到 OpenCode Go 的 `subq-savant-1.4-free`，再在 Codex 选择同一行的 `[4m]`。该模型的真实目录窗口为 `4,194,304` token，且只走 `https://opencode.ai/inference/go/openai/v1/responses`。网关识别后自动选择该端点，保留 Go 凭据和稳定会话头；Codex 的 `function_call` 与 `function_call_output` 一并按原生协议回传，避免旧 Chat 兼容层拒绝工具输出。现有的 `…/zen/go/v1` Provider 地址可以不改，其他模型继续使用各自的协议。
+
+**模型目录上限与请求预算不同**：OpenCode Go 的 `GET /inference/go/v1/models` 为该型号同时声明 `limit.context=4194304` 和 `limit.output=4194304`。这是目录上限，不代表任意请求都能生成同样多的 token。网关当前通用模型目录采用按型号及窗口推导的输出预算（例如 ≥1M 的常规兜底为 `128000`），不是对厂商上限的实测；也不会因目录值变大而替原生 Responses 请求注入一个 4M 上限。
+
 普通 `gpt-*` 在厂商或上游没有给出更大窗口时按 272K 发布，`gpt-5.5`、`gpt-5.6` 等有明确更大规格的模型仍保留其声明窗口。
 切换调度模式或调整备选链路后再次点击「一键写入本机（Codex CLI + Desktop）」，即便 `config.toml` 本身未变化，也会同步对比并刷新 `lpg-model-catalog.json` 与 `auth.json`。
 同时会自动清除 `config.toml` 中的 `default_subagent_model` / `[agents.<role>].model` 以及 `~/.codex/agents/*.toml` 里硬编码的独立 `model` 覆写（先备份再清理），确保 Codex 所有子 agent 统一继承当前主对话所使用的模型；并将 `[memories]` 的 `extract_model` / `consolidation_model` 统一设为 `default[1m]`（若无 `[memories]` 表则自动补充，保留 `generate_memories` / `use_memories` 等开关），兼容所有调度模式。
@@ -351,7 +357,9 @@ curl -X PATCH https://<网关公网域名>/__providers/<id>/self-register \
 - 成本在请求结束时算定并落到请求日志（`costMicros` + `priced`）与永久日桶
   （`cost_micros`、`cache_write_tokens`、`priced_count`），所以事后改价不会重写历史
   请求的成本；升级之前的历史数据没有成本列，页面显示「未计价」而不是 $0.00。
-- 日桶同时记 `priced_count`（当时有价格行的请求数）。**成本总额只累加已计价的那部分**，
+- 上游缺少用量时，API 日志和诊断显示「未知」、逐条 CSV 留空；统计仍计请求数，但不按
+  请求体或截断的 SSE 副本估算 token，也不计价或参与历史补算。明确上报的零用量仍是 0。
+- 日桶同时记 `priced_count`（有可用上报用量且按价格行计价的请求数）。**成本总额只累加已计价的那部分**，
   所以金额必须和覆盖率一起读：控制台在 KPI 角标上写「部分未计价」，把「大半没设价」
   显示成「很便宜」是这本账最不能犯的错。
 - 积分制订阅（Qoder / WorkBuddy 等）**不要**填美元价：留空即未计价。
@@ -439,8 +447,10 @@ curl -X PATCH https://<网关公网域名>/__providers/<id>/self-register \
 - 结构与常量：`internal/domain/types.go`
 - 鉴权注入 / 密钥解析：`internal/gateway/server.go`（`applyProviderAuth` / `resolveProviderAuth`）
 - 模型地址推导：`internal/gateway/server.go`（`deriveModelsURL` / `fetchProviderModels`）；模型列表窗口解析同时兼容 `limit.context` / `limit.input`（OpenCode Go 等格式）
-- OpenCode Go 路由与会话头：`internal/gateway/opencode_zen.go`（`applyOpenCodeGoOpenAISessionHeaders` / `openCodeGoNativeResponsesModel`）
+- OpenCode Go 路由与会话头：`internal/gateway/opencode_zen.go`（`openCodeGoModelProtocol` / `applyOpenCodeGoOpenAISessionHeaders` / `openCodeGoNativeResponsesModel`）
 - 异常判定与后台重探：`internal/gateway/provider_failover.go`
+- 流式直通与终态防误判：`internal/gateway/passthrough_stream.go`（`streamPassThroughResponse` 在终态帧已交付客户端后，不再因客户端随后正常断链而将 `200` 误判为 `499` 已取消）
+- 流错误日志：优先从实际发出的 SSE 识别错误，即使错误帧超过前 256 KiB 日志副本也保留脱敏摘要。已发出的 HTTP 状态不改；API 日志显示「流失败」，筛选与汇总将它归入故障类。返回错误帧后不再追加 HTTP/JSON，`max_output_tokens` 导致的正常终止不归为流故障。
 - 候选排序 / 会话粘性 / 负载与额度 / 并发闸门 / 轨迹：`internal/gateway/provider_schedule.go`、
   `provider_affinity.go`、`provider_load.go`、`provider_lanes.go`、`schedule_trace.go`
 - 首包超时：`internal/gateway/upstream_timeout.go`（在 `doHTTPWithTiming` 内生效）

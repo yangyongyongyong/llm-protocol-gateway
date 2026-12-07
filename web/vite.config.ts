@@ -151,14 +151,15 @@ export default defineConfig({
     host: '127.0.0.1',
     port: 5173,
     proxy: {
-      '/__': { target: gatewayTarget, changeOrigin: true },
+      // 本机调试保留浏览器的 Host，便于网关校验登录/设密操作的同源请求。
+      '/__': { target: gatewayTarget, changeOrigin: false },
     },
   },
   preview: {
     host: '127.0.0.1',
     port: 4173,
     proxy: {
-      '/__': { target: gatewayTarget, changeOrigin: true },
+      '/__': { target: gatewayTarget, changeOrigin: false },
     },
   },
 });

@@ -14,6 +14,9 @@ export type AdminAuthStatus = {
   authenticated: boolean;
   requireAuth: boolean;
   localBypass: boolean;
+  /** 服务端按当前连接判定，缺失时按不允许处理；登录本身不依赖这两个能力。 */
+  canManagePasswords?: boolean;
+  canSetupAdminPassword?: boolean;
   role?: string;
   username?: string;
   userId?: string;
@@ -1154,6 +1157,10 @@ export type ScheduleAttempt = {
 export type RequestAnalysis = {
   sessionId?: string; stream: boolean; captured: boolean; messages: number; tools: number; toolResults: number;
   systemBytes: number; messageBytes: number; toolBytes: number;
+  /** 没有可用的上游用量；数字 0 是存储占位，不能用于计价。 */
+  usageUnknown?: boolean;
+  /** HTTP 2xx 已经提交，但 SSE 出现协议错误。 */
+  streamFailed?: boolean;
   // 调度轨迹（早于该功能的日志没有这些字段）
   scheduleMode?: string;
   /** 这次是按哪条链排的 */
@@ -1187,7 +1194,7 @@ export type LogEntry = {
   cacheWriteTokens?: number;
   /** 该请求按网关价格表算出的成本，单位微美元（1e-6 USD）。 */
   costMicros?: number;
-  /** true 表示当时存在价格行；缺省即未计价，绝不能当成 $0.00 的免费模型。 */
+  /** true 表示按已有用量和价格计算了成本；缺省即未计价，不能当成 $0.00。 */
   priced?: boolean;
   latencyMs: number;
   ttftMs?: number;

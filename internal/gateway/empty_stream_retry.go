@@ -85,11 +85,12 @@ func isUpstreamStreamInterruption(err error) bool {
 // announced nothing) a stream with no closing frame. The length is deliberately
 // not trusted: live SSE responses arrive as chunked bodies with no announced
 // length, which is every stream worth retrying.
+// 已标明 SSE 的响应即使有 Content-Length，也要收到协议终态才算完整。
 func isUpstreamStreamInterruptedResponse(resp *http.Response, sawClosingFrame bool) bool {
 	if resp == nil || resp.Body == nil {
 		return true
 	}
-	if resp.ContentLength < 0 {
+	if resp.ContentLength < 0 || strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
 		return !sawClosingFrame
 	}
 	return false

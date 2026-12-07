@@ -310,6 +310,9 @@ func providerSupportsProtocol(provider domain.Provider, protocol domain.Protocol
 // providerSupportsProtocolForModel 按具体模型判断能否直通指定协议：对于 OpenCode Go 的
 // 非 Responses 原生模型（如 deepseek-v4.1-flash 等），不直通 /responses 而回落到网关转换器。
 func providerSupportsProtocolForModel(provider domain.Provider, protocol domain.Protocol, model string) bool {
+	if required := openCodeGoModelProtocol(provider, model); required != "" {
+		return protocol == "" || protocol == required
+	}
 	if protocol == "" || provider.Protocol == protocol {
 		return true
 	}
@@ -324,6 +327,19 @@ func providerSupportsProtocolForModel(provider domain.Provider, protocol domain.
 		}
 	}
 	return false
+}
+
+// routeDecisionForModel 按模型的独立协议修正本次调度决定；不修改存储中的 Provider。
+func routeDecisionForModel(decision domain.RouteDecision, provider domain.Provider, clientProtocol domain.Protocol, model string) domain.RouteDecision {
+	if required := openCodeGoModelProtocol(provider, model); required != "" {
+		decision.InputProtocol = required
+		decision.Action = "convert"
+		if required == clientProtocol {
+			decision.Action = "pass_through"
+		}
+		decision.ConversionLabel = conversionLabel(clientProtocol, required)
+	}
+	return decision
 }
 
 // handleSetProviderFirstPacketTimeout is the admin-only per-provider knob for

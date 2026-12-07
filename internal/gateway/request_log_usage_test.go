@@ -37,7 +37,7 @@ func TestFailedRequestDoesNotEstimateUsage(t *testing.T) {
 	if entry.InputTokens != 0 || entry.OutputTokens != 0 {
 		t.Fatalf("failure borrowed an estimated token count: in=%d out=%d", entry.InputTokens, entry.OutputTokens)
 	}
-	if entry.CostMicros != 0 {
+	if entry.CostMicros != 0 || entry.Priced || !entry.Analysis.UsageUnknown {
 		t.Fatalf("failure was charged from an estimate: %d micros", entry.CostMicros)
 	}
 }
@@ -47,7 +47,7 @@ func TestFailedRequestDoesNotEstimateUsage(t *testing.T) {
 // it: only the made-up estimate is wrong, not metering a real partial call.
 func TestFailedRequestKeepsVendorReportedUsage(t *testing.T) {
 	entry := recordUsageCase(t, 499, TokenUsage{InputTokens: 100, OutputTokens: 2}, `{}`, `{}`)
-	if !entry.Priced {
+	if !entry.Priced || entry.Analysis.UsageUnknown {
 		t.Fatal("a model with a price row must stay priced")
 	}
 	if want := int64(550); entry.CostMicros != want {
@@ -55,19 +55,24 @@ func TestFailedRequestKeepsVendorReportedUsage(t *testing.T) {
 	}
 }
 
-// Success without a usage block still falls back to the body-length estimate —
-// that fallback is what keeps relays that omit usage visible in the token view.
-func TestSuccessfulRequestStillEstimatesUsage(t *testing.T) {
+// 成功但未带 usage 只计请求数；不能拿截断的 SSE 或完整 JSON 按字节猜账。
+func TestSuccessfulRequestLeavesMissingUsageUnknown(t *testing.T) {
 	requestBody := strings.Repeat("a", 400)
 	responseBody := `{"choices":[{"message":{"content":"` + strings.Repeat("b", 80) + `"}}]}`
 	entry := recordUsageCase(t, 200, TokenUsage{}, requestBody, responseBody)
-	if want := int64(len(requestBody) / 4); entry.InputTokens != want {
-		t.Fatalf("estimated input = %d, want %d", entry.InputTokens, want)
+	if entry.InputTokens != 0 || entry.OutputTokens != 0 || !entry.Analysis.UsageUnknown {
+		t.Fatalf("expected unknown token usage, got %+v", entry)
 	}
-	if want := int64(len(responseBody) / 4); entry.OutputTokens != want {
-		t.Fatalf("estimated output = %d, want %d", entry.OutputTokens, want)
+	if entry.Priced || entry.CostMicros != 0 {
+		t.Fatalf("unknown usage was priced: %+v", entry)
 	}
-	if entry.CostMicros <= 0 {
-		t.Fatalf("estimated usage was not priced: %d", entry.CostMicros)
+}
+
+// 明确上报全零且配置过价格，仍是已计价的零成本，不是缺失用量。
+func TestSuccessfulRequestKeepsReportedZeroUsage(t *testing.T) {
+	body := `{"status":"completed","usage":{"input_tokens":0,"output_tokens":0}}`
+	entry := recordUsageCase(t, 200, ParseResponsesUsage([]byte(body)), `{"input":"hi"}`, body)
+	if !entry.Priced || entry.CostMicros != 0 || entry.Analysis.UsageUnknown {
+		t.Fatalf("explicit zero usage lost: %+v", entry)
 	}
 }

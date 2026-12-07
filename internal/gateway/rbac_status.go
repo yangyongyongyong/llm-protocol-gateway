@@ -38,26 +38,31 @@ func permissionKeys(p principal) []string {
 	return out
 }
 
-// authStatusFor builds the status payload for a request, resolving identity
-// and principal exactly once.
+// authStatusFor 根据当前会话与请求来源返回控制台状态。
 func (s *Server) authStatusFor(r *http.Request) AuthStatusFull {
+	if isLocalAdminBypass(r) {
+		return s.authStatusForIdentity(r, adminIdentity())
+	}
+	identity, _ := s.sessionIdentity(r)
+	return s.authStatusForIdentity(r, identity)
+}
+
+// authStatusForIdentity 也用于登录刚签发 Cookie 时，避免再读请求中的旧 Cookie。
+func (s *Server) authStatusForIdentity(r *http.Request, identity sessionIdentity) AuthStatusFull {
 	localBypass := isLocalAdminBypass(r)
+	configured := s.adminAuthConfigured()
+	canManage := s.adminAuth != nil && s.canManagePasswordsOnConnection(r)
 	status := AuthStatusFull{
 		adminAuthStatus: adminAuthStatus{
-			Configured:  s.adminAuthConfigured(),
-			RequireAuth: !localBypass,
-			LocalBypass: localBypass,
+			Configured:            configured,
+			RequireAuth:           !localBypass,
+			LocalBypass:           localBypass,
+			CanManagePasswords:    canManage,
+			CanSetupAdminPassword: !configured && canManage && (localBypass || !s.consoleInstanceInUse()),
 		},
 		Permissions: []string{},
 	}
-	var identity sessionIdentity
-	var ok bool
-	if localBypass {
-		identity, ok = adminIdentity(), true
-	} else {
-		identity, ok = s.sessionIdentity(r)
-	}
-	if !ok {
+	if identity.UserID == "" {
 		return status
 	}
 	p := s.principalFor(identity)

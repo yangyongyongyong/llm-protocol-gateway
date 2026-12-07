@@ -69,7 +69,7 @@ func TestUserRoles(t *testing.T) {
 			recorder := httptest.NewRecorder()
 			request := quotaRequest(tc.method, target, tc.body, pathID, "caller", tc.callerRole)
 			if tc.method == http.MethodPost {
-				server.handleCreateUser(recorder, request)
+				server.handleCreateUser(recorder, asLocalAdmin(request))
 			} else {
 				server.handleUpdateUser(recorder, request)
 			}
@@ -129,8 +129,12 @@ func TestPromotedAdminChangesOwnPassword(t *testing.T) {
 	}
 	cookie := session.Result().Cookies()[0].Value
 
-	changed := publicRequest(t, server, http.MethodPost, "/__auth/password",
-		`{"currentPassword":"ownpass123","newPassword":"brandnewpass"}`, cookie)
+	passwordChange := `{"currentPassword":"ownpass123","newPassword":"brandnewpass"}`
+	refused := publicRequest(t, server, http.MethodPost, "/__auth/password", passwordChange, cookie)
+	if refused.Code != http.StatusForbidden {
+		t.Fatalf("public password change status=%d, want 403 (%s)", refused.Code, refused.Body.String())
+	}
+	changed := consolePasswordRequest(server, http.MethodPost, "/__auth/password", passwordChange, "192.168.1.10:18093", "192.168.1.20:5050", nil, cookie)
 	if changed.Code != http.StatusOK {
 		t.Fatalf("password status = %d body = %s", changed.Code, changed.Body.String())
 	}

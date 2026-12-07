@@ -606,15 +606,23 @@ func TestRoleAPIValidation(t *testing.T) {
 // 用户接口：角色 id 校验、保留名、授权列表落库、被删用户的 Key 归还管理员。
 func TestUserAPIRoleAndGrants(t *testing.T) {
 	f := newRBACFixture(t)
+	cookie, err := mintSessionToken(rbacTestSecret, "admin", time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 创建账号包含初始设密，使用已登录的局域网连接；其余授权断言仍走公网会话。
+	createFromLAN := func(body string) *httptest.ResponseRecorder {
+		return consolePasswordRequest(f.server, http.MethodPost, "/__users", body, "192.168.1.10:18093", "192.168.1.20:51234", nil, cookie)
+	}
 
-	if recorder := f.call(t, "admin", http.MethodPost, "/__users", `{"username":"admin","password":"password123"}`); recorder.Code != http.StatusBadRequest {
+	if recorder := createFromLAN(`{"username":"admin","password":"password123"}`); recorder.Code != http.StatusBadRequest {
 		t.Fatalf("reserved username status=%d body=%s", recorder.Code, recorder.Body.String())
 	}
-	if recorder := f.call(t, "admin", http.MethodPost, "/__users", `{"username":"bob","password":"password123","roleId":"ghost"}`); recorder.Code != http.StatusBadRequest {
+	if recorder := createFromLAN(`{"username":"bob","password":"password123","roleId":"ghost"}`); recorder.Code != http.StatusBadRequest {
 		t.Fatalf("unknown role status=%d body=%s", recorder.Code, recorder.Body.String())
 	}
 
-	created := f.call(t, "admin", http.MethodPost, "/__users", `{"username":"bob","password":"password123","roleId":"grantee","displayName":"鲍勃","grantedProviderIds":["shared"]}`)
+	created := createFromLAN(`{"username":"bob","password":"password123","roleId":"grantee","displayName":"鲍勃","grantedProviderIds":["shared"]}`)
 	if created.Code != http.StatusCreated {
 		t.Fatalf("create status=%d body=%s", created.Code, created.Body.String())
 	}

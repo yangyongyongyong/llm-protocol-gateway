@@ -2,6 +2,7 @@ import React from 'react';
 import type {Model, ModelUSDPrice, Provider} from '../types';
 import {
   API_BASE,
+  CODEX_CONTEXT_WINDOW_4M,
   type EffectivePriceSource,
   formatUSDPerMTok,
   modelContextLabel,
@@ -17,6 +18,7 @@ const WINDOW_PRESETS: Array<{ label: string; value: number }> = [
   { label: '400K', value: 400_000 },
   { label: '1M', value: 1_000_000 },
   { label: '2M', value: 2_000_000 },
+  { label: '4M', value: CODEX_CONTEXT_WINDOW_4M },
 ];
 
 const GLOBAL_SCOPE = '*';
@@ -319,7 +321,7 @@ export function ModelContextDialog({
               type="number"
               min={0}
               max={10_000_000}
-              step={1000}
+              step={1}
               value={value}
               disabled={submitting}
               placeholder="留空 = 自动"
@@ -348,7 +350,7 @@ export function ModelContextDialog({
             </div>
             {!contextValid ? <div className="hint-line error">请填 0–10000000 之间的整数（token 数）。</div> : null}
             <div className="hint-text" style={{ marginTop: 8 }}>
-              网关按这个数在 /v1/models 里报给客户端；到了 1M 及以上，Claude Desktop 与 Claude Code 会按 1M 窗口识别。
+              网关在 /v1/models 公布此数值。Claude Desktop 与 Claude Code 仍按自己的 1M 档识别，不会因此启用 4M。
               留空则按厂商规格或上游声明（当前自动值 {model.contextLength ? model.contextLength.toLocaleString() : '未知'}）。
               {mergedCount > 1
                 ? ` 当前为跨 ${mergedCount} 个账号的合并展示，上下文覆盖仅保存至代表账号（${provider?.name || model.providerId}）。`

@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/luca/llm-protocol-gateway/internal/domain"
@@ -17,6 +19,7 @@ func customCatalogFixture(t *testing.T) (*Server, string) {
 			ID: "p1", Name: "P1", Protocol: domain.ProtocolOpenAIChat,
 			Models: []domain.Model{
 				{ID: "m1", ProviderID: "p1", Protocol: domain.ProtocolOpenAIChat, ContextLength: 128000, InMenu: true},
+				{ID: "p2[4m]", ProviderID: "p1", Protocol: domain.ProtocolOpenAIChat, ContextLength: 8_000_000, InMenu: true},
 			},
 		},
 		{
@@ -31,7 +34,7 @@ func customCatalogFixture(t *testing.T) (*Server, string) {
 		ID: "k-catalog", Name: "catalog", Key: "sk-gw-catalog", RouteID: route.ID, Enabled: true,
 		ScheduleMode:        scheduleModeProviderIndex,
 		ModelOverride:       "m1",
-		ModelAliases:        map[string]string{"fast": "m-fallback", "alias-only": "m-target"},
+		ModelAliases:        map[string]string{"fast": "m-fallback", "alias-only": "m-target", "p2": "m1"},
 		FallbackProviderIDs: []string{"p2", "p2"},
 		FallbackModels:      []string{"m-fallback", "m-row-2"},
 	}
@@ -52,7 +55,8 @@ func TestModelDiscoveryInjectsEveryKeyCustomModelName(t *testing.T) {
 	}
 	want := []string{
 		"default", "default[1m]",
-		"p1", "p1[1m]", "p2", "p2[1m]", "p3", "p3[1m]",
+		"p1[1m]", "p2[1m]", "p3[1m]", "p4[1m]", "p5[1m]", "p6[1m]",
+		"p1[4m]", "p2[4m]", "p3[4m]", "p4[4m]", "p5[4m]", "p6[4m]",
 		"m1", "fast", "m-fallback", "alias-only", "m-target", "m-row-2",
 	}
 	for _, id := range want {
@@ -65,6 +69,26 @@ func TestModelDiscoveryInjectsEveryKeyCustomModelName(t *testing.T) {
 	}
 	if got, _ := openaiByID["default[1m]"]["context_length"].(float64); got != contextLength1M {
 		t.Fatalf("default[1m] context_length=%v want %d", got, contextLength1M)
+	}
+	var rows []string
+	for _, entry := range openai {
+		id := entry["id"].(string)
+		if index, ok := providerIndexAliasIndex(id); ok && !isReservedDefaultModel(id) {
+			if id == "p"+strconv.Itoa(index) {
+				t.Fatalf("旧裸序号不应出现在目录：%s", id)
+			}
+			rows = append(rows, id)
+			ctx := contextLength1M
+			if strings.HasSuffix(id, "[4m]") {
+				ctx = contextLength4M
+			}
+			if got := entry["context_length"]; got != float64(ctx) {
+				t.Fatalf("%s context_length=%v, want %d", id, got, ctx)
+			}
+		}
+	}
+	if strings.Join(rows, ",") != strings.Join(want[2:14], ",") {
+		t.Fatalf("序号目录顺序=%v, want %v", rows, want[2:14])
 	}
 
 	request := httptest.NewRequest(http.MethodGet, "/anthropic/v1/models", nil)

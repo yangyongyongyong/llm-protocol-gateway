@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/luca/llm-protocol-gateway/internal/domain"
@@ -103,6 +104,12 @@ func desktopAliasCandidates(provider domain.Provider, key domain.APIKey, gateway
 		// The same synthetic/custom set /v1/models publishes: default aliases,
 		// provider-index pN, alias keys and targets, and per-row fixed models.
 		ids = append(ids, apiKeyCatalogModelIDs(key)...)
+		// 旧版 Claude Desktop 会话可能还存着裸 pN 的哈希；只保留反查，不再发布。
+		if isScheduleModeProviderIndex(key.ScheduleMode) {
+			for i := 1; i <= providerIndexCatalogLimit; i++ {
+				ids = append(ids, "p"+strconv.Itoa(i))
+			}
+		}
 	} else {
 		// Reserved default aliases are published even without a matched Key.
 		ids = append(ids, defaultModelAlias, defaultModelAlias+claudeContextTag1M)

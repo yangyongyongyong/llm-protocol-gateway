@@ -38,7 +38,7 @@ type CodexEndpoint struct {
 	BaseURL string
 	// Token 是 API 密钥。
 	Token string
-	// Model 是写进 model 的模型名；留空时使用 default[1m]。
+	// Model 是写进 model 的模型名；留空按调度模式选 p1[1m] 或 default[1m]。
 	Model string
 	// ReasoningEffort 是 model_reasoning_effort，空则不写这一行。
 	ReasoningEffort string
@@ -102,6 +102,9 @@ func ApplyCodex(e CodexEndpoint) (CodexResult, error) {
 		// 与网关生成的配置保持一致：默认让 Codex 按 1M 窗口计算上下文，
 		// 真实模型仍由网关按 API Key / Provider 解析。
 		e.Model = defaultClientModel
+		if strings.EqualFold(strings.TrimSpace(e.ScheduleMode), "provider_index") {
+			e.Model = "p1[1m]"
+		}
 	}
 	providerID := strings.TrimSpace(e.ProviderID)
 	if providerID == "" {
@@ -174,10 +177,10 @@ func ApplyCodex(e CodexEndpoint) (CodexResult, error) {
 		}
 	}
 
-	// config.toml 固定把 model 写为 default[1m]、model_catalog_json 指到同一路径，
+	// config.toml 的默认入口与 model_catalog_json 路径往往不变，
 	// 切到 provider_index、增减备选行或改模型窗口时 config.toml 往往一字未动。
 	// 因此模型目录与 auth.json 必须各自按内容幂等校验，不能在 config.toml 未变化
-	// 时提前返回，否则新注入的 p1/p2/p3[1m] 永远写不进磁盘。
+	// 时提前返回，否则新注入的 1M/4M 行号永远写不进磁盘。
 	catalogChanged := false
 	if strings.TrimSpace(e.ModelCatalog) != "" && strings.TrimSpace(e.ModelCatalogPath) != "" {
 		wantCatalog := e.ModelCatalog
@@ -1224,7 +1227,7 @@ func codexAgentsBlock(scheduleMode string) string {
 	var modeDetail string
 	if modeCode == "provider_index" {
 		modeDetail = fmt.Sprintf(
-			"- 当前 API Key 调度模式为「%s」：显式传 \"default\" 会固定落到第 1 行（`p1`）而不是主对话模型；仅在用户明确要求跨行指定模型时，从可用模型目录选择 `p1`～`p6` / `pN[1m]` 或具体模型名。",
+			"- 当前 API Key 调度模式为「%s」：显式传 \"default\" 会固定落到第 1 行（`p1[1m]`）而不是主对话模型；仅在用户明确要求跨行指定模型时，从目录选择 `p1[1m]`～`p6[1m]`、`p1[4m]`～`p6[4m]` 或具体模型名。",
 			modeLabel,
 		)
 	} else {

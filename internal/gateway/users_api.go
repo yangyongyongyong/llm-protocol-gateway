@@ -118,8 +118,12 @@ func legacyRoleFor(role domain.Role) domain.UserRole {
 	return domain.UserRoleUser
 }
 
+// handleCreateUser 仅管理员通过本机或内网直连创建账号及其初始密码。
 func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	if !s.requirePasswordManagementAccess(w, r) {
 		return
 	}
 	if s.userStore == nil {
@@ -325,8 +329,12 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
 
+// handleResetUserPassword 仅管理员通过本机或内网直连重置控制台账号的密码。
 func (s *Server) handleResetUserPassword(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	if !s.requirePasswordManagementAccess(w, r) {
 		return
 	}
 	if s.userStore == nil {

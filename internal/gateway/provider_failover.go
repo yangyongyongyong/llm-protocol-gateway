@@ -1511,6 +1511,9 @@ func (s *Server) executeProtocolFlowWithFailover(
 	}
 
 	if !gatewayKeyMatched {
+		if provider, err := s.router.ProviderByID(firstNonEmpty(decision.ProviderID, route.ProviderID)); err == nil {
+			decision = routeDecisionForModel(decision, provider, clientProtocol, model)
+		}
 		timer := startAttempt()
 		status, usage, body, err := s.executeProtocolFlow(w, r, route, decision, model, req, clientProtocol, skipIncomingAuth)
 		s.recordProviderRequestOutcomeForModel(decision.ProviderID, model, status, body, err)
@@ -1721,6 +1724,8 @@ func (s *Server) executeProtocolFlowWithFailover(
 		if resolved, _ := resolveConsumerModelOnProvider(attemptProvider, attemptKey, true, requestModel); strings.TrimSpace(resolved) != "" {
 			attemptModel = resolved
 		}
+		attemptDecision = routeDecisionForModel(attemptDecision, attemptProvider, clientProtocol, attemptModel)
+		lastDecision = attemptDecision
 		if nextRetry, blocked := s.modelUnavailableForRequest(providerID, attemptModel, time.Now()); blocked {
 			lastStatus = http.StatusTooManyRequests
 			lastErr = &modelUnavailableError{providerID: providerID, model: attemptModel, retryAt: nextRetry}
@@ -1740,7 +1745,7 @@ func (s *Server) executeProtocolFlowWithFailover(
 		// 这台上游实测支持客户端协议时，先按客户端协议直通一次：直通只搬字节，
 		// 不经过转换器，长尾字段与流式事件最不容易被改写。失败且尚未向客户端
 		// 提交任何字节时，再退回它声明的协议做转换重试——转换是保底，不是首选。
-		if nativeProtocol, ok := nativeProtocolForProviderForModel(attemptProvider, clientProtocol, attemptModel); ok {
+		if nativeProtocol, ok := nativeProtocolForProviderForModel(attemptProvider, clientProtocol, attemptModel); ok && nativeProtocol != attemptDecision.InputProtocol {
 			nativeDecision := attemptDecision
 			nativeDecision.Action = "pass_through"
 			nativeDecision.InputProtocol = nativeProtocol
@@ -1946,9 +1951,11 @@ func (s *Server) executeProtocolFlowWithFailover(
 		}
 		lastStatus, lastUsage, lastBody, lastErr, lastModel = status, usage, respBody, nil, attemptModel
 
-		if r.Context() != nil && r.Context().Err() != nil {
+		if r.Context() != nil && r.Context().Err() != nil && !(status >= http.StatusOK && status < http.StatusMultipleChoices && writer.passthrough) {
 			// Upstream may have returned an error status, but the client is
 			// already gone — do not burn the fallback chain.
+			// 若本次已将 2xx 流式响应完整透传交付客户端，客户端收到终态帧后主动断链
+			// 会取消 r.Context()，此时应保留 200 成功状态而不是改写为 499。
 			if !writer.passthrough {
 				writer.FlushError()
 			}

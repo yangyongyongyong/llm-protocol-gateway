@@ -716,7 +716,9 @@ func streamPassThroughResponse(w http.ResponseWriter, tee *streamTee, response *
 	}
 	usage.streamEndReader.settleTail()
 	cut := stream.cut(usage, parseUsage, tee.Bytes())
-	cut.closed = usage.closed()
+	// 某些上游以 error 事件直接收尾，不再发 response.failed 或 [DONE]。
+	// 已发送的错误就是本次终态，不应再拼一个网关生成的失败帧。
+	cut.closed = usage.closed() || streamTailHasFailure(usage.streamEndReader.body)
 	if reporter := firstStreamTurnReporter(end); reporter != nil {
 		reporter.reportStreamTurn(cut)
 	}
@@ -730,7 +732,7 @@ func streamPassThroughResponse(w http.ResponseWriter, tee *streamTee, response *
 	// read from every byte that went out — is what says whether it was cut.
 	// A client that went away cut nothing worth closing, and nothing is handed
 	// to another account for it.
-	if copyErr == nil && !reads.clientGone() && isUpstreamStreamInterruptedResponse(response, usage.closed()) {
+	if copyErr == nil && !reads.clientGone() && isUpstreamStreamInterruptedResponse(response, cut.closed) {
 		// Part of the answer already reached the client, so it cannot be
 		// rewound onto another account; close the turn instead of hanging.
 		closeTurn()
@@ -739,9 +741,17 @@ func streamPassThroughResponse(w http.ResponseWriter, tee *streamTee, response *
 			newUpstreamStreamInterruption(io.ErrUnexpectedEOF, int(tee.Total()))
 	}
 	if copyErr != nil {
+		// 若客户端已完整收到终态帧（response.completed / message_stop / [DONE]）且写入无误，
+		// 仅在等待上游关闭/EOF 时因客户端随后正常断开触发 context.Canceled，不得把已完成的
+		// 对话误判为中断或 499。
+		if !reads.clientGone() && cut.closed && isRequestContextCanceled(copyErr) {
+			return response.StatusCode, cut.usage, tee.Bytes(), nil
+		}
 		// The connection died mid-answer after part of it reached the client:
 		// that prefix is the answer now, so its turn is closed.
-		closeTurn()
+		if !reads.clientGone() && !cut.closed {
+			closeTurn()
+		}
 		return response.StatusCode, cut.usage, tee.Bytes(),
 			newUpstreamStreamInterruption(copyErr, int(tee.Total()))
 	}

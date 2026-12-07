@@ -81,14 +81,15 @@ func TestPublicBlocksStateWithoutSession(t *testing.T) {
 	}
 }
 
+// 首设和重复首设从内网直连发出，随后公网用同一个现有账号正常登录。
 func TestSetupOnceAndLogin(t *testing.T) {
 	server, _ := newAuthTestServer(t)
 	handler := server.Handler()
 
 	setupBody, _ := json.Marshal(map[string]string{"password": "password123"})
 	req := httptest.NewRequest(http.MethodPost, "/__auth/setup", bytes.NewReader(setupBody))
-	req.Host = "console.lucadesign.uk"
-	req.RemoteAddr = "203.0.113.10:443"
+	req.Host = "192.168.10.5:18093"
+	req.RemoteAddr = "192.168.10.10:51234"
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -101,8 +102,8 @@ func TestSetupOnceAndLogin(t *testing.T) {
 	}
 
 	req = httptest.NewRequest(http.MethodPost, "/__auth/setup", bytes.NewReader(setupBody))
-	req.Host = "console.lucadesign.uk"
-	req.RemoteAddr = "203.0.113.10:443"
+	req.Host = "192.168.10.5:18093"
+	req.RemoteAddr = "192.168.10.10:51234"
 	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -186,7 +187,7 @@ func TestAuthStatusPublic(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}
-	if body.Configured || body.Authenticated || !body.RequireAuth {
+	if body.Configured || body.Authenticated || !body.RequireAuth || body.CanManagePasswords || body.CanSetupAdminPassword {
 		t.Fatalf("body=%+v", body)
 	}
 }

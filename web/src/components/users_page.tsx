@@ -64,9 +64,11 @@ export function emptyUserDraft(roleId: string): UserDraft {
   };
 }
 
-export function UsersPage({ canManage, canView, onToast, onChanged, roleOptions, refreshRoleOptions, onOpenPeers }: {
+/** 控制台用户列表；创建带初始密码的账号与重置密码只在允许设密的入口显示。 */
+export function UsersPage({ canManage, canView, canManagePasswords, onToast, onChanged, roleOptions, refreshRoleOptions, onOpenPeers }: {
   canManage: boolean;
   canView: boolean;
+  canManagePasswords: boolean;
   onToast: (text: string) => void;
   /** 用户增删改后通知外层刷新（部分页面按 ownerUserId 展示用户名 / 统计）。 */
   onChanged: (deletedUser?: ConsoleUser) => Promise<void> | void;
@@ -181,7 +183,7 @@ export function UsersPage({ canManage, canView, onToast, onChanged, roleOptions,
             </p>
           </div>
           <div className="panel-header-actions">
-            {canManage ? (
+            {canManage && canManagePasswords ? (
               <button className="btn primary" type="button" onClick={() => setDraft(emptyUserDraft(defaultRoleId))}>新建用户</button>
             ) : null}
           </div>
@@ -226,7 +228,7 @@ export function UsersPage({ canManage, canView, onToast, onChanged, roleOptions,
         {loading && users.length === 0 ? <div className="empty-state">加载中…</div> : null}
         {!loading && users.length === 0 && !error ? (
           <div className="empty-state">
-            暂无用户。{canManage ? '点击「新建用户」创建第一个控制台账号。' : ''}
+            暂无用户。{canManage ? (canManagePasswords ? '点击「新建用户」创建第一个控制台账号。' : '请在网关本机或局域网直连时创建账号。') : ''}
           </div>
         ) : null}
         {!loading && users.length > 0 && filtered.length === 0 ? (
@@ -337,7 +339,7 @@ export function UsersPage({ canManage, canView, onToast, onChanged, roleOptions,
                       >
                         去网关互联
                       </button>
-                    ) : (
+                    ) : canManage && canManagePasswords ? (
                       <button
                         type="button"
                         className="mini-btn"
@@ -346,7 +348,7 @@ export function UsersPage({ canManage, canView, onToast, onChanged, roleOptions,
                       >
                         重置密码
                       </button>
-                    )}
+                    ) : null}
                     <button
                       type="button"
                       className="mini-btn danger"
@@ -363,7 +365,7 @@ export function UsersPage({ canManage, canView, onToast, onChanged, roleOptions,
         ) : null}
       </div>
 
-      {draft ? (
+      {draft && (draft.id || canManagePasswords) ? (
         <UserEditorModal
           user={draft}
           roleOptions={roleOptions}
@@ -379,7 +381,7 @@ export function UsersPage({ canManage, canView, onToast, onChanged, roleOptions,
         />
       ) : null}
 
-      {resetUser ? (
+      {resetUser && canManagePasswords ? (
         <PasswordResetModal
           user={resetUser}
           onClose={() => setResetUser(null)}

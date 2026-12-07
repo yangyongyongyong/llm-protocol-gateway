@@ -20,6 +20,35 @@ type TokenUsage struct {
 	// InputTokens (it is billed input), but the console shows the split because
 	// a cache write costs several times a cache read.
 	CacheWriteTokens int64
+	// reportedZero 区分上游明确上报全零与没有可用的计数。
+	reportedZero bool
+}
+
+// hasReportedTokens 判断能否按上游真实计数记账，而非按报文字节数推算。
+func (u TokenUsage) hasReportedTokens() bool {
+	return u.reportedZero || u.InputTokens > 0 || u.OutputTokens > 0 || u.CacheTokens > 0 || u.CacheWriteTokens > 0
+}
+
+// withReportedZero 只有输入、输出都被明确报为数字 0，才把全零计数视为已知。
+func (u TokenUsage) withReportedZero(raw map[string]any, inputField, outputField string) TokenUsage {
+	if !u.hasReportedTokens() {
+		u.reportedZero = isReportedTokenZero(raw[inputField]) && isReportedTokenZero(raw[outputField])
+	}
+	return u
+}
+
+// isReportedTokenZero 不把 null、空对象或非数字字段误认成上游明确上报的 0。
+func isReportedTokenZero(value any) bool {
+	switch n := value.(type) {
+	case float64:
+		return n == 0
+	case int64:
+		return n == 0
+	case int:
+		return n == 0
+	default:
+		return false
+	}
 }
 
 // normalizeClaudeUsageFields converts Anthropic usage fields into the gateway's
@@ -93,7 +122,7 @@ func int64FromAny(value any) int64 {
 // ParseOpenAIUsage extracts prompt/completion/cache-hit tokens from an OpenAI
 // Chat Completions JSON response body, or from an SSE stream body.
 func ParseOpenAIUsage(body []byte) TokenUsage {
-	if usage := parseOpenAIUsageJSON(body); usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.CacheTokens > 0 {
+	if usage := parseOpenAIUsageJSON(body); usage.hasReportedTokens() {
 		return usage
 	}
 	return parseOpenAIUsageFromSSE(body)
@@ -113,12 +142,12 @@ func openAIUsageFromMap(usage map[string]any) TokenUsage {
 	cacheRead := int64(cacheHitTokenCount(usage))
 	cacheCreation := int64FromAny(usage["cache_creation_input_tokens"])
 	cacheMiss := int64FromAny(usage["prompt_cache_miss_tokens"])
-	return TokenUsage{
+	return (TokenUsage{
 		InputTokens:      normalizeInclusiveInputTokens(promptTokens, cacheRead, cacheCreation, cacheMiss),
 		OutputTokens:     int64FromAny(usage["completion_tokens"]),
 		CacheTokens:      cacheRead,
 		CacheWriteTokens: cacheCreation,
-	}
+	}).withReportedZero(usage, "prompt_tokens", "completion_tokens")
 }
 
 // usageEvent decodes only what the fold needs out of one streamed event: its
@@ -227,7 +256,7 @@ func parseOpenAIUsageFromSSE(body []byte) TokenUsage {
 		if payload == "" || payload == "[DONE]" {
 			continue
 		}
-		if chunkUsage := parseOpenAIUsageJSON([]byte(payload)); chunkUsage.InputTokens > 0 || chunkUsage.OutputTokens > 0 || chunkUsage.CacheTokens > 0 {
+		if chunkUsage := parseOpenAIUsageJSON([]byte(payload)); chunkUsage.hasReportedTokens() {
 			usage = chunkUsage
 		}
 	}
@@ -237,7 +266,7 @@ func parseOpenAIUsageFromSSE(body []byte) TokenUsage {
 // ParseClaudeUsage extracts input/output/cache-read tokens from an Anthropic
 // Messages API JSON response body or SSE stream body.
 func ParseClaudeUsage(body []byte) TokenUsage {
-	if usage := parseClaudeUsageJSON(body); usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.CacheTokens > 0 {
+	if usage := parseClaudeUsageJSON(body); usage.hasReportedTokens() {
 		return usage
 	}
 	return parseClaudeUsageFromSSE(body)
@@ -289,7 +318,7 @@ func parseClaudeUsageMap(usage map[string]any) TokenUsage {
 		int64FromAny(usage["output_tokens"]),
 		int64FromAny(usage["cache_read_input_tokens"]),
 		int64FromAny(usage["cache_creation_input_tokens"]),
-	)
+	).withReportedZero(usage, "input_tokens", "output_tokens")
 }
 
 func parseClaudeUsageJSON(body []byte) TokenUsage {
@@ -374,7 +403,7 @@ func parseClaudeUsageFromSSE(body []byte) TokenUsage {
 
 // ParseResponsesUsage extracts token counts from an OpenAI Responses API body.
 func ParseResponsesUsage(body []byte) TokenUsage {
-	if usage := parseResponsesUsageJSON(body); usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.CacheTokens > 0 {
+	if usage := parseResponsesUsageJSON(body); usage.hasReportedTokens() {
 		return usage
 	}
 	return parseResponsesUsageFromSSE(body)
@@ -414,44 +443,25 @@ func responsesUsageFromUsageMap(usageValue map[string]any) TokenUsage {
 	if details, ok := usageValue["input_tokens_details"].(map[string]any); ok {
 		cacheTokens = int64FromAny(details["cached_tokens"])
 	}
-	return TokenUsage{
+	return (TokenUsage{
 		InputTokens:  normalizeInclusiveInputTokens(inputTokens, cacheTokens, 0, 0),
 		OutputTokens: int64FromAny(usageValue["output_tokens"]),
 		CacheTokens:  cacheTokens,
-	}
+	}).withReportedZero(usageValue, "input_tokens", "output_tokens")
 }
 
+// parseResponsesUsageFromSSE 按增量解析器的终态规则读完整报文，避免拿开场用量作结算。
 func parseResponsesUsageFromSSE(body []byte) TokenUsage {
-	text := strings.TrimSpace(string(body))
-	if text == "" || !strings.Contains(text, "data:") {
+	if !bytes.Contains(body, dataPrefix) {
 		return TokenUsage{}
 	}
-	usage := TokenUsage{}
+	reader := newStreamUsageReader(usageStreamResponses)
 	scanner := bufio.NewScanner(bytes.NewReader(body))
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxSSELineBytes)
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if payload == "" || payload == "[DONE]" {
-			continue
-		}
-		if chunkUsage := parseResponsesUsageJSON([]byte(payload)); chunkUsage.InputTokens > 0 || chunkUsage.OutputTokens > 0 || chunkUsage.CacheTokens > 0 {
-			usage = chunkUsage
-		}
+		reader.consider(scanner.Bytes())
 	}
-	return usage
-}
-
-// EstimateTokenUsage falls back to a rough body-length estimate when real usage
-// is unavailable (e.g. streaming responses).
-func EstimateTokenUsage(requestBody, responseBody []byte) TokenUsage {
-	return TokenUsage{
-		InputTokens:  int64(len(requestBody) / 4),
-		OutputTokens: int64(len(responseBody) / 4),
-	}
+	return reader.usage
 }
 
 // usageStreamKind names the dialect a streamed body is parsed in. It replaces
@@ -497,6 +507,7 @@ type streamUsageReader struct {
 	claude  claudeUsageTotals
 	primed  bool   // the first payload was a whole JSON body, not one of its chunks
 	pending []byte // an SSE line cut by a chunk boundary
+	sseKind string // SSE 的 event 名称；JSON 没有 type 时作为回退。
 }
 
 // maxSSELineBytes bounds the partial line held between chunks.
@@ -530,7 +541,7 @@ func (r *streamUsageReader) cut(parseUsage func([]byte) TokenUsage, logTail []by
 // whole-body parser — but only on a body as long as the stream
 // (streamEndReader.seen counts every byte, body may be a capped copy). A
 // longer stream parses to a truncated prefix that would under-count without
-// saying so; it reports nothing instead, so the caller's own estimate applies.
+// saying so; it reports nothing instead. 用量未知不能用日志截断体估算。
 func (r *streamUsageReader) final(parseUsage func([]byte) TokenUsage, body []byte) TokenUsage {
 	if len(r.pending) > 0 {
 		trailing := append([]byte(nil), r.pending...)
@@ -544,7 +555,7 @@ func (r *streamUsageReader) final(parseUsage func([]byte) TokenUsage, body []byt
 		} else {
 			usage = r.usage
 		}
-		if usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.CacheTokens > 0 {
+		if usage.hasReportedTokens() {
 			return usage
 		}
 		// 折叠一无所获（上游流里没带 usage，或只有被 JSON 整流掉的计数事件）：
@@ -580,6 +591,9 @@ func (r *streamUsageReader) event(payload []byte) {
 	// body per event would report its embedded usage (an exhausted-quota error
 	// quotes one) as if tokens had been spent.
 	eventType, usage := usageEvent(payload)
+	if eventType == "" {
+		eventType = r.sseKind
+	}
 	if !r.primed {
 		r.primed = true
 		if usage == nil && eventType == "" && payload[0] == '{' && json.Valid(payload) {
@@ -629,11 +643,19 @@ func (r *streamUsageReader) trimPending() {
 	}
 }
 
-// consider folds one SSE line, if it is a data line worth decoding. A line
+// consider 读取事件名，或折叠一条包含用量的 SSE data 行。A line
 // without a usage object — nearly every chunk of an answer — costs one
 // substring search and nothing else.
 func (r *streamUsageReader) consider(line []byte) {
-	if len(line) == 0 || !ssLineStart(line[0]) {
+	if len(line) == 0 || (len(line) == 1 && line[0] == '\r') {
+		r.sseKind = ""
+		return
+	}
+	if line[0] == 'e' && bytes.HasPrefix(line, []byte("event:")) && r.kind == usageStreamResponses {
+		r.sseKind = string(bytes.TrimSpace(line[len("event:"):]))
+		return
+	}
+	if !ssLineStart(line[0]) {
 		return
 	}
 	trimmed := bytes.TrimSpace(line)
@@ -667,7 +689,7 @@ func foldRunningTotalEvent(r *streamUsageReader, eventType string, usage map[str
 	if usage == nil || (eventType != "" && !strings.HasSuffix(eventType, ".completed") && eventType != "response.incomplete" && eventType != "response.failed") {
 		return
 	}
-	if parsed := openAIUsageFromMap(usage); parsed.InputTokens > 0 || parsed.OutputTokens > 0 || parsed.CacheTokens > 0 {
+	if parsed := openAIUsageFromMap(usage); parsed.hasReportedTokens() {
 		r.usage = parsed
 	}
 }
@@ -681,7 +703,7 @@ func foldResponsesEvent(r *streamUsageReader, eventType string, usage map[string
 	if usage == nil || (eventType != "" && !strings.HasSuffix(eventType, ".completed") && eventType != "response.incomplete" && eventType != "response.failed") {
 		return
 	}
-	if parsed := responsesUsageFromUsageMap(usage); parsed.InputTokens > 0 || parsed.OutputTokens > 0 || parsed.CacheTokens > 0 {
+	if parsed := responsesUsageFromUsageMap(usage); parsed.hasReportedTokens() {
 		r.usage = parsed
 	}
 }

@@ -46,6 +46,7 @@ func upstreamProtocolOverrideFrom(ctx context.Context) domain.Protocol {
 	return protocol
 }
 
+// resolveProviderResponsesURL 选择模型的 Responses 端点，再按 Provider 配置拼普通路径。
 func resolveProviderResponsesURL(provider domain.Provider, model string) string {
 	resolvedModel := strings.TrimSpace(model)
 	if resolvedModel == "" {
@@ -53,6 +54,9 @@ func resolveProviderResponsesURL(provider domain.Provider, model string) string 
 	}
 	if resolvedModel == "" {
 		resolvedModel = "request-model-not-set"
+	}
+	if openCodeGoModelProtocol(provider, resolvedModel) == domain.ProtocolOpenAIResponses {
+		return openCodeGoResponsesURL
 	}
 	upstreamURL := strings.ReplaceAll(strings.TrimSpace(provider.BaseURL), "{model}", resolvedModel)
 	lowerURL := strings.ToLower(upstreamURL)
@@ -196,7 +200,7 @@ func (s *Server) doOpenAIProviderRequest(ctx context.Context, r *http.Request, p
 			applyProviderAuth(request, provider, incomingAuth)
 		}
 		applyOpenCodeZenHeaders(request, provider, requestBody)
-		applyOpenCodeGoOpenAISessionHeaders(request, provider, requestBody)
+		applyOpenCodeGoOpenAISessionHeaders(request, r, provider, requestBody)
 		applyRequestAdapterHeaders(request, provider, model)
 		return doHTTPWithTiming(ctx, &http.Client{Timeout: 0}, request)
 	}
@@ -944,6 +948,10 @@ func (s *Server) executeProtocolFlow(
 	// 只影响本次尝试的 URL 构造与响应解析，不改 provider 的持久化配置。
 	if override := upstreamProtocolOverrideFrom(r.Context()); override != "" {
 		provider.Protocol = override
+	}
+	if openCodeGoModelProtocol(provider, model) != "" {
+		decision = routeDecisionForModel(decision, provider, clientProtocol, model)
+		provider.Protocol = decision.InputProtocol
 	}
 	// Single chokepoint for the Qoder job-token refresh: every pass-through path
 	// and every protocol conversion below flows through here.

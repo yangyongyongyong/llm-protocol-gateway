@@ -12,6 +12,10 @@ type RequestAnalysis struct {
 	SystemBytes  int    `json:"systemBytes"`
 	MessageBytes int    `json:"messageBytes"`
 	ToolBytes    int    `json:"toolBytes"`
+	// UsageUnknown 表示没有可结算的上游用量，不能把存储占位 0 当作真实计数。
+	UsageUnknown bool `json:"usageUnknown,omitempty"`
+	// StreamFailed 指 HTTP 已成功提交，但实际发出的 SSE 以协议错误收尾。
+	StreamFailed bool `json:"streamFailed,omitempty"`
 	// Scheduling trace: what the gateway decided and what it did about it.
 	// Requests logged before this existed have none, and the console says so
 	// rather than showing an empty chain as if nothing was tried.

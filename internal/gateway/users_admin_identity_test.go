@@ -19,7 +19,7 @@ func TestUsersCannotClaimTheAdminIdentity(t *testing.T) {
 		recorder := httptest.NewRecorder()
 		request := quotaRequest(http.MethodPost, "/__users",
 			`{"username":"`+strings.TrimSpace(username)+`","password":"a-long-enough-password","role":"user"}`, "", "caller", domain.UserRoleAdmin)
-		server.handleCreateUser(recorder, request)
+		server.handleCreateUser(recorder, asLocalAdmin(request))
 		if recorder.Code != http.StatusBadRequest {
 			t.Fatalf("creating a user named %q = %d, want 400 (%s)", username, recorder.Code, recorder.Body.String())
 		}
@@ -33,7 +33,7 @@ func TestUserIDsNeverCollideWithTheAdminID(t *testing.T) {
 		recorder := httptest.NewRecorder()
 		request := quotaRequest(http.MethodPost, "/__users",
 			`{"username":"`+username+`","password":"a-long-enough-password","role":"user"}`, "", "caller", domain.UserRoleAdmin)
-		server.handleCreateUser(recorder, request)
+		server.handleCreateUser(recorder, asLocalAdmin(request))
 		if recorder.Code != http.StatusCreated {
 			continue // 该名字被拒也无妨，只要没创建出 ID=admin 的用户
 		}

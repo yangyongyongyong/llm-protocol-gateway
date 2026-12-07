@@ -66,6 +66,7 @@ const (
 	contextLength500K    = 500_000
 	contextLength272K    = 272_000
 	contextLength1M      = 1_000_000
+	contextLength4M      = 4_000_000
 	contextLength200K    = 200_000
 	contextLengthDefault = 128_000
 )
@@ -150,6 +151,7 @@ func (s *Server) handleSetProviderModelContext(w http.ResponseWriter, r *http.Re
 	writeJSON(w, http.StatusOK, redactProviderForClient(updated))
 }
 
+// knownModelContextLength 补齐保留别名和已知厂商模型的自动窗口。
 func knownModelContextLength(modelID string) (int, bool) {
 	raw := normalizeModelContextID(modelID)
 	if raw == "" {
@@ -159,15 +161,20 @@ func knownModelContextLength(modelID string) (int, bool) {
 	if strings.Contains(raw, "[1m]") {
 		return contextLength1M, true
 	}
-	// 普通保留别名（default / p1..pN）是 Codex 的入口名，窗口按 Codex 对
-	// OpenAI 模型的默认 272K 报；带 [1m] 的条目上面已经固定为 1M。
+	// 普通保留别名（default / 旧 pN）仍按 272K 报；新目录不再发布裸 pN。
 	if isReservedDefaultModel(raw) {
 		return contextLength272K, true
 	}
 	if _, ok := providerIndexAliasIndex(raw); ok {
+		if strings.HasSuffix(raw, providerIndexContextTag4M) {
+			return contextLength4M, true
+		}
 		return contextLength272K, true
 	}
 	base := strings.TrimSpace(strings.Split(raw, "[")[0])
+	if isOpenCodeGoSubQSavantModel(base) {
+		return openCodeGoSubQSavantContext, true
+	}
 	if n, ok := knownClaudeContextLength(base); ok {
 		return n, true
 	}

@@ -210,8 +210,10 @@ type Server struct {
 	log2xxBodies   bool
 	log2xxBodiesMu sync.RWMutex
 	adminAuth      AdminAuthStore
-	userStore      UserStore
-	roles          RoleStore
+	// consoleAuthMu 串行化内置口令首设和所有会话签名密钥的初始化、轮换。
+	consoleAuthMu sync.Mutex
+	userStore     UserStore
+	roles         RoleStore
 	// peerUpstreamSyncMu serializes downstream-side parent inventory refreshes:
 	// the manual "测试连接" button and the periodic background poll must not
 	// reconcile the same peer member group at the same time.
@@ -1712,7 +1714,7 @@ func (s *Server) rebuildUsageStatsFromLogs(since time.Time, target *monitor.Stor
 		// counts the log still holds. Nothing invents a cost for a model with no
 		// price row.
 		costMicros, priced := log.CostMicros, log.Priced
-		if !priced {
+		if !priced && !log.Analysis.UsageUnknown {
 			costMicros, priced = s.costOf(log.ProviderID, resolved, TokenUsage{
 				InputTokens:      log.InputTokens,
 				OutputTokens:     log.OutputTokens,
@@ -1728,7 +1730,7 @@ func (s *Server) rebuildUsageStatsFromLogs(since time.Time, target *monitor.Stor
 			ProviderID:     log.ProviderID,
 			Model:          resolved,
 			OutputProtocol: monitor.OutputProtocolFromFlow(log.ProtocolFlow),
-			Status:         log.Status,
+			Status:         log.UsageStatus(),
 			InputTokens:    log.InputTokens,
 			OutputTokens:   log.OutputTokens,
 			CacheTokens:    log.CacheTokens,
@@ -1843,16 +1845,23 @@ func (s *Server) recordRequestLogEx(r *http.Request, started time.Time, matchedK
 	if reasoning == "" {
 		reasoning = requestReasoningLabel(requestBody)
 	}
-	responseErrorMessage := extractResponseErrorMessage(responseBody)
+	streamFailure := ""
+	if timing != nil {
+		streamFailure = timing.txCounter.streamFailure()
+	}
+	// 流尾帧可能在日志副本上限之外；优先使用实际发给客户端的帧。
+	responseErrorMessage := streamFailure
+	if responseErrorMessage == "" {
+		responseErrorMessage = extractResponseErrorMessage(responseBody)
+	}
 	treatAsFailure := status < 200 || status >= 300 || responseErrorMessage != ""
 	// 失败回包不带 usage，按正文长度估一个数会把 200KB 的 429 记成几十万 token
 	// 并计费，而上游其实一分钱没收。只有真正调用到模型的失败（客户端中途断开
-	// 的流）才保留上游报的 usage。
+	// 的流）才保留上游报的 usage。成功回包也不能按日志前缀猜，256 KiB / 4
+	// 会凭空出现 65536 个输出 token。
 	// 对端请求日志（action == "peer"）的 requestBody 是约 100 字节的内部摘要，
 	// 绝不能拿它按 len/4 估成 29 token 并计费。
-	if usage.InputTokens == 0 && usage.OutputTokens == 0 && !treatAsFailure && action != "peer" {
-		usage = EstimateTokenUsage(requestBody, responseBody)
-	}
+	usageUnknown := !usage.hasReportedTokens()
 	latency := time.Since(started).Milliseconds()
 	if ttftMs <= 0 {
 		// Non-stream (or unknown TTFT): treat total latency as a coarse TTFT.
@@ -1869,7 +1878,11 @@ func (s *Server) recordRequestLogEx(r *http.Request, started time.Time, matchedK
 	}
 	// Cost is priced here, at the moment the request finished: editing a price
 	// later must not rewrite what a past request cost.
-	costMicros, priced := s.costOf(providerID, model, usage)
+	var costMicros int64
+	var priced bool
+	if !usageUnknown {
+		costMicros, priced = s.costOf(providerID, model, usage)
+	}
 	entry := monitor.RequestLog{
 		Time:                  started,
 		Analysis:              captureRequestAnalysis(r, matchedKey.ID, requestBody),
@@ -1902,6 +1915,9 @@ func (s *Server) recordRequestLogEx(r *http.Request, started time.Time, matchedK
 		// 落库前脱敏：请求正文里的 api_key / token 等字段绝不能经管理界面外泄。
 		RequestBody: truncateForLog(scrubSensitiveRequestBody(requestBody), requestBodyCap),
 	}
+	entry.Analysis.UsageUnknown = usageUnknown
+	entry.Analysis.StreamFailed = status >= 200 && status < 300 &&
+		(streamFailure != "" || (responseErrorMessage != "" && isSSEText(responseBody)))
 	// Attach what the scheduler did to the same JSON blob the context stats
 	// already ride in, so a request log can answer "why this account".
 	// r is nil on the synthetic log paths (retention backfill), which have no
@@ -1946,7 +1962,7 @@ func (s *Server) recordRequestLogEx(r *http.Request, started time.Time, matchedK
 		ProviderID:     providerID,
 		Model:          model,
 		OutputProtocol: monitor.OutputProtocolFromFlow(protocolFlow),
-		Status:         status,
+		Status:         entry.UsageStatus(),
 		InputTokens:    usage.InputTokens,
 		OutputTokens:   usage.OutputTokens,
 		CacheTokens:    usage.CacheTokens,
@@ -4388,6 +4404,7 @@ func (s *Server) executeProviderChatHTTP(r *http.Request, provider domain.Provid
 		}
 		applyProviderAuth(request, provider, r.Header.Get("Authorization"))
 		applyOpenCodeZenHeaders(request, provider, requestBody)
+		applyOpenCodeGoOpenAISessionHeaders(request, r, provider, requestBody)
 		// per-provider 自定义头。漏了这一句，「对话测试」测的就不是真实转发那条
 		// 路径：OpenCode Go 要求每个请求带 x-opencode-session，配好了也发不出去，
 		// 只换来 400 MissingSessionID —— 而真实流量其实是好的，最难查的一类差异。
@@ -5176,6 +5193,12 @@ func (s *Server) modelsForRequest(r *http.Request) []domain.Model {
 		if providerID != "" && model.ProviderID != providerID {
 			continue
 		}
+		// 序号绑定入口由网关按固定顺序统一发布；上游同名模型不能抢占保留行号。
+		if hasKey && isScheduleModeProviderIndex(matchedKey.ScheduleMode) {
+			if _, reservedRow := providerIndexAliasIndex(model.ID); reservedRow && !isReservedDefaultModel(model.ID) {
+				continue
+			}
+		}
 		models = append(models, model)
 		seen[strings.ToLower(strings.TrimSpace(model.ID))] = true
 	}
@@ -5192,17 +5215,18 @@ func (s *Server) modelsForRequest(r *http.Request) []domain.Model {
 		}
 		seen[key] = true
 		contextLen := 0
-		if strings.HasSuffix(strings.ToLower(id), claudeContextTag1M) {
-			contextLen = contextLength1M
-		}
 		pid := providerID
-		for _, model := range state.Models {
-			if strings.EqualFold(strings.TrimSpace(model.ID), id) {
-				contextLen = model.ContextLength
-				if pid == "" {
-					pid = model.ProviderID
+		if _, row := providerIndexAliasIndex(id); isScheduleModeProviderIndex(matchedKey.ScheduleMode) && row && !isReservedDefaultModel(id) {
+			contextLen = resolveModelContextLength(id, 0)
+		} else {
+			for _, model := range state.Models {
+				if strings.EqualFold(strings.TrimSpace(model.ID), id) {
+					contextLen = modelWindow(model)
+					if pid == "" {
+						pid = model.ProviderID
+					}
+					break
 				}
-				break
 			}
 		}
 		extra := domain.Model{
@@ -5329,6 +5353,10 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.logs.AddApp("error", "chat request failed", err.Error())
+		if committed := timing.recordCommittedStreamError(err); committed != 0 {
+			s.recordRequestLogFromRequestTTFT(r, started, matchedKey, gatewayKeyMatched, route.ID, decision.ProviderID, logModel, decision.Action, decision.ConversionLabel, r.URL.Path, committed, usage, ttftMs, body, responseLog)
+			return
+		}
 		errStatus := upstreamErrorStatus(err)
 		s.recordRequestLogFromRequestTTFT(r, started, matchedKey, gatewayKeyMatched, route.ID, decision.ProviderID, logModel, decision.Action, decision.ConversionLabel, r.URL.Path, errStatus, usage, ttftMs, body, []byte(err.Error()))
 		writeOpenAIError(w, errStatus, err.Error())
@@ -5449,6 +5477,10 @@ func (s *Server) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.logs.AddApp("error", "responses request failed", err.Error())
+		if committed := timing.recordCommittedStreamError(err); committed != 0 {
+			s.recordRequestLogFromRequestTTFT(r, started, matchedKey, gatewayKeyMatched, route.ID, decision.ProviderID, logModel, decision.Action, decision.ConversionLabel, r.URL.Path, committed, usage, ttftMs, body, responseLog)
+			return
+		}
 		errStatus := upstreamErrorStatus(err)
 		s.recordRequestLogFromRequestTTFT(r, started, matchedKey, gatewayKeyMatched, route.ID, decision.ProviderID, logModel, decision.Action, decision.ConversionLabel, r.URL.Path, errStatus, usage, ttftMs, body, []byte(err.Error()))
 		writeJSON(w, errStatus, map[string]any{"error": map[string]any{"message": err.Error(), "type": "gateway_error"}})
@@ -5955,6 +5987,10 @@ func (s *Server) handleClaudeMessages(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.logs.AddApp("error", "claude messages request failed", err.Error())
+		if committed := timing.recordCommittedStreamError(err); committed != 0 {
+			s.recordRequestLogFromRequestTTFT(r, started, matchedKey, gatewayKeyMatched, route.ID, decision.ProviderID, logModel, decision.Action, decision.ConversionLabel, r.URL.Path, committed, usage, ttftMs, body, responseLog)
+			return
+		}
 		errStatus := upstreamErrorStatus(err)
 		s.recordRequestLogFromRequestTTFT(r, started, matchedKey, gatewayKeyMatched, route.ID, decision.ProviderID, logModel, decision.Action, decision.ConversionLabel, r.URL.Path, errStatus, usage, ttftMs, body, []byte(err.Error()))
 		writeClaudeError(w, errStatus, err.Error())
@@ -6619,48 +6655,21 @@ func parseModelsResponse(body []byte, provider domain.Provider) ([]domain.Model,
 // extractSSEErrorMessage 从流式 SSE 响应体中提取显式的错误事件（如 event: error、
 // response.failed 或顶层带 error 对象的 chunk），避免误把正常输出正文中的字样当作报错。
 func extractSSEErrorMessage(text string) string {
-	for _, line := range strings.Split(text, "\n") {
+	// 转换器也调用此函数，保持其错误原文；日志层再统一脱敏、截断。
+	eventName := ""
+	for line := range strings.SplitSeq(text, "\n") {
 		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "data:") {
+		if line == "" {
+			eventName = ""
 			continue
 		}
-		raw := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if raw == "" || raw == "[DONE]" || raw[0] != '{' {
+		if name, ok := strings.CutPrefix(line, "event:"); ok {
+			eventName = strings.TrimSpace(name)
 			continue
 		}
-		var payload map[string]any
-		if json.Unmarshal([]byte(raw), &payload) != nil {
-			continue
-		}
-		eventType := strings.TrimSpace(stringValue(payload["type"]))
-		switch eventType {
-		case "error":
-			if errMap, ok := payload["error"].(map[string]any); ok {
-				if msg := formatAPIErrorMessage(errMap); msg != "" {
-					return msg
-				}
-			}
-			if msg := strings.TrimSpace(stringValue(payload["message"])); msg != "" {
-				return msg
-			}
-			return "upstream stream error"
-		case "response.failed":
-			if resp, ok := payload["response"].(map[string]any); ok {
-				if errMap, ok := resp["error"].(map[string]any); ok {
-					if msg := formatAPIErrorMessage(errMap); msg != "" {
-						return msg
-					}
-				}
-			}
-			return "response failed"
-		}
-		if eventType == "" && payload["error"] != nil && payload["choices"] == nil && payload["output"] == nil && payload["delta"] == nil {
-			if errMap, ok := payload["error"].(map[string]any); ok {
-				if msg := formatAPIErrorMessage(errMap); msg != "" {
-					return msg
-				}
-			} else if msg := strings.TrimSpace(fmt.Sprint(payload["error"])); msg != "" && msg != "<nil>" {
-				return msg
+		if raw, ok := strings.CutPrefix(line, "data:"); ok {
+			if message := sseFrameFailureMessage([]byte(strings.TrimSpace(raw)), eventName); message != "" {
+				return message
 			}
 		}
 	}
@@ -7231,7 +7240,7 @@ func (s *Server) proxyOpenAIChat(w http.ResponseWriter, r *http.Request, provide
 		}
 		applyProviderAuth(request, provider, incomingAuth)
 		applyOpenCodeZenHeaders(request, provider, requestBody)
-		applyOpenCodeGoOpenAISessionHeaders(request, provider, requestBody)
+		applyOpenCodeGoOpenAISessionHeaders(request, r, provider, requestBody)
 		applyRequestAdapterHeaders(request, provider, model)
 		return doHTTPWithTiming(r.Context(), &http.Client{Timeout: 0}, request)
 	}

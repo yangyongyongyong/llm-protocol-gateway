@@ -40,6 +40,8 @@ func (s *Server) servePeerProtocolWithLogModel(w http.ResponseWriter, r *http.Re
 	// 时会回退到客户端的 Authorization，而这里那个头正是对端凭据——先摘掉，
 	// 让"provider 自己的凭据"成为唯一可能的来源。
 	r = r.Clone(r.Context())
+	r, timing := attachRequestTiming(r, started)
+	w = timing.attachTxCounter(w)
 	r.Header.Del("Authorization")
 	r.Header.Del("X-Api-Key")
 	// 告下游"门后面是谁"：下游靠这个头在它自己的日志里记下 egress 对端。
@@ -65,6 +67,12 @@ func (s *Server) servePeerProtocolWithLogModel(w http.ResponseWriter, r *http.Re
 	if callErr != nil {
 		// 直通函数自己已经写了响应体时不要重复写；它只在连不上上游时才返回
 		// 一个尚未动过响应的错误。
+		if !isClientCanceled(r, callErr) {
+			if committed := timing.recordCommittedStreamError(callErr); committed != 0 {
+				s.recordPeerRequestLog(r, started, account, provider, logModel, committed, usage, payload, nil)
+				return
+			}
+		}
 		s.recordPeerRequestLog(r, started, account, provider, logModel, upstreamErrorStatus(callErr), usage, payload, []byte(callErr.Error()))
 		if status == 0 {
 			writeOpenAIError(w, upstreamErrorStatus(callErr), "upstream request failed: "+callErr.Error())
@@ -90,6 +98,8 @@ func (s *Server) servePeerConverted(
 ) {
 	started := time.Now()
 	r = r.Clone(r.Context())
+	r, timing := attachRequestTiming(r, started)
+	w = timing.attachTxCounter(w)
 	r.Header.Del("Authorization")
 	r.Header.Del("X-Api-Key")
 	w.Header().Set(peerIdentityHeader, s.GatewayID())
@@ -100,6 +110,12 @@ func (s *Server) servePeerConverted(
 	}
 	status, usage, recorded, callErr := s.executeProtocolFlow(w, r, route, decision, model, req, clientProtocol, true)
 	if callErr != nil {
+		if !isClientCanceled(r, callErr) {
+			if committed := timing.recordCommittedStreamError(callErr); committed != 0 {
+				s.recordPeerRequestLog(r, started, account, provider, logModel, committed, usage, payload, nil)
+				return
+			}
+		}
 		errStatus := upstreamErrorStatus(callErr)
 		s.recordPeerRequestLog(r, started, account, provider, logModel, errStatus, usage, payload, []byte(callErr.Error()))
 		if status == 0 {

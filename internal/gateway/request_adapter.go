@@ -60,8 +60,12 @@ func applyRequestAdapterPlaceholders(template, baseURL, model string) string {
 	return replacer.Replace(template)
 }
 
+// resolveProviderChatURLWithAdapter 解析上游地址，已知的 Go 专用端点优先于通用 Chat URL 模板。
 func resolveProviderChatURLWithAdapter(provider domain.Provider, model string) string {
 	model = applyProviderModelMapping(provider, model)
+	if openCodeGoModelProtocol(provider, model) == domain.ProtocolOpenAIResponses {
+		return openCodeGoResponsesURL
+	}
 	if provider.RequestAdapter != nil {
 		if tmpl := strings.TrimSpace(provider.RequestAdapter.URLTemplate); tmpl != "" {
 			return applyRequestAdapterPlaceholders(tmpl, provider.BaseURL, model)

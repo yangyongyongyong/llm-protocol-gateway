@@ -107,16 +107,19 @@ func stripClaudeContextTag(model string) string {
 	return trimmed
 }
 
-// providerIndexAliasIndex parses the reserved p1/p2/... spellings used by
-// provider_index mode. In this mode default/default[1m] are aliases of
-// p1/p1[1m]: selecting the platform default still means the first chain row,
-// not ordinary session/sticky scheduling. Claude's [1m] context tag is ignored
-// for the row lookup; it remains a client-side window hint and never reaches
-// upstream.
+const providerIndexContextTag4M = "[4m]"
+
+// providerIndexAliasIndex 解析序号绑定的行号；1M/4M 同号同路由，窗口后缀不发给上游。
+// 保留旧客户端的裸 pN、[2m] 和 default/default[1m]；default 仍固定走第一行。
 func providerIndexAliasIndex(raw string) (int, bool) {
-	base := strings.ToLower(stripClaudeContextTag(raw))
-	if base == defaultModelAlias {
-		return 1, true
+	base := strings.ToLower(strings.TrimSpace(raw))
+	if without4M, ok := strings.CutSuffix(base, providerIndexContextTag4M); ok {
+		base = strings.TrimSpace(without4M)
+	} else {
+		base = stripClaudeContextTag(base)
+		if base == defaultModelAlias {
+			return 1, true
+		}
 	}
 	if len(base) < 2 || base[0] != 'p' {
 		return 0, false
@@ -133,9 +136,8 @@ func providerIndexAliasIndex(raw string) (int, bool) {
 
 const providerIndexCatalogLimit = 6
 
-// providerIndexModelAliases returns the p1/p1[1m] menu entries exposed for a
-// key in provider_index mode. The backend accepts any positive pN, but the
-// generated client catalog is intentionally capped to the current use case.
+// providerIndexModelAliases 按 1M 在前、4M 在后生成菜单，不再发布裸 pN。
+// 不按实际链路行数截断；请求解析仍兼容任意已配置的正整数行号。
 func providerIndexModelAliases(key domain.APIKey, limit int) []string {
 	if !isScheduleModeProviderIndex(key.ScheduleMode) {
 		return nil
@@ -143,11 +145,11 @@ func providerIndexModelAliases(key domain.APIKey, limit int) []string {
 	if limit <= 0 {
 		return nil
 	}
-	// 固定发布 p1..p6（含 [1m]），不按当前 FallbackProviderIDs 数量截断。
 	out := make([]string, 0, limit*2)
-	for i := 1; i <= limit; i++ {
-		alias := "p" + strconv.Itoa(i)
-		out = append(out, alias, alias+claudeContextTag1M)
+	for _, tag := range []string{claudeContextTag1M, providerIndexContextTag4M} {
+		for i := 1; i <= limit; i++ {
+			out = append(out, "p"+strconv.Itoa(i)+tag)
+		}
 	}
 	return out
 }
@@ -161,6 +163,7 @@ func providerIndexModelAliases(key domain.APIKey, limit int) []string {
 func apiKeyCatalogModelIDs(key domain.APIKey) []string {
 	out := make([]string, 0, 4+len(key.FallbackModels)+len(key.ModelAliases)*2)
 	seen := map[string]bool{}
+	providerIndex := isScheduleModeProviderIndex(key.ScheduleMode)
 	appendID := func(id string) {
 		id = strings.TrimSpace(id)
 		if id == "" {
@@ -173,13 +176,20 @@ func apiKeyCatalogModelIDs(key domain.APIKey) []string {
 		seen[normalized] = true
 		out = append(out, id)
 	}
+	appendCustomID := func(id string) {
+		// 已被路由保留的行号只由分组目录发布；不让旧自定义项把裸 pN 带回来。
+		if _, row := providerIndexAliasIndex(id); providerIndex && row && !isReservedDefaultModel(id) {
+			return
+		}
+		appendID(id)
+	}
 
 	appendID(defaultModelAlias)
 	appendID(defaultModelAlias + claudeContextTag1M)
 	for _, id := range providerIndexModelAliases(key, providerIndexCatalogLimit) {
 		appendID(id)
 	}
-	appendID(key.ModelOverride)
+	appendCustomID(key.ModelOverride)
 
 	aliasKeys := make([]string, 0, len(key.ModelAliases))
 	for alias := range key.ModelAliases {
@@ -187,8 +197,8 @@ func apiKeyCatalogModelIDs(key domain.APIKey) []string {
 	}
 	sort.Strings(aliasKeys)
 	for _, alias := range aliasKeys {
-		appendID(alias)
-		appendID(key.ModelAliases[alias])
+		appendCustomID(alias)
+		appendCustomID(key.ModelAliases[alias])
 	}
 
 	models := key.FallbackModels
@@ -196,7 +206,7 @@ func apiKeyCatalogModelIDs(key domain.APIKey) []string {
 		models = fallbackModelsFromOverrides(key.FallbackProviderIDs, key.FallbackModelOverrides)
 	}
 	for _, model := range models {
-		appendID(model)
+		appendCustomID(model)
 	}
 	return out
 }
@@ -285,7 +295,7 @@ func resolveConsumerModel(router *Router, route domain.Route, key domain.APIKey,
 	// own model override is known. Resolving here against the route's preferred
 	// provider would collapse p3 onto the wrong provider/model before dispatch.
 	// default/default[1m] are included in providerIndexAliasIndex and therefore
-	// bind to row 1 exactly like p1/p1[1m].
+	// bind to row 1 exactly like p1[1m]/p1[4m].
 	// Desktop may spell pN as its anthropic/gw- hash alias, so reverse that
 	// first using the same candidate set /models published.
 	if gatewayKeyMatched && isScheduleModeProviderIndex(key.ScheduleMode) {

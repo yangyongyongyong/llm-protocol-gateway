@@ -254,6 +254,14 @@ func (t *requestTiming) attachTxCounter(w http.ResponseWriter) http.ResponseWrit
 	return counter
 }
 
+// recordCommittedStreamError 记录流已提交后的错误，让调用者不再向 SSE 尾部追加 HTTP/JSON。
+func (t *requestTiming) recordCommittedStreamError(err error) int {
+	if t == nil {
+		return 0
+	}
+	return t.txCounter.noteStreamError(err)
+}
+
 // streamedTx returns the bytes delivered to the client. Prefers the writer tally
 // (covers every path); falls back to an explicitly recorded stream count.
 func (t *requestTiming) streamedTx() int64 {

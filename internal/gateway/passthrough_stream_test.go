@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -9,6 +10,9 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/luca/llm-protocol-gateway/internal/domain"
+	"github.com/luca/llm-protocol-gateway/internal/monitor"
 	"time"
 )
 
@@ -241,5 +245,121 @@ func TestWritePassThroughResponseClosesLongStreamWithItsIdentity(t *testing.T) {
 	}
 	if event.Sequence < 700 {
 		t.Fatalf("closing frame ignored the stream's own sequence numbers: %d", event.Sequence)
+	}
+}
+
+// 模拟大输出场景：包含 response.completed 的终态帧已成功写入客户端且客户端随即断开导致
+// 后续等待 EOF 的 Read 返回 context.Canceled 时，必须保持 200 成功且不得追加 response.failed。
+type cancelAfterTerminalReader struct {
+	chunks [][]byte
+	idx    int
+	cancel context.CancelFunc
+}
+
+func (r *cancelAfterTerminalReader) Read(p []byte) (int, error) {
+	if r.idx < len(r.chunks) {
+		n := copy(p, r.chunks[r.idx])
+		r.idx++
+		return n, nil
+	}
+	if r.cancel != nil {
+		r.cancel()
+	}
+	return 0, context.Canceled
+}
+
+func (r *cancelAfterTerminalReader) Close() error { return nil }
+
+func TestWritePassThroughResponseCompletesWhenClientCancelsAfterTerminalFrame(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	terminal := strings.Join([]string{
+		`event: response.created`,
+		`data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_big","model":"gemini-4-hydrogen"}}`,
+		``,
+		`event: response.output_text.delta`,
+		`data: {"type":"response.output_text.delta","sequence_number":1,"delta":"` + strings.Repeat("x", 8000) + `"}`,
+		``,
+		`event: response.completed`,
+		`data: {"type":"response.completed","sequence_number":2,"response":{"id":"resp_big","status":"completed","model":"gemini-4-hydrogen","usage":{"input_tokens":1000,"output_tokens":6662,"total_tokens":7662}}}`,
+		``,
+	}, "\n") + "\n"
+
+	response := &http.Response{
+		StatusCode:    http.StatusOK,
+		ContentLength: int64(len(terminal)),
+		Header:        http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:          &cancelAfterTerminalReader{chunks: [][]byte{[]byte(terminal)}, cancel: cancel},
+	}
+	recorder := httptest.NewRecorder()
+	status, usage, _, err := writePassThroughResponse(recorder, response, true, usageStreamResponses, ParseResponsesUsage, responsesStreamInterrupter{})
+	if err != nil {
+		t.Fatalf("terminal frame already delivered, expected nil err, got %v (ctx=%v)", err, ctx.Err())
+	}
+	if status != http.StatusOK || usage.OutputTokens != 6662 {
+		t.Fatalf("status=%d usage=%+v, want 200 and output_tokens=6662", status, usage)
+	}
+	if strings.Contains(recorder.Body.String(), "response.failed") {
+		t.Fatalf("must not append response.failed after response.completed")
+	}
+}
+
+// 模拟第二种竞态：writePassThroughResponse 正常返回 200 后，客户端收到终态帧断链导致 r.Context()
+// 在 failover 循环返回前被取消，executeProtocolFlowWithFailover 仍须返回 200 与 nil error。
+type cancelOnCompletedWriter struct {
+	*httptest.ResponseRecorder
+	cancel context.CancelFunc
+}
+
+func (w *cancelOnCompletedWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseRecorder.Write(p)
+	if w.cancel != nil && strings.Contains(w.ResponseRecorder.Body.String(), "response.completed") {
+		w.cancel()
+		w.cancel = nil
+	}
+	return n, err
+}
+
+func TestExecuteProtocolFlowWithFailoverKeeps200WhenClientDisconnectsAfterStreamCompletes(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_2\",\"model\":\"gemini-4-hydrogen\"}}\n\n")
+		_, _ = io.WriteString(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":1,\"delta\":\"done\"}\n\n")
+		_, _ = io.WriteString(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":2,\"response\":{\"id\":\"resp_2\",\"status\":\"completed\",\"model\":\"gemini-4-hydrogen\",\"usage\":{\"input_tokens\":500,\"output_tokens\":9959,\"total_tokens\":10459}}}\n\n")
+	}))
+	defer upstream.Close()
+
+	state := domain.GatewayState{
+		Providers: []domain.Provider{{
+			ID: "pod", Name: "pod", Protocol: domain.ProtocolOpenAIResponses,
+			BaseURL: upstream.URL + "/v1", AuthType: domain.AuthTypeAPIKey, APIKeySource: "literal:sk-test",
+			Models: []domain.Model{{ID: "gemini-4-hydrogen", ProviderID: "pod", Protocol: domain.ProtocolOpenAIResponses, InMenu: true}},
+		}},
+		Routes: []domain.Route{{
+			ID: "r1", Name: "r1", ProviderID: "pod", OutputProtocol: domain.ProtocolOpenAIResponses, Enabled: true,
+		}},
+		APIKeys: []domain.APIKey{{
+			ID: "k1", Name: "key1", Key: "sk-gw", RouteID: "r1", Enabled: true,
+		}},
+	}
+	server := NewServer(NewRouter(state), monitor.NewStore())
+	route, _ := server.router.RouteByID("r1")
+	key := state.APIKeys[0]
+	decision := domain.RouteDecision{RouteID: "r1", ProviderID: "pod", InputProtocol: domain.ProtocolOpenAIResponses, OutputProtocol: domain.ProtocolOpenAIResponses, Action: "pass_through"}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := httptest.NewRequest(http.MethodPost, "/openai/v1/responses", nil).WithContext(ctx)
+	rec := &cancelOnCompletedWriter{ResponseRecorder: httptest.NewRecorder(), cancel: cancel}
+	bodyMap := map[string]any{"model": "gemini-4-hydrogen", "stream": true, "input": "hi"}
+
+	status, usage, _, _, _, err := server.executeProtocolFlowWithFailover(rec, req, route, decision, "gemini-4-hydrogen", bodyMap, domain.ProtocolOpenAIResponses, true, key, true)
+	if err != nil {
+		t.Fatalf("completed 2xx stream must not become 499 after client close: err=%v status=%d", err, status)
+	}
+	if status != http.StatusOK || usage.OutputTokens != 9959 {
+		t.Fatalf("status=%d usage=%+v, want 200 and output_tokens=9959", status, usage)
 	}
 }

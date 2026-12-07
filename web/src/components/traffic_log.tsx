@@ -1,4 +1,4 @@
-import {useEffect, useRef, useState} from 'react';
+import {Fragment, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactElement} from 'react';
 import type {APIKey, LogEntry, Provider, Route} from '../types';
 import {ProviderLabel} from './provider_label';
 import {
@@ -10,6 +10,8 @@ import {
     formatCostMicros,
     isTrafficLogCanceled,
     isTrafficLogError,
+    isTrafficLogStreamFailed,
+    isTrafficLogSuccess,
     providerDisplayLabel,
     replayPlan,
     scheduleModeLabel,
@@ -19,16 +21,17 @@ import {
     trafficLogNativeFallback,
     trafficLogPeerChain,
     trafficLogProviderLabel,
-    trafficLogServing
+    trafficLogServing,
+    trafficLogTokens
 } from '../lib';
 import {Badge} from './ui';
+import {trafficLogColumn, trafficLogColumnGrid, type TrafficLogColumnID, type TrafficLogColumnLayout} from '../traffic_log_columns';
 
 /**
  * API 日志的请求表。版式照 magpie 的日志页抄：一行一条、数字等宽右对齐、
  * 耗时与速度带语义色、状态是一个点加两个字，不塞胶囊也不折第二行。
  *
- * 我们手里没有 magpie 的「费用 / 缓存写入 / 推理强度」，所以不假装：
- * 列只放网关真的记下来的东西，缺的就不占位。
+ * 列只放网关真的记下来的东西：未计价、缺失用量等情况分别按原有口径展示。
  */
 
 const NUM = 'en-US';
@@ -243,8 +246,10 @@ export function trafficLogRowKey(log: LogEntry): string {
   return `${log.id ?? log.time}-${log.model}-${log.latencyMs}`;
 }
 
-export function TrafficLogTable({ logs, providers, routes, apiKeys, onOpen, freshKeys, freshDelays }: {
+/** 用同一份可见列顺序绘制表头和数据行，独立于日志轮询与动画。 */
+export function TrafficLogTable({ logs, providers, routes, apiKeys, columns, onOpen, freshKeys, freshDelays }: {
   logs: LogEntry[];
+  columns: TrafficLogColumnLayout;
   providers: Provider[];
   routes?: Route[];
   apiKeys?: APIKey[];
@@ -254,42 +259,110 @@ export function TrafficLogTable({ logs, providers, routes, apiKeys, onOpen, fres
   freshDelays?: Record<string, number>;
   onOpen: (log: LogEntry) => void;
 }) {
+  const grid = useMemo(() => trafficLogColumnGrid(columns), [columns]);
+  const gridStyle = {
+    '--tlog-columns': grid.template,
+    '--tlog-track-width': `${grid.trackWidth}px`,
+    '--tlog-gap-count': grid.gapCount,
+  } as CSSProperties;
   return (
     <div className="tlog-scroll">
-      <div className="tlog">
+      <div className="tlog" style={gridStyle}>
         <div className="tlog-grid tlog-head">
-          <span>时间</span>
-          <span>密钥</span>
-          <span>请求模型</span>
-          <span>实际模型</span>
-          <span title="上游实际收到的推理设置">推理强度</span>
-          <span title="实际承接这条请求的 Provider 与账号；带「备N」标记的是首选未服务、由备选第 N 位接的">供应商 · 账号</span>
-          <span title="这条请求的来路与去向：←下游网关 ID 表示由它送进来，→上游网关 ID 表示本机转给了它；「—」表示旧日志没有链路元数据，无法判定是否直连">链路</span>
-          <span>协议</span>
-          <span className="num">输入</span>
-          <span className="num">输出</span>
-          <span className="num" title="写入提示缓存的 token（已含在输入里）">缓存写入</span>
-          <span className="num" title="命中缓存读取的 token（已含在输入里）">缓存读取</span>
-          <span className="num">耗时</span>
-          <span className="num">速度</span>
-          <span className="num" title="按价格行折算的成本；未计价的请求显示「未计价」而不是 $0">成本</span>
-          <span>状态</span>
+          {grid.ids.map((id) => {
+            const { label, numeric, title } = trafficLogColumn(id);
+            return <span key={id} className={numeric ? 'num' : undefined} title={title}>{label}</span>;
+          })}
         </div>
         {logs.map((log, index) => {
           const canceled = isTrafficLogCanceled(log);
           const error = isTrafficLogError(log);
-          const ok = log.status >= 200 && log.status < 300;
-          const latency = latencyCell(log.latencyMs);
-          const speed = speedCell(log);
-          const provider = providers.find((item) => item.id === log.providerId);
+          const tokens = trafficLogTokens(log);
+          const unknownUsage = log.analysis?.usageUnknown ? '上游未报告用量' : undefined;
           const model = splitModel(log.model || '');
-          // providerId 记的就是真正服务的那条：与路由首选不一致，说明这条走了备选。
-          const serving = trafficLogServing(log, providers, routes || [], apiKeys || []);
-          const peerChain = trafficLogPeerChain(log);
-          const nativeFallback = trafficLogNativeFallback(log);
-          const failoverTitle = serving
-            ? `首选「${providerDisplayLabel(serving.primary, '未绑定')}」未承接，本条由${serving.rank ? `备选 ${serving.rank}` : '其他 Provider'}「${providerDisplayLabel(provider, log.providerId || '未知')}」服务`
-            : undefined;
+
+          /** 只渲染可见列的单元格；链路、协议、Provider 等详情不在隐藏时计算。 */
+          function renderCell(id: TrafficLogColumnID): ReactElement {
+            switch (id) {
+              case 'time':
+                return <span className="tlog-time">{new Date(log.time).toLocaleTimeString('zh-CN', { hour12: false })}</span>;
+              case 'key':
+                return <span className="tlog-key" title={trafficLogKeyTitle(log)}>
+                  <KeyGlyph />
+                  <b>{trafficLogKeyLabel(log)}</b>
+                </span>;
+              case 'requestedModel':
+                return <span className="tlog-model" title={model.requested}>{model.requested || '—'}</span>;
+              case 'effectiveModel':
+                return <span className="tlog-model effective" title={model.effective}>{model.effective || '—'}</span>;
+              case 'reasoning':
+                return <span className="tlog-reasoning" title={log.reasoningEffort || '未设置推理强度'}>{log.reasoningEffort || '—'}</span>;
+              case 'provider': {
+                const provider = providers.find((item) => item.id === log.providerId);
+                // providerId 记的就是真正服务的那条：与路由首选不一致，说明这条走了备选。
+                const serving = trafficLogServing(log, providers, routes || [], apiKeys || []);
+                const failoverTitle = serving
+                  ? `首选「${providerDisplayLabel(serving.primary, '未绑定')}」未承接，本条由${serving.rank ? `备选 ${serving.rank}` : '其他 Provider'}「${providerDisplayLabel(provider, log.providerId || '未知')}」服务`
+                  : undefined;
+                return <span className="tlog-provider" title={failoverTitle}>
+                  {serving ? <i className={`tlog-served${serving.rank ? '' : ' unknown'}`}>{serving.rank ? `备${serving.rank}` : '切换'}</i> : null}
+                  {provider ? <ProviderLabel provider={provider} size={14} stack /> : trafficLogProviderLabel(log, providers)}
+                </span>;
+              }
+              case 'peer': {
+                const peerChain = trafficLogPeerChain(log);
+                return <span className={`tlog-peer${peerChain.peered ? ' peered' : ''}`} title={peerChain.title}>
+                  {peerChain.text}
+                </span>;
+              }
+              case 'protocol': {
+                const nativeFallback = trafficLogNativeFallback(log);
+                return <span className="tlog-proto" title={`${actionLabel(log.action)} · ${log.protocolFlow || '未知流向'}（oc=OpenAI Chat，or=OpenAI Responses，cl=Claude）· ${log.path}${nativeFallback ? `\n${nativeFallback.title}` : ''}`}>
+                  <span>{compactProtocolFlow(log.protocolFlow)}</span>
+                  {nativeFallback ? <i className="tlog-fallback">直通失败</i> : null}
+                </span>;
+              }
+              case 'input':
+                return <span className="num" title={unknownUsage}>{tokens.input == null ? '未知' : fmtNum(tokens.input)}</span>;
+              case 'output':
+                return <span className="num" title={unknownUsage}>{tokens.output == null ? '未知' : fmtNum(tokens.output)}</span>;
+              case 'cacheWrite':
+                return <span className="num" title={unknownUsage || '写入提示缓存的 token（已计入输入）'}>{tokens.cacheWrite == null ? '未知' : fmtNum(log.cacheWriteTokens)}</span>;
+              case 'cacheRead':
+                return <span className="num" title={unknownUsage || '命中缓存读取的 token（已计入输入）'}>{tokens.cache == null ? '未知' : fmtNum(log.cacheTokens)}</span>;
+              case 'latency': {
+                const latency = latencyCell(log.latencyMs);
+                return <span className={`num tlog-latency ${latency.tone}`} title={log.ttftMs != null ? `首字 ${log.ttftMs}ms` : undefined}>
+                  {latency.text}
+                </span>;
+              }
+              case 'speed': {
+                const speed = speedCell(log);
+                return <span className={`num tlog-speed ${speed.tone}`}>{speed.text}</span>;
+              }
+              case 'cost':
+                return <span
+                  className="num tlog-cost"
+                  title={unknownUsage ? '上游未报告用量，成本未计入' : log.priced ? `成本 ${formatCostMicros(log.costMicros)}` : '这次请求未计价，成本未计入'}
+                >
+                  {/* 未计价（没有价格行）不能显示成金额：那会把"没算价"读成"花了这么多"。
+                      口径见 types.ts：缺省即未计价，绝不等于 $0。 */}
+                  {log.priced ? formatCostMicros(log.costMicros ?? 0) : unknownUsage || log.priced === false ? '未计价' : '—'}
+                </span>;
+              case 'status': {
+                const ok = isTrafficLogSuccess(log);
+                const streamFailed = isTrafficLogStreamFailed(log);
+                return <span
+                  className={`tlog-status ${ok ? 'ok' : canceled ? 'canceled' : 'bad'}`}
+                  title={`HTTP ${log.status}${canceled ? ' · 客户端主动取消' : ''}${log.errorDescription ? ` · ${log.errorDescription}` : ''}`}
+                >
+                  <i />
+                  {ok ? '成功' : canceled ? '已取消' : streamFailed ? '流失败' : '失败'}
+                </span>;
+              }
+            }
+          }
+
           const rowKey = trafficLogRowKey(log);
           const hasFixedDelay = Boolean(freshDelays && Object.prototype.hasOwnProperty.call(freshDelays, rowKey));
           const isFresh = hasFixedDelay || (freshKeys?.has(rowKey) ?? false);
@@ -307,48 +380,7 @@ export function TrafficLogTable({ logs, providers, routes, apiKeys, onOpen, fres
               tabIndex={0}
               onKeyDown={(event) => { if (event.key === 'Enter') onOpen(log); }}
             >
-              <span className="tlog-time">{new Date(log.time).toLocaleTimeString('zh-CN', { hour12: false })}</span>
-              <span className="tlog-key" title={trafficLogKeyTitle(log)}>
-                <KeyGlyph />
-                <b>{trafficLogKeyLabel(log)}</b>
-              </span>
-              <span className="tlog-model" title={model.requested}>{model.requested || '—'}</span>
-              <span className="tlog-model effective" title={model.effective}>{model.effective || '—'}</span>
-              <span className="tlog-reasoning" title={log.reasoningEffort || '未设置推理强度'}>{log.reasoningEffort || '—'}</span>
-              <span className="tlog-provider" title={failoverTitle}>
-                {serving ? <i className={`tlog-served${serving.rank ? '' : ' unknown'}`}>{serving.rank ? `备${serving.rank}` : '切换'}</i> : null}
-                {provider ? <ProviderLabel provider={provider} size={14} stack /> : trafficLogProviderLabel(log, providers)}
-              </span>
-              <span className={`tlog-peer${peerChain.peered ? ' peered' : ''}`} title={peerChain.title}>
-                {peerChain.text}
-              </span>
-              <span className="tlog-proto" title={`${actionLabel(log.action)} · ${log.protocolFlow || '未知流向'}（oc=OpenAI Chat，or=OpenAI Responses，cl=Claude）· ${log.path}${nativeFallback ? `\n${nativeFallback.title}` : ''}`}>
-                <span>{compactProtocolFlow(log.protocolFlow)}</span>
-                {nativeFallback ? <i className="tlog-fallback">直通失败</i> : null}
-              </span>
-              <span className="num">{fmtNum(log.inputTokens)}</span>
-              <span className="num">{fmtNum(log.outputTokens)}</span>
-              <span className="num" title="写入提示缓存的 token（已计入输入）">{fmtNum(log.cacheWriteTokens)}</span>
-              <span className="num" title="命中缓存读取的 token（已计入输入）">{fmtNum(log.cacheTokens)}</span>
-              <span className={`num tlog-latency ${latency.tone}`} title={log.ttftMs != null ? `首字 ${log.ttftMs}ms` : undefined}>
-                {latency.text}
-              </span>
-              <span className={`num tlog-speed ${speed.tone}`}>{speed.text}</span>
-              <span
-                className="num tlog-cost"
-                title={log.priced === false ? '这次请求的模型没有价格行，成本未计入' : `成本 ${formatCostMicros(log.costMicros)}`}
-              >
-                {/* 未计价（没有价格行）不能显示成金额：那会把"没算价"读成"花了这么多"。
-                    口径见 types.ts：缺省即未计价，绝不等于 $0。 */}
-                {log.costMicros == null ? '—' : log.priced === false ? '未计价' : formatCostMicros(log.costMicros)}
-              </span>
-              <span
-                className={`tlog-status ${ok ? 'ok' : canceled ? 'canceled' : 'bad'}`}
-                title={`HTTP ${log.status}${canceled ? ' · 客户端主动取消' : ''}${log.errorDescription ? ` · ${log.errorDescription}` : ''}`}
-              >
-                <i />
-                {ok ? '成功' : canceled ? '已取消' : '失败'}
-              </span>
+              {grid.ids.map((id) => <Fragment key={id}>{renderCell(id)}</Fragment>)}
             </div>
           );
         })}

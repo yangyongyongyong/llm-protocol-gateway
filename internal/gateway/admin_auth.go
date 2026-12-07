@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -54,13 +55,15 @@ type UserStore interface {
 }
 
 type adminAuthStatus struct {
-	Configured    bool   `json:"configured"`
-	Authenticated bool   `json:"authenticated"`
-	RequireAuth   bool   `json:"requireAuth"`
-	LocalBypass   bool   `json:"localBypass"`
-	Role          string `json:"role,omitempty"`
-	Username      string `json:"username,omitempty"`
-	UserID        string `json:"userId,omitempty"`
+	Configured            bool   `json:"configured"` // 只表示内置 admin 是否设置过口令，不代表独立账号不能登录。
+	Authenticated         bool   `json:"authenticated"`
+	RequireAuth           bool   `json:"requireAuth"`
+	LocalBypass           bool   `json:"localBypass"`
+	CanManagePasswords    bool   `json:"canManagePasswords"`
+	CanSetupAdminPassword bool   `json:"canSetupAdminPassword"`
+	Role                  string `json:"role,omitempty"`
+	Username              string `json:"username,omitempty"`
+	UserID                string `json:"userId,omitempty"`
 }
 
 // sessionIdentity is the authenticated principal resolved from the session
@@ -160,12 +163,7 @@ func (s *Server) withAdminAuth(next http.Handler) http.Handler {
 			return
 		}
 
-		configured := s.adminAuthConfigured()
-		if !configured {
-			// Non-local must set an admin password before using the console.
-			s.denyAdminAuth(w, r, "admin password setup required")
-			return
-		}
+		// 独立账号的会话不依赖内置 admin 是否已设置口令；依然按本次身份执行 RBAC。
 		identity, ok := s.sessionIdentity(r)
 		if !ok {
 			s.denyAdminAuth(w, r, "authentication required")
@@ -456,6 +454,7 @@ func wantsJSONAuthError(r *http.Request) bool {
 		strings.HasPrefix(r.URL.Path, "/__")
 }
 
+// isLocalAdminBypass 只给真正的本机回环访问直接授予内置管理员身份。
 func isLocalAdminBypass(r *http.Request) bool {
 	// 反代后面的网关永远看到 127.0.0.1 的对端：只看地址就会把公网域名访问当成
 	// 本机操作员，等于整站免登录。带域名时必须是回环名；空 Host 留给桌面端。
@@ -464,11 +463,55 @@ func isLocalAdminBypass(r *http.Request) bool {
 		return false
 	}
 	ip := requestRemoteIP(r)
-	return ip != nil && ip.IsLoopback()
+	return ip != nil && ip.IsLoopback() && !hasConsoleProxyHeaders(r)
 }
 
+// hasConsoleProxyHeaders 只把转发头作为拒绝信号，绝不用它们声称的内网 IP 或域名放行。
+func hasConsoleProxyHeaders(r *http.Request) bool {
+	for _, key := range []string{
+		"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Forwarded-Port", "X-Real-IP",
+		"CF-Connecting-IP", "CF-Ray", "CF-Visitor", "Via",
+	} {
+		if len(r.Header.Values(key)) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// canManagePasswordsOnConnection 只放行回环或内网直连；内网客户端与内网 Host 两项必须同时满足。
+func (s *Server) canManagePasswordsOnConnection(r *http.Request) bool {
+	if isLocalAdminBypass(r) {
+		return true
+	}
+	peer := requestRemoteIP(r)
+	if peer == nil || (!peer.IsPrivate() && !peer.IsLinkLocalUnicast() && !peer.IsLoopback()) || hasConsoleProxyHeaders(r) {
+		return false
+	}
+	host := strings.TrimSuffix(requestHostname(r.Host), ".")
+	hostIP := net.ParseIP(strings.Trim(host, "[]"))
+	lanHost := (hostIP != nil && (hostIP.IsPrivate() || hostIP.IsLinkLocalUnicast())) || strings.HasSuffix(host, ".local")
+	return lanHost && !s.requestArrivedFromPublic(r)
+}
+
+// requirePasswordManagementAccess 在解析口令之前拦住公网、代理及其他站点的密码写入。
+func (s *Server) requirePasswordManagementAccess(w http.ResponseWriter, r *http.Request) bool {
+	w.Header().Set("Cache-Control", "no-store")
+	if !s.canManagePasswordsOnConnection(r) {
+		writeOpenAIError(w, http.StatusForbidden, "密码只能在网关本机或局域网直连时设置或修改，公网仅支持登录")
+		return false
+	}
+	origin := r.Header.Get("Origin")
+	if (origin != "" && !adminCORSOriginAllowed(origin, r)) || r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+		writeOpenAIError(w, http.StatusForbidden, "不允许跨站设置或修改密码")
+		return false
+	}
+	return true
+}
+
+// isLoopbackHost 识别回环主机和 IPv6 方括号形式。
 func isLoopbackHost(host string) bool {
-	host = strings.ToLower(strings.TrimSpace(host))
+	host = strings.Trim(strings.ToLower(strings.TrimSpace(host)), "[]")
 	switch host {
 	case "localhost", "127.0.0.1", "::1":
 		return true
@@ -494,12 +537,10 @@ func (s *Server) adminAuthConfigured() bool {
 	return strings.TrimSpace(s.adminAuth.Setting(settingAdminPassword)) != ""
 }
 
-// consoleInstanceInUse reports whether this gateway has already been set up —
-// console users exist, or any provider/route/model/key is configured. Used to
-// keep the one-time /__auth/setup on a fresh install only.
+// consoleInstanceInUse 判断是否已有用户或 Provider、路由、模型、密钥；读库不确定时不开放首设。
 func (s *Server) consoleInstanceInUse() bool {
 	if s.userStore != nil {
-		if users, err := s.userStore.ListUsers(); err == nil && len(users) > 0 {
+		if users, err := s.userStore.ListUsers(); err != nil || len(users) > 0 {
 			return true
 		}
 	}
@@ -534,7 +575,10 @@ func (s *Server) sessionIdentity(r *http.Request) (sessionIdentity, bool) {
 		return sessionIdentity{}, false
 	}
 	if userID == "" || userID == legacyAdminUserID {
-		return adminIdentity(), true
+		if s.adminAuthConfigured() {
+			return adminIdentity(), true
+		}
+		return sessionIdentity{}, false
 	}
 	if s.userStore == nil {
 		return sessionIdentity{}, false
@@ -548,11 +592,17 @@ func (s *Server) sessionIdentity(r *http.Request) (sessionIdentity, bool) {
 	return sessionIdentity{UserID: user.ID, Username: user.Username, Role: user.Role}, true
 }
 
+// handleAuthStatus 返回当前入口的登录和密码管理能力；会话状态不得由代理缓存。
 func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, s.authStatusFor(r))
 }
 
+// handleAuthSetup 只在符合本机或内网初始化条件且尚无内置管理密码时设密。
 func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
+	if !s.requirePasswordManagementAccess(w, r) {
+		return
+	}
 	if s.adminAuth == nil {
 		writeOpenAIError(w, http.StatusServiceUnavailable, "admin auth store is not configured")
 		return
@@ -561,14 +611,14 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusConflict, "admin password is already configured")
 		return
 	}
-	// 只有全新实例才接受公网首设：没有账号、没有配置。已经在用的实例（口令
+	// 只有全新实例才接受局域网首设：没有账号、没有配置。已经在用的实例（口令
 	// 记录丢了、或还是旧版本建的）不能把管理员身份交给第一个连上来的人 ——
 	// 那等于把整个控制台（含所有 Provider 凭据）送出去。改用本机桌面端补设。
 	if !isLocalAdminBypass(r) && s.consoleInstanceInUse() {
-		writeOpenAIError(w, http.StatusForbidden, "this instance is already in use; set the admin password from the local desktop app")
+		writeOpenAIError(w, http.StatusForbidden, "实例已在使用，请在网关本机的「设置 → 管理密码」中补设")
 		return
 	}
-	// 首次设置也一样按来源限流，防止公网暴露的未初始化实例被反复探测。
+	// 首次设置也按内网来源限流，和登录共用限流保护。
 	if s.rejectIfAuthThrottled(w, r, "admin") {
 		return
 	}
@@ -584,28 +634,25 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, fmt.Sprintf("password must be at least %d characters", adminPasswordMinLen))
 		return
 	}
-	if err := s.setAdminPassword(password); err != nil {
-		writeOpenAIError(w, http.StatusInternalServerError, err.Error())
+	if err := s.setAdminPassword(password, true); err != nil {
+		if errors.Is(err, errAdminPasswordConfigured) {
+			writeOpenAIError(w, http.StatusConflict, err.Error())
+		} else {
+			writeOpenAIError(w, http.StatusInternalServerError, err.Error())
+		}
 		return
 	}
-	s.issueAdminSession(w, r)
+	if !s.finishConsoleLogin(w, r, adminIdentity(), false, "") {
+		return
+	}
 	s.logs.AddApp("info", "admin password configured", "")
-	localBypass := isLocalAdminBypass(r)
-	writeJSON(w, http.StatusOK, adminAuthStatus{
-		Configured:    true,
-		Authenticated: true,
-		RequireAuth:   !localBypass,
-		LocalBypass:   localBypass,
-	})
 }
 
+// handleAuthLogin 验证既有账号；外部登录不创建账号，也不要求独立账号配置内置 admin 口令。
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	if s.adminAuth == nil {
 		writeOpenAIError(w, http.StatusServiceUnavailable, "admin auth store is not configured")
-		return
-	}
-	if !s.adminAuthConfigured() {
-		writeOpenAIError(w, http.StatusBadRequest, "admin password is not configured yet")
 		return
 	}
 	// 口令可被离线穷举前先挡一层：同一来源反复试同一账号，超过阈值直接 429。
@@ -627,25 +674,20 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	username := strings.TrimSpace(payload.Username)
 	// Empty username or "admin" logs in as the administrator (legacy password).
 	if username == "" || strings.EqualFold(username, "admin") {
-		hash := s.adminAuth.Setting(settingAdminPassword)
+		hash := strings.TrimSpace(s.adminAuth.Setting(settingAdminPassword))
+		if hash == "" {
+			writeOpenAIError(w, http.StatusBadRequest, "内置 admin 尚未设置密码，请在网关本机设置，或使用已有的独立账号登录")
+			return
+		}
 		if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(payload.Password)); err != nil {
 			s.recordAuthFailure(r, username)
 			writeOpenAIError(w, http.StatusUnauthorized, "invalid username or password")
 			return
 		}
 		s.recordAuthSuccess(r, username)
-		s.issueSessionFor(w, r, legacyAdminUserID, payload.TrustDevice)
-		s.logs.AddApp("info", "admin login success", requestHostname(r.Host))
-		localBypass := isLocalAdminBypass(r)
-		writeJSON(w, http.StatusOK, adminAuthStatus{
-			Configured:    true,
-			Authenticated: true,
-			RequireAuth:   !localBypass,
-			LocalBypass:   localBypass,
-			Role:          string(domain.UserRoleAdmin),
-			Username:      "admin",
-			UserID:        legacyAdminUserID,
-		})
+		if s.finishConsoleLogin(w, r, adminIdentity(), payload.TrustDevice, hash) {
+			s.logs.AddApp("info", "admin login success", requestHostname(r.Host))
+		}
 		return
 	}
 	// Console user login (role=user or role=admin, resolved from the users table).
@@ -668,19 +710,11 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.recordAuthSuccess(r, username)
-	s.issueSessionFor(w, r, user.ID, payload.TrustDevice)
-	_ = s.userStore.TouchUserLogin(user.ID, nowRFC3339())
-	s.logs.AddApp("info", "user login success", user.Username)
-	localBypass := isLocalAdminBypass(r)
-	writeJSON(w, http.StatusOK, adminAuthStatus{
-		Configured:    true,
-		Authenticated: true,
-		RequireAuth:   !localBypass,
-		LocalBypass:   localBypass,
-		Role:          string(user.Role),
-		Username:      user.Username,
-		UserID:        user.ID,
-	})
+	identity := sessionIdentity{UserID: user.ID, Username: user.Username, Role: user.Role}
+	if s.finishConsoleLogin(w, r, identity, payload.TrustDevice, "") {
+		_ = s.userStore.TouchUserLogin(user.ID, nowRFC3339())
+		s.logs.AddApp("info", "user login success", user.Username)
+	}
 }
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
@@ -688,7 +722,11 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// handleAuthPassword 仅在本机或内网直连时修改密码，独立账号始终验证自己的当前密码。
 func (s *Server) handleAuthPassword(w http.ResponseWriter, r *http.Request) {
+	if !s.requirePasswordManagementAccess(w, r) {
+		return
+	}
 	if s.adminAuth == nil {
 		writeOpenAIError(w, http.StatusServiceUnavailable, "admin auth store is not configured")
 		return
@@ -717,7 +755,7 @@ func (s *Server) handleAuthPassword(w http.ResponseWriter, r *http.Request) {
 	// current one. Keyed on UserID, not isAdmin(): a user promoted to admin must
 	// not land in the branch below, which rewrites the shared legacy admin
 	// password instead of their own hash.
-	if hasIdentity && identity.UserID != legacyAdminUserID {
+	if !localBypass && hasIdentity && identity.UserID != legacyAdminUserID {
 		if s.userStore == nil {
 			writeOpenAIError(w, http.StatusServiceUnavailable, "user store is not configured")
 			return
@@ -747,15 +785,7 @@ func (s *Server) handleAuthPassword(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.logs.AddApp("info", "user password updated", user.Username)
-		writeJSON(w, http.StatusOK, adminAuthStatus{
-			Configured:    true,
-			Authenticated: true,
-			RequireAuth:   !localBypass,
-			LocalBypass:   localBypass,
-			Role:          string(user.Role),
-			Username:      user.Username,
-			UserID:        user.ID,
-		})
+		writeJSON(w, http.StatusOK, s.authStatusForIdentity(r, identity))
 		return
 	}
 
@@ -771,24 +801,22 @@ func (s *Server) handleAuthPassword(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if err := s.setAdminPassword(newPassword); err != nil {
+	if err := s.setAdminPassword(newPassword, false); err != nil {
 		writeOpenAIError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.issueAdminSession(w, r)
-	s.logs.AddApp("info", "admin password updated", "")
-	writeJSON(w, http.StatusOK, adminAuthStatus{
-		Configured:    true,
-		Authenticated: true,
-		RequireAuth:   !localBypass,
-		LocalBypass:   localBypass,
-		Role:          string(domain.UserRoleAdmin),
-		Username:      "admin",
-		UserID:        legacyAdminUserID,
-	})
+	if s.finishConsoleLogin(w, r, adminIdentity(), false, "") {
+		s.logs.AddApp("info", "admin password updated", "")
+	}
 }
 
-func (s *Server) setAdminPassword(password string) error {
+var (
+	errAdminPasswordConfigured = errors.New("admin password is already configured")
+	errAdminPasswordChanged    = errors.New("admin password changed during login")
+)
+
+// setAdminPassword 保存内置 admin 口令并轮换会话密钥，原子检查「只能首设一次」。
+func (s *Server) setAdminPassword(password string, initialOnly bool) error {
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		return fmt.Errorf("hash password: %w", err)
@@ -797,21 +825,51 @@ func (s *Server) setAdminPassword(password string) error {
 	if err != nil {
 		return fmt.Errorf("session secret: %w", err)
 	}
-	if err := s.adminAuth.SetSetting(settingAdminPassword, string(hash)); err != nil {
-		return err
+	s.consoleAuthMu.Lock()
+	defer s.consoleAuthMu.Unlock()
+	if initialOnly && s.adminAuthConfigured() {
+		return errAdminPasswordConfigured
 	}
+	// 先轮换会话密钥，避免密码摘要写入成功、轮换却失败时继续接受旧会话。
 	if err := s.adminAuth.SetSetting(settingAdminSession, secret); err != nil {
 		return err
 	}
-	return nil
+	return s.adminAuth.SetSetting(settingAdminPassword, string(hash))
 }
 
-func (s *Server) issueAdminSession(w http.ResponseWriter, r *http.Request) {
-	s.issueSession(w, r, legacyAdminUserID)
+// finishConsoleLogin 只有在会话 Cookie 确实签发后才返回登录成功。
+func (s *Server) finishConsoleLogin(w http.ResponseWriter, r *http.Request, id sessionIdentity, trustDevice bool, checkedAdminHash string) bool {
+	if err := s.issueSessionFor(w, r, id.UserID, trustDevice, checkedAdminHash); err != nil {
+		if errors.Is(err, errAdminPasswordChanged) {
+			writeOpenAIError(w, http.StatusUnauthorized, "管理员密码已变更，请重新登录")
+		} else {
+			writeOpenAIError(w, http.StatusInternalServerError, "无法创建登录会话，请稍后重试")
+		}
+		return false
+	}
+	writeJSON(w, http.StatusOK, s.authStatusForIdentity(r, id))
+	return true
 }
 
-func (s *Server) issueSession(w http.ResponseWriter, r *http.Request, userID string) {
-	s.issueSessionFor(w, r, userID, false)
+// ensureConsoleSessionSecret 仅在口令验证成功后按需生成签名密钥，不要求创建内置 admin 口令。
+func (s *Server) ensureConsoleSessionSecret(checkedAdminHash string) (string, error) {
+	s.consoleAuthMu.Lock()
+	defer s.consoleAuthMu.Unlock()
+	// 内置 admin 登录验证和签发之间若发生改密，旧口令不能用新密钥取得会话。
+	if checkedAdminHash != "" && strings.TrimSpace(s.adminAuth.Setting(settingAdminPassword)) != checkedAdminHash {
+		return "", errAdminPasswordChanged
+	}
+	if secret := strings.TrimSpace(s.adminAuth.Setting(settingAdminSession)); secret != "" {
+		return secret, nil
+	}
+	secret, err := randomToken(32)
+	if err != nil {
+		return "", err
+	}
+	if err := s.adminAuth.SetSetting(settingAdminSession, secret); err != nil {
+		return "", err
+	}
+	return secret, nil
 }
 
 // issueSessionFor mints the console session. trustDevice is the login page's
@@ -821,17 +879,15 @@ func (s *Server) issueSession(w http.ResponseWriter, r *http.Request, userID str
 // signed out when the window closes. The server-side token expiry is the same
 // either way — trusting a device decides how long the browser keeps it, not
 // whether the server honours it.
-func (s *Server) issueSessionFor(w http.ResponseWriter, r *http.Request, userID string, trustDevice bool) {
-	secret := ""
-	if s.adminAuth != nil {
-		secret = strings.TrimSpace(s.adminAuth.Setting(settingAdminSession))
-	}
-	if secret == "" {
-		return
+// 这里只签发 Cookie，不配置或修改任何登录口令。
+func (s *Server) issueSessionFor(w http.ResponseWriter, r *http.Request, userID string, trustDevice bool, checkedAdminHash string) error {
+	secret, err := s.ensureConsoleSessionSecret(checkedAdminHash)
+	if err != nil {
+		return err
 	}
 	token, err := mintSessionToken(secret, userID, time.Now().Add(adminSessionTTL))
 	if err != nil {
-		return
+		return err
 	}
 	cookie := &http.Cookie{
 		Name:     adminSessionCookieName,
@@ -846,6 +902,7 @@ func (s *Server) issueSessionFor(w http.ResponseWriter, r *http.Request, userID 
 		cookie.MaxAge = int(adminSessionTTL.Seconds())
 	}
 	http.SetCookie(w, cookie)
+	return nil
 }
 
 func clearAdminSessionCookie(w http.ResponseWriter, r *http.Request) {

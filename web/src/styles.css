@@ -2589,7 +2589,7 @@ html[data-theme="dark"] .log-row.error { background: rgba(239, 68, 68, 0.12); bo
   .section-full.logs-page {
     display: flex;
     flex-direction: column;
-    /* min-width:0：日志表最小 1300px，min-width:auto 会把它当成 section 的
+    /* min-width:0：日志表显示全部列时较宽，min-width:auto 会把它当成 section 的
        min-content 顶到 .main 的 grid 列上，1100~1600px 的窗口整页横向溢出，
        面板右侧（调度决策的账号数）被挤出视口。横向滚动应该只发生在表内。 */
     min-width: 0;
@@ -6038,7 +6038,7 @@ html[data-theme="dark"] .traffic-log-row.has-error {
 
 .traffic-date-field { position: relative; flex: 0 0 auto; }
 
-.traffic-date-btn {
+.traffic-date-btn, .traffic-column-trigger {
   display: inline-flex;
   align-items: center;
   gap: 7px;
@@ -6055,8 +6055,9 @@ html[data-theme="dark"] .traffic-log-row.has-error {
   cursor: pointer;
   transition: border-color 0.13s ease, color 0.13s ease;
 }
-.traffic-date-btn:hover, .traffic-date-btn.open { border-color: var(--accent-border); color: var(--accent-strong); }
-.traffic-date-btn svg { flex: 0 0 auto; opacity: 0.8; }
+.traffic-date-btn:hover, .traffic-date-btn.open,
+.traffic-column-trigger:hover, .traffic-column-trigger.open { border-color: var(--accent-border); color: var(--accent-strong); }
+.traffic-date-btn svg, .traffic-column-trigger svg { flex: 0 0 auto; opacity: 0.8; }
 
 /* 弹层：贴在日期按钮下方，右侧对齐，避免在窄屏里被推出视口。 */
 .traffic-date-pop {
@@ -7921,39 +7922,81 @@ button.quota-clock-chip.removable:hover { border-color: var(--accent-border); ba
 html[data-theme="dark"] .quota-clock-chip,
 html[data-theme="dark"] .quota-next { background: var(--surface-strong); }
 
+/* 列设置锚在面板右上角：不挤筛选栏，也不盖住整页日志。 */
+.traffic-column-settings { position: relative; flex: 0 0 auto; }
+@media (max-width: 760px) {
+  .traffic-column-settings { align-self: flex-end; }
+}
+.traffic-columns-pop {
+  position: absolute; top: calc(100% + 6px); right: 0; z-index: 60;
+  width: min(304px, calc(100vw - 80px));
+  padding: 12px;
+  border: 1px solid var(--border); border-radius: var(--r-lg);
+  background: var(--surface); box-shadow: var(--shadow-pop);
+}
+.traffic-columns-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.traffic-columns-head h3 { margin: 0; color: var(--text-strong); font-size: var(--fs-md); font-weight: 700; }
+.traffic-columns-head h3:focus { outline: none; }
+.traffic-columns-head > span, .traffic-columns-hint { color: var(--muted); font-size: var(--fs-base); }
+.traffic-columns-head > span { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.traffic-columns-hint { margin: 4px 0 8px; }
+.traffic-columns-list {
+  list-style: none; margin: 0; padding: 2px 4px;
+  max-height: min(360px, 42vh); overflow-y: auto; overscroll-behavior: contain;
+  scrollbar-color: var(--border-strong) transparent;
+  border-block: 1px solid var(--border);
+}
+.traffic-column-option {
+  position: relative; display: grid; grid-template-columns: 20px minmax(0, 1fr) auto;
+  align-items: center; gap: 5px; min-height: 34px; border-bottom: 1px solid var(--border);
+  font-size: var(--fs-base);
+}
+.traffic-column-option:last-child { border-bottom: 0; }
+.traffic-column-option:hover { background: var(--surface-soft); }
+.traffic-column-option.dragging { opacity: 0.55; }
+.traffic-column-option.drop-before::after, .traffic-column-option.drop-after::after {
+  content: ''; position: absolute; inset-inline: 0; height: 2px;
+  background: var(--accent); pointer-events: none; z-index: 1;
+}
+.traffic-column-option.drop-before::after { top: 0; }
+.traffic-column-option.drop-after::after { bottom: 0; }
+.traffic-column-grip {
+  display: grid; place-items: center; align-self: stretch;
+  color: var(--muted); cursor: grab; user-select: none;
+}
+.traffic-column-grip > svg { pointer-events: none; }
+.traffic-column-grip:active { cursor: grabbing; }
+.traffic-column-check { display: flex; align-items: center; gap: 8px; min-width: 0; padding-block: 6px; cursor: pointer; }
+.traffic-column-check input { flex: 0 0 auto; width: 15px; height: 15px; margin: 0; accent-color: var(--accent); }
+.traffic-column-check:has(input:disabled) { cursor: not-allowed; }
+.traffic-column-moves { display: flex; align-items: center; gap: 2px; }
+.traffic-column-move.mini-btn { width: 28px; height: 28px; padding: 0; }
+.traffic-columns-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 10px; }
+
 /* ----------------------------------------------------------------
    38. API 日志请求表 (magpie 式密集表格)
    ---------------------------------------------------------------- */
-.tlog-scroll { overflow-x: auto; }
-/* 列宽按"1250px 可视区不横向滚动"倒推：列一多，整张表就要左右拖，
-   比少几列难用得多。「链路」列只在父子网关场景下才有内容，所以给窄档
-   （84px）：「直连」两个字放得下，←…abcdef 这种六位缩写也放得下。 */
-.tlog { min-width: 1360px; }
+.tlog-scroll { min-width: 0; overflow-x: auto; }
+/* 保留窄列的原始宽度，但不再用全列最小宽度撑开精简后的表格。
+   表头与每行继承同一套网格；滚动下限同时计入可见列宽、间隙和左右留白。 */
+.tlog {
+  --tlog-gap: 8px;
+  --tlog-pad-x: 10px;
+  min-width: calc(var(--tlog-track-width) + var(--tlog-gap-count) * var(--tlog-gap) + 2 * var(--tlog-pad-x));
+}
 .tlog-grid {
-  display: grid; gap: 0 8px; align-items: center;
-  grid-template-columns:
-    66px
-    minmax(88px, 1fr)
-    minmax(132px, 1.15fr)
-    minmax(112px, 1fr)
-    78px
-    minmax(172px, 1.4fr)
-    84px
-    98px
-    66px 66px 76px 76px
-    76px
-    98px
-    72px
-    56px;
+  display: grid; column-gap: var(--tlog-gap); align-items: center;
+  grid-template-columns: var(--tlog-columns);
 }
 .tlog-head {
-  padding: 6px 10px 7px;
+  padding: 6px var(--tlog-pad-x) 7px;
+  white-space: nowrap;
   color: var(--subtle); font-size: var(--fs-sm); font-weight: 600; letter-spacing: 0.02em;
   border-bottom: 1px solid var(--border);
 }
 .tlog-head .num { text-align: right; }
 .tlog-row {
-  padding: 5px 10px; min-height: 30px; cursor: pointer;
+  padding: 5px var(--tlog-pad-x); min-height: 30px; cursor: pointer;
   border-bottom: 1px solid var(--border);
   transition: background 0.12s ease;
 }

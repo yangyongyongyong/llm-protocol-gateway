@@ -73,6 +73,24 @@ func TestApplyCodexDefaultsToDefault1M(t *testing.T) {
 	}
 }
 
+// TestApplyCodexDefaultsToFirstIndexedRow 验证序号绑定默认选第一行，与配置预览一致。
+func TestApplyCodexDefaultsToFirstIndexedRow(t *testing.T) {
+	home := withHome(t)
+	e := codexEndpoint()
+	e.Model = ""
+	e.ScheduleMode = "provider_index"
+	if _, err := ApplyCodex(e); err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct{ Model string }
+	if _, err := toml.DecodeFile(filepath.Join(home, ".codex", "config.toml"), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if parsed.Model != "p1[1m]" {
+		t.Fatalf("序号绑定默认模型 = %q, want p1[1m]", parsed.Model)
+	}
+}
+
 // 顶层键必须排在所有 [table] 之前，否则 TOML 会把 model_provider 读成上一个
 // 表的字段。用户文件里本来就有 [features] 这类表时这一点才会暴露。
 func TestApplyCodexPutsTopLevelKeysBeforeUserTables(t *testing.T) {
@@ -555,8 +573,8 @@ model = "keep-me"
 }
 
 // 切调度模式（例如切到 provider_index）或增减备选行时，config.toml 里的
-// model = "default[1m]" 和 model_catalog_json 路径往往一字未变；再次一键写入
-// 必须仍把新版模型目录（含 p1/p2/p3[1m]）写进磁盘，不能因为 config.toml 未变就跳过。
+// 默认模型和 model_catalog_json 路径往往一字未变；再次一键写入
+// 必须仍把新版模型目录（含 1M/4M 两组）写进磁盘，不能因为 config.toml 未变就跳过。
 func TestApplyCodexUpdatesModelCatalogWhenConfigUnchanged(t *testing.T) {
 	home := withHome(t)
 	e := codexEndpoint()
@@ -571,7 +589,7 @@ func TestApplyCodexUpdatesModelCatalogWhenConfigUnchanged(t *testing.T) {
 		t.Fatalf("first run status unexpected: %+v", first)
 	}
 
-	e.ModelCatalog = `{"models":[{"slug":"default"},{"slug":"default[1m]"},{"slug":"p1"},{"slug":"p1[1m]"},{"slug":"p2"},{"slug":"p2[1m]"},{"slug":"p3"},{"slug":"p3[1m]"}]}`
+	e.ModelCatalog = `{"models":[{"slug":"default"},{"slug":"default[1m]"},{"slug":"p1[1m]"},{"slug":"p6[1m]"},{"slug":"p1[4m]"},{"slug":"p6[4m]"}]}`
 	second, err := ApplyCodex(e)
 	if err != nil {
 		t.Fatalf("second ApplyCodex: %v", err)
@@ -586,7 +604,7 @@ func TestApplyCodexUpdatesModelCatalogWhenConfigUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, slug := range []string{`"p1"`, `"p1[1m]"`, `"p2"`, `"p2[1m]"`, `"p3[1m]"`} {
+	for _, slug := range []string{`"p1[1m]"`, `"p6[1m]"`, `"p1[4m]"`, `"p6[4m]"`} {
 		if !strings.Contains(string(raw), slug) {
 			t.Fatalf("更新后的模型目录缺少 %s:\n%s", slug, raw)
 		}

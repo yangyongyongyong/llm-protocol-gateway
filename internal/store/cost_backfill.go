@@ -67,7 +67,8 @@ func (s *Store) BackfillUnpricedCosts(from, to time.Time, resolve func(UnpricedR
 
 	// 用 ±1 秒宽松边界先做索引筛选，再在 Go 侧按精确时间点 [from, to) 过滤，
 	// 避免 RFC3339Nano 整秒结尾 'Z' 与带毫秒 '.' 在 ASCII 字典序上的边界偏差。
-	where := []string{"priced = 0"}
+	// 未收到用量的记录占位为 0，不是免费请求；不参与价格回填。
+	where := []string{"priced = 0", `COALESCE(json_extract(analysis_json, '$.usageUnknown'), 0) = 0`}
 	args := make([]any, 0, 2)
 	if !from.IsZero() {
 		where = append(where, "time >= ?")

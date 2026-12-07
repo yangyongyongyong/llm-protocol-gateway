@@ -54,7 +54,7 @@ export default {};
 execFileSync(process.execPath, [
   tsc,
   '--target', 'es2022', '--module', 'es2022', '--moduleResolution', 'bundler',
-  '--jsx', 'react-jsx', '--skipLibCheck', '--ignoreConfig', '--outDir', outDir, join(here, 'lib.tsx'), join(here, 'pollers.ts'), join(here, 'usage_poll.ts'), join(here, 'model_merge.ts')
+  '--jsx', 'react-jsx', '--skipLibCheck', '--ignoreConfig', '--outDir', outDir, join(here, 'lib.tsx'), join(here, 'pollers.ts'), join(here, 'usage_poll.ts'), join(here, 'model_merge.ts'), join(here, 'traffic_log_columns.ts'), join(here, 'components', 'terminal_auth.tsx')
 ], {cwd: webDir, stdio: 'inherit'});
 const lib = await import(pathToFileURL(join(outDir, 'lib.js')).href);
 // 编译产物里的 import './lib' 没有扩展名，ESM 解析不了：把它补成 './lib.js'。
@@ -62,6 +62,32 @@ writeFileSync(join(outDir, 'pollers.js'), readFileSync(join(outDir, 'pollers.js'
 const pollers = await import(pathToFileURL(join(outDir, 'pollers.js')).href);
 const usagePoll = await import(pathToFileURL(join(outDir, 'usage_poll.js')).href);
 const modelMerge = await import(pathToFileURL(join(outDir, 'model_merge.js')).href);
+const logColumns = await import(pathToFileURL(join(outDir, 'traffic_log_columns.js')).href);
+const {TerminalAuthGate} = await import(pathToFileURL(join(outDir, 'components', 'terminal_auth.js')).href);
+
+/** 收集真正渲染出来的密码表单输入，不把信任设备复选框算作账号输入。 */
+function consoleAuthFields(node) {
+  if (Array.isArray(node)) return node.flatMap(consoleAuthFields);
+  if (!node?.props) return [];
+  if (node.type === 'input' && node.props.type !== 'checkbox') return [node.props['aria-label']];
+  return consoleAuthFields(node.props.children);
+}
+
+test('公网未设内置 admin 也只渲染账号与密码；仅允许初始化的入口显示两次新密码', () => {
+  for (const [status, mode, labels] of [
+    [null, 'login', ['账号', '密码']],
+    [{configured: false}, 'login', ['账号', '密码']],
+    [{configured: true, canManagePasswords: false, canSetupAdminPassword: false}, 'login', ['账号', '密码']],
+    [{configured: false, canManagePasswords: false, canSetupAdminPassword: false}, 'login', ['账号', '密码']],
+    [{configured: false, canManagePasswords: true, canSetupAdminPassword: false}, 'login', ['账号', '密码']],
+    [{configured: false, canManagePasswords: true, canSetupAdminPassword: true}, 'setup', ['新密码', '确认密码']],
+  ]) {
+    const actualMode = lib.consoleAuthMode(status);
+    assert.equal(actualMode, mode);
+    const tree = TerminalAuthGate({authSetupMode: actualMode === 'setup', authUsername: '', authPassword: '', authPasswordConfirm: '', loginHint: '', trustDevice: false});
+    assert.deepEqual(consoleAuthFields(tree), labels);
+  }
+});
 
 test('新建 API 密钥默认调度模式为 provider_index', () => {
   assert.equal(lib.DEFAULT_NEW_API_KEY_SCHEDULE_MODE, 'provider_index');
@@ -94,6 +120,89 @@ test('isTrafficLogError: 成功响应里的 <nil> 和客户端 499 都不算错�
   assert.equal(lib.isTrafficLogCanceled({status: 499}), true);
   assert.equal(lib.isTrafficLogError({status: 499, errorDescription: 'context canceled'}), false);
   assert.equal(lib.statusTone(499), 'slate');
+});
+
+test('API 日志区分 HTTP 200 流失败、未知用量与真实零用量', () => {
+  const empty = {status: 200, inputTokens: 0, outputTokens: 0};
+  const failed = {...empty, errorDescription: 'upstream unavailable', analysis: {streamFailed: true, usageUnknown: true}};
+  assert.equal(lib.isTrafficLogSuccess(failed), false);
+  assert.equal(lib.isTrafficLogError(failed), true);
+  assert.equal(lib.explainTrafficLogStatus(failed).category, '流失败');
+  assert.equal(lib.explainTrafficLogStatus({...failed, status: 499}).category, lib.explainHttpStatus(499).category);
+  const diagnostic = JSON.parse(lib.formatTrafficLogJSON(failed));
+  assert.equal(diagnostic.status, 200);
+  assert.equal(diagnostic.streamFailed, true);
+  assert.deepEqual(diagnostic.tokens, {input: null, output: null, cache: null, cacheWrite: null});
+  assert.match(lib.formatTrafficLogDetail(failed), /in=未知 out=未知/);
+  assert.equal(lib.trafficLogTokens(empty).input, 0);
+  assert.equal(lib.isTrafficLogSuccess(empty), true);
+});
+
+test('API 日志：默认列顺序不变，隐藏与移动同步改变网格且允许重新显示', () => {
+  const defaults = logColumns.DEFAULT_TRAFFIC_LOG_COLUMN_LAYOUT;
+  const initial = logColumns.trafficLogColumnGrid(defaults);
+  assert.deepEqual(initial.ids, [
+    'time', 'key', 'requestedModel', 'effectiveModel', 'reasoning', 'provider', 'peer', 'protocol',
+    'input', 'output', 'cacheWrite', 'cacheRead', 'latency', 'speed', 'cost', 'status',
+  ]);
+  let layout = logColumns.setTrafficLogColumnVisible(defaults, 'key', false);
+  layout = logColumns.moveTrafficLogColumn(layout, 'status', 0);
+  const custom = logColumns.trafficLogColumnGrid(layout);
+  assert.deepEqual(custom.ids.slice(0, 3), ['status', 'time', 'requestedModel']);
+  assert.ok(!custom.ids.includes('key'));
+  assert.ok(custom.template.startsWith('56px 66px minmax(132px, 1.15fr)'));
+  assert.equal(custom.trackWidth, initial.trackWidth - 88);
+  assert.equal(custom.gapCount, initial.gapCount - 1);
+  assert.equal(logColumns.moveTrafficLogColumn(layout, 'status', -1), layout);
+  layout = logColumns.moveTrafficLogColumn(layout, 'key', 0);
+  assert.equal(logColumns.trafficLogColumnGrid(layout).ids[0], 'status');
+  assert.deepEqual(logColumns.trafficLogColumnGrid(logColumns.setTrafficLogColumnVisible(layout, 'key', true)).ids.slice(0, 3), ['key', 'status', 'time']);
+  assert.deepEqual(logColumns.trafficLogColumnGrid(defaults), initial);
+});
+
+test('API 日志：始终保留一列，无效偏好回退，新列补到旧布局末尾', () => {
+  const defaults = logColumns.DEFAULT_TRAFFIC_LOG_COLUMN_LAYOUT;
+  const one = defaults.map((entry) => ({...entry, visible: entry.id === 'time'}));
+  assert.equal(logColumns.setTrafficLogColumnVisible(one, 'time', false), one);
+  assert.deepEqual(logColumns.trafficLogColumnGrid(one), {ids: ['time'], template: '66px', trackWidth: 66, gapCount: 0});
+  for (const invalid of [null, {time: true}, defaults.map((entry) => ({...entry, visible: false}))]) {
+    assert.equal(logColumns.normalizeTrafficLogColumnLayout(invalid), defaults);
+  }
+  const legacy = [{id: 'status', visible: true}, {id: 'time', visible: false}];
+  const normalized = logColumns.normalizeTrafficLogColumnLayout([
+    ...legacy, {id: 'time', visible: true}, {id: 'retired', visible: true},
+    {id: '__proto__', visible: true}, {id: 'key', visible: 'false'}, null,
+  ]);
+  assert.deepEqual(normalized.slice(0, 4), [...legacy, {id: 'key', visible: true}, {id: 'requestedModel', visible: true}]);
+  assert.equal(normalized.length, defaults.length);
+});
+
+test('API 日志：列偏好按账号恢复，重置清除覆盖，存储故障不影响默认视图', (t) => {
+  const storage = new Map();
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: (key) => storage.get(key) ?? null,
+    setItem: (key, value) => storage.set(key, value),
+    removeItem: (key) => storage.delete(key),
+  } });
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'localStorage', previous);
+    else delete globalThis.localStorage;
+  });
+  const defaults = logColumns.DEFAULT_TRAFFIC_LOG_COLUMN_LAYOUT;
+  const custom = logColumns.setTrafficLogColumnVisible(logColumns.moveTrafficLogColumn(defaults, 'status', 0), 'protocol', false);
+  logColumns.writeTrafficLogColumnLayout('account-a', custom);
+  assert.deepEqual(logColumns.readTrafficLogColumnLayout('account-a'), custom);
+  assert.equal(logColumns.readTrafficLogColumnLayout('account-b'), defaults);
+  logColumns.writeTrafficLogColumnLayout('account-a', defaults);
+  assert.equal(storage.size, 0);
+  assert.equal(logColumns.readTrafficLogColumnLayout('account-a'), defaults);
+  logColumns.writeTrafficLogColumnLayout('account-a', custom);
+  storage.set([...storage.keys()][0], '{坏数据');
+  assert.equal(logColumns.readTrafficLogColumnLayout('account-a'), defaults);
+  Object.defineProperty(globalThis, 'localStorage', { get() { throw new Error('存储不可用'); } });
+  assert.equal(logColumns.readTrafficLogColumnLayout('account-a'), defaults);
+  assert.doesNotThrow(() => logColumns.writeTrafficLogColumnLayout('account-a', custom));
 });
 
 test('cloudflareAuthPollOutcome: 没授权且未超时继续等，超过时限收尾', () => {
@@ -875,41 +984,50 @@ test('Codex 模型目录：固定列出 default 与 default[1m]，普通 272K、
   assert.equal(bySlug['deepseek-v4.1-flash'].context_window, 128000);
 });
 
-test('Codex 模型目录：始终发布 p1..p6 两种上下文，不受调度模式影响', () => {
+test('Codex 模型目录：先列 1M 六行再列 4M 六行，序号绑定菜单仅显示这两组', () => {
   const key = {
     name: 'k', key: 'sk-gw-x', modelOverride: 'm1', scheduleMode: 'provider_index',
+    modelAliases: {p2: 'm1', 'P3[4M]': 'm1', 'p7[4m]': 'm1'},
     fallbackProviderIds: ['shared', 'shared', 'b', 'c', 'd', 'e'],
     fallbackModels: ['m2', 'm3', 'm4', 'm5', 'm6', 'm7'],
   };
   const provider = {id: 'shared', name: 'Shared', models: []};
   const catalog = JSON.parse(lib.buildApiKeyCodexModelCatalogJSON(key, provider));
-  const slugs = new Set(catalog.models.map((model) => model.slug));
-  for (let index = 1; index <= 6; index += 1) {
-    assert.ok(slugs.has(`p${index}`), `缺少 p${index}`);
-    assert.ok(slugs.has(`p${index}[1m]`), `缺少 p${index}[1m]`);
-  }
-  assert.ok(!slugs.has('p7'), '菜单上限按当前需求固定为 p1..p6');
-  const p3 = catalog.models.find((model) => model.slug === 'p3');
-  const p3m = catalog.models.find((model) => model.slug === 'p3[1m]');
-  assert.equal(p3.context_window, 272000);
-  assert.equal(p3m.context_window, 1000000);
+  const expected = ['p1[1m]', 'p2[1m]', 'p3[1m]', 'p4[1m]', 'p5[1m]', 'p6[1m]',
+    'p1[4m]', 'p2[4m]', 'p3[4m]', 'p4[4m]', 'p5[4m]', 'p6[4m]'];
+  const menu = catalog.models.filter((model) => model.visibility === 'list');
+  assert.deepEqual(menu.map((model) => model.slug), expected);
+  assert.deepEqual(menu.map((model) => model.display_name), expected);
+  menu.forEach((model, index) => {
+    const window = index < 6 ? 1_000_000 : 4_000_000;
+    assert.equal(model.priority, index);
+    assert.equal(model.context_window, window);
+    assert.equal(model.max_context_window, window);
+  });
+  assert.ok(!catalog.models.some((model) => /^p\d+$/.test(model.slug)), '旧裸行号不应写回新目录');
+  assert.equal(catalog.models.find((model) => model.slug === 'default[1m]').visibility, 'hide');
+  assert.equal(catalog.models.find((model) => model.slug === 'm1').visibility, 'hide');
 
   const normal = JSON.parse(lib.buildApiKeyCodexModelCatalogJSON({...key, scheduleMode: 'rotate'}, provider));
-  for (let index = 1; index <= 6; index += 1) {
-    assert.ok(normal.models.some((model) => model.slug === `p${index}`), `普通模式也应写入 p${index}`);
-    assert.ok(normal.models.some((model) => model.slug === `p${index}[1m]`), `普通模式也应写入 p${index}[1m]`);
-  }
+  assert.deepEqual(normal.models.filter((model) => /^p\d/.test(model.slug)).map((model) => model.slug), expected);
+  assert.equal(normal.models.find((model) => model.slug === 'default[1m]').visibility, 'list');
 
-  // 即使当前只有 1 或 2 行，仍固定发布完整的 p1..p6，不按链路行数截断。
+  // 即使当前只有 1 或 2 行，仍固定发布完整的 12 项，不按链路行数截断。
   const twoRows = JSON.parse(lib.buildApiKeyCodexModelCatalogJSON({
     name: 'k', key: 'sk-gw-x', modelOverride: 'm1', scheduleMode: 'provider_index',
     fallbackProviderIds: ['b'],
   }, provider));
-  const twoRowSlugs = new Set(twoRows.models.map((model) => model.slug));
-  for (let index = 1; index <= 6; index += 1) {
-    assert.ok(twoRowSlugs.has(`p${index}`), `两行链路也应发布 p${index}`);
-    assert.ok(twoRowSlugs.has(`p${index}[1m]`), `两行链路也应发布 p${index}[1m]`);
-  }
+  assert.deepEqual(twoRows.models.filter((model) => model.visibility === 'list').map((model) => model.slug), expected);
+});
+
+test('SubQ：模型目录保留真实 4,194,304 窗口，手动覆盖仍优先', () => {
+  const id = 'subq-savant-1.4-free';
+  const key = {name: 'k', key: 'sk-gw-x', modelOverride: id, scheduleMode: 'provider_index'};
+  assert.equal(lib.openCodeModelLimit(id).context, 4_194_304);
+  const extra = lib.buildApiKeyClientConfigExtras('codex', key)[0];
+  const {models} = JSON.parse(extra.content);
+  assert.equal(models.find((model) => model.slug === id).context_window, 4_194_304);
+  assert.equal(lib.openCodeModelLimit(id, {models: [{id, contextLength: 4_194_304, contextOverride: 4_000_000}]}).context, 4_000_000);
 });
 
 test('Codex 目录：gpt-* 没有声明窗口时按 272K，而不是只覆盖 gpt-5.x', () => {
@@ -936,6 +1054,9 @@ test('Codex 配置：model 固定写 default[1m]，换模型不用重写 config.
   assert.match(text, /^model = "default\[1m\]"$/m, 'model 必须固定为 default[1m]');
   assert.doesNotMatch(text, /some-real-model/, '不该把真实模型名写进客户端配置');
   assert.match(text, /requires_openai_auth = false/, '凭据走 bearer 时必须写 false');
+  const indexed = {...key, scheduleMode: 'provider_index'};
+  assert.equal(lib.codexDefaultModel(indexed), 'p1[1m]');
+  assert.match(lib.buildApiKeyCodexConfig(indexed, route, [], 'https://gw.example.com'), /^model = "p1\[1m\]"$/m);
 });
 
 test('Claude 配置：model 固定写 default[1m]，换模型不用重写 settings.json', () => {
@@ -1312,6 +1433,7 @@ test('Codex 一键修改脚本同步清理 config.toml 与 agents/*.toml 的子 
         execFileSync(pyBin, ['-c', matchIdx[1]], {env: {...process.env, HOME: tmpHome}});
         const gotAgents2 = readFileSync(join(codexDir, 'AGENTS.md'), 'utf8');
         assert.ok(gotAgents2.includes('schedule-mode: provider_index'), gotAgents2);
+        assert.ok(gotAgents2.includes('`p1[4m]`～`p6[4m]`'), gotAgents2);
         assert.ok(!gotAgents2.includes('模型继承注意（重要）：'), gotAgents2);
         assert.equal(gotAgents2.split('LPG-CODEX-AGENTS:BEGIN').length - 1, 1);
 

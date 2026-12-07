@@ -383,13 +383,13 @@ func (s *Store) QueryRequestLogs(query monitor.RequestLogQuery) (monitor.Request
 	}
 	switch strings.ToLower(strings.TrimSpace(query.Status)) {
 	case "2xx":
-		where = append(where, "status >= 200 AND status < 300")
+		where = append(where, `status >= 200 AND status < 300 AND COALESCE(json_extract(analysis_json, '$.streamFailed'), 0) = 0`)
 	case "499":
 		where = append(where, "status = 499")
 	case "4xx":
 		where = append(where, "status >= 400 AND status < 500 AND status <> 499")
 	case "5xx":
-		where = append(where, "status >= 500 AND status < 600")
+		where = append(where, `((status >= 500 AND status < 600) OR (status >= 200 AND status < 300 AND json_extract(analysis_json, '$.streamFailed') = 1))`)
 	}
 	if keyName := strings.TrimSpace(query.APIKeyName); keyName != "" {
 		where = append(where, "LOWER(api_key_name) LIKE ?")

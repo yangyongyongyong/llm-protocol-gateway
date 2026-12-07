@@ -507,7 +507,7 @@ export function ApiKeyDetailPanel({
                 </select>
                 <div className="hint-text">{
                   (keyItem.scheduleMode || '') === 'provider_index'
-                    ? 'Codex 选 p1/p2/... 时固定命中对应行；[1m] 只切换客户端上下文窗口。该绑定优先于会话粘性，请按行配置好固定模型。'
+                    ? 'Codex 选 pN[1m] 或 pN[4m] 都固定请求第 N 行。后缀只决定客户端的上下文预算，请按行绑定支持该窗口的模型。'
                     : '同一段对话仍然钉在它已建好缓存的账号上（会话粘性优先于调度模式）；被标记「异常」的候选永远排在最后，但不会被跳过。'
                 }</div>
               </div>

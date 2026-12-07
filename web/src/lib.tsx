@@ -55,6 +55,9 @@ export const CODEX_MODEL_CATALOG_DISPLAY = `~/${CODEX_MODEL_CATALOG_REL}`;
 /** Codex 对普通 gpt-* 模型的默认上下文窗口；[1m] 仍单独声明 1M。 */
 export const CODEX_STANDARD_CONTEXT_WINDOW = 272_000;
 
+/** 网关的 4M 入口给客户端留 400 万 token 名义窗口，真实模型的声明值独立。 */
+export const CODEX_CONTEXT_WINDOW_4M = 4_000_000;
+
 /**
  * 「一键写入本机」时模型目录的位置，相对主目录。
  *
@@ -231,6 +234,11 @@ export async function authRejectionMessage(response: Response, fallback: string)
   let text = '';
   try { text = await response.text(); } catch { /* 读不到体就走兜底 */ }
   return errorMessageFromBody(text, `${fallback}（HTTP ${response.status}）`);
+}
+
+/** 未设内置 admin 不等于可首设；只有服务端明确授权才切换到初始化表单。 */
+export function consoleAuthMode(auth: Pick<AdminAuthStatus, 'configured' | 'canManagePasswords' | 'canSetupAdminPassword'> | null): 'setup' | 'login' {
+  return auth?.configured === false && auth.canManagePasswords === true && auth.canSetupAdminPassword === true ? 'setup' : 'login';
 }
 
 /** 对话测试的结论（RouteTestResult 的最小形状，见 types.ts）。 */
@@ -720,6 +728,16 @@ export function isTrafficLogCanceled(log: Pick<LogEntry, 'status'>) {
   return log.status === 499;
 }
 
+/** HTTP 状态保留在线路上的原值，另外判断流是否失败。 */
+export function isTrafficLogStreamFailed(log: LogEntry) {
+  return log.status >= 200 && log.status < 300 && log.analysis?.streamFailed === true;
+}
+
+/** 请求成功不仅要求 HTTP 2xx，也不能有已识别的响应内错误。 */
+export function isTrafficLogSuccess(log: LogEntry) {
+  return log.status >= 200 && log.status < 300 && !isTrafficLogError(log);
+}
+
 export function isTrafficLogError(log: LogEntry) {
   // 客户端主动取消单独显示为「已取消」，不参与红色错误态；否则用户点一次
   // Stop、切换会话或客户端超时，都会在日志和用量页制造假故障。
@@ -727,7 +745,13 @@ export function isTrafficLogError(log: LogEntry) {
   // 历史数据里可能有成功响应被写成字符串 "<nil>"（Responses 的 error:null），
   // 那不是错误；保留这个判断，避免旧日志一直显示成红色。
   const description = log.errorDescription?.trim() || '';
-  return log.status >= 400 || (description !== '' && description !== '<nil>');
+  return log.status >= 400 || isTrafficLogStreamFailed(log) || (description !== '' && description !== '<nil>');
+}
+
+/** 未获得用量返回 null；明确上报的零保留原值。 */
+export function trafficLogTokens(log: LogEntry) {
+  if (log.analysis?.usageUnknown) return {input: null, output: null, cache: null, cacheWrite: null};
+  return {input: log.inputTokens, output: log.outputTokens, cache: log.cacheTokens ?? 0, cacheWrite: log.cacheWriteTokens ?? 0};
 }
 
 /**
@@ -970,6 +994,21 @@ export function explainHttpStatus(status: number): { title: string; category: st
   };
 }
 
+/** 诊断视图先展示已识别的流内错误，不能仅凭 HTTP 2xx 宣告链路健康。 */
+export function explainTrafficLogStatus(log: LogEntry): ReturnType<typeof explainHttpStatus> {
+  if (log.status >= 200 && log.status < 300 && isTrafficLogError(log)) {
+    const streamFailed = isTrafficLogStreamFailed(log);
+    return {
+      title: streamFailed ? '流式响应失败' : '响应包含错误',
+      category: streamFailed ? '流失败' : '响应异常',
+      description: streamFailed ? 'HTTP 响应已经开始，但回复流以错误结束。' : 'HTTP 请求已受理，但响应正文包含错误。',
+      hint: '请查看上游错误摘要；HTTP 2xx 不代表本次生成成功。',
+      tone: 'red',
+    };
+  }
+  return explainHttpStatus(log.status);
+}
+
 export function buildCurlCommand(log: LogEntry, host = window.location.origin): string {
   const url = `${host}${log.path}`;
   const headers: string[] = [
@@ -1125,21 +1164,19 @@ export function formatTrafficLogJSON(log: LogEntry, providers: Provider[] = []):
       postMs: log.postMs,
       flags: log.timingFlags,
     },
-    tokens: {
-      input: log.inputTokens,
-      output: log.outputTokens,
-      cache: log.cacheTokens,
-    },
+    tokens: trafficLogTokens(log),
+    streamFailed: isTrafficLogStreamFailed(log) || undefined,
     error: log.errorDescription || undefined,
   };
   return JSON.stringify(data, null, 2);
 }
 
 export function formatTrafficLogDetail(log: LogEntry, providers: Provider[] = []) {
+  const tokens = trafficLogTokens(log);
   const lines = [
     '=== Traffic Request Log Detail ===',
     `time: ${new Date(log.time).toLocaleString()}`,
-    `status: HTTP ${log.status}`,
+    `status: HTTP ${log.status}${isTrafficLogStreamFailed(log) ? ' · 流失败' : ''}`,
     `apiKey: ${trafficLogKeyLabel(log)}${log.apiKeyId ? ` (ID: ${log.apiKeyId})` : ''}`,
     `user: ${log.userName || '-'}`,
     `route: ${log.routeId}`,
@@ -1154,7 +1191,7 @@ export function formatTrafficLogDetail(log: LogEntry, providers: Provider[] = []
     `ttft: ${log.ttftMs != null ? `${log.ttftMs}ms` : '-'}`,
     `timing: prep=${log.prepMs ?? 0}ms preUpstream=${log.preUpstreamMs ?? 0}ms upstreamTtfb=${log.upstreamTtfbMs ?? 0}ms overhead=${log.gatewayOverheadMs ?? 0}ms convertOut=${log.convertOutMs ?? 0}ms post=${log.postMs ?? 0}ms`,
     `timingFlags: ${log.timingFlags || '-'}`,
-    `tokens: in=${log.inputTokens} out=${log.outputTokens}${log.cacheTokens ? ` cache=${log.cacheTokens}` : ''}`,
+    `tokens: in=${tokens.input ?? '未知'} out=${tokens.output ?? '未知'}${tokens.cache ? ` cache=${tokens.cache}` : ''}`,
   ];
   // 父子网关链路：没有对端就不写这行，普通日志的简报保持原样。
   if (log.ingress || log.egress) {
@@ -2868,7 +2905,8 @@ export function openCodeModelLimit(modelID: string, provider?: Provider, aliases
   // contextLength，于是「给一个其实有 1M 的中转模型手填窗口」对 Codex/OpenCode
   // 完全不起作用：后端 /v1/models 已经按 override 报数，客户端拿到的还是旧值。
   // 两者都没有时按 1M 兜底（与 Claude 的 [1m] 一致，避免回落到 128k 过早压缩）。
-  const fallbackContext = /(^|\/)gpt-/i.test(target) ? CODEX_STANDARD_CONTEXT_WINDOW : 1_000_000;
+  const fallbackContext = /^subq-savant-1\.4-free$/i.test(target) ? 4_194_304
+    : /(^|\/)gpt-/i.test(target) ? CODEX_STANDARD_CONTEXT_WINDOW : 1_000_000;
   const context = (listed ? declaredModelWindow(listed) : 0) || fallbackContext;
   const output = context >= 1_000_000
     ? 128000
@@ -2911,18 +2949,8 @@ export function buildApiKeyCodexModelCatalogJSON(key: APIKey, provider?: Provide
             : 'Extra high reasoning depth for complex problems',
   }));
   const defaultEffort = resolveCodexReasoningEffort(key);
+  const providerIndex = key.scheduleMode === 'provider_index';
   const providerIndexEntries = codexProviderIndexReservedAliases();
-  const reservedAliasCount = CODEX_RESERVED_ALIASES.length + providerIndexEntries.length;
-
-  const models = [...slugs].map((slug, index) => codexCatalogEntry({
-    slug,
-    displayName: slug,
-    description: `${slug} (via LLM Protocol Gateway)`,
-    context: openCodeModelLimit(slug, provider, aliases).context,
-    effort: defaultEffort,
-    reasoningLevels,
-    priority: reservedAliasCount + index,
-  }));
   // 两个固定别名，和 Claude 侧同一套做法：客户端只认 default / default[1m]，
   // 真正用哪个模型由网关按这把 Key 的配置解析（ModelOverride → 默认模型）。
   // 于是换模型、换 provider 全在平台上改，Codex 的配置一个字都不用动，也就不
@@ -2930,9 +2958,25 @@ export function buildApiKeyCodexModelCatalogJSON(key: APIKey, provider?: Provide
   //
   // 两者的差别只在窗口：default 报普通窗口，default[1m] 报 1M。Codex 按
   // context_window 决定什么时候压缩上下文，所以「要 1M 就用 default[1m]」在
-  // 客户端侧就是一次模型切换。优先级排在最前，客户端菜单里一眼就能选到。
-  const reservedEntries = [...CODEX_RESERVED_ALIASES, ...providerIndexEntries];
-  const reserved = reservedEntries.map((entry, index) => codexCatalogEntry({
+  // 客户端侧就是一次模型切换。序号绑定时保留元数据给旧会话和后台记忆使用，
+  // 但菜单只显示两个窗口的行号，默认模型也直接选第一行。
+  const defaults = CODEX_RESERVED_ALIASES.map((entry) => ({...entry, visible: !providerIndex}));
+  const rows = providerIndexEntries.map((entry) => ({...entry, visible: true}));
+  const entries = providerIndex ? [...rows, ...defaults] : [...defaults, ...rows];
+  const seen = new Set(entries.map((entry) => entry.slug.toLowerCase()));
+  for (const slug of slugs) {
+    const normalized = slug.toLowerCase();
+    if (seen.has(normalized) || /^p\d+(?:\[(?:1|2|4)m\])?$/.test(normalized)) continue;
+    seen.add(normalized);
+    entries.push({
+      slug,
+      label: slug,
+      description: `${slug} (via LLM Protocol Gateway)`,
+      window: openCodeModelLimit(slug, provider, aliases).context,
+      visible: !providerIndex,
+    });
+  }
+  const models = entries.map((entry, index) => codexCatalogEntry({
     slug: entry.slug,
     displayName: entry.label,
     description: entry.description,
@@ -2940,14 +2984,15 @@ export function buildApiKeyCodexModelCatalogJSON(key: APIKey, provider?: Provide
     effort: defaultEffort,
     reasoningLevels,
     priority: index,
+    visible: entry.visible,
   }));
-  return `${JSON.stringify({ models: [...reserved, ...models] }, null, 2)}\n`;
+  return `${JSON.stringify({ models }, null, 2)}\n`;
 }
 
 /**
  * Codex 侧的两个固定模型别名。
  *
- * 与 Claude 的 default / default[1m] 同构：客户端只认这两个名字，网关按 Key 的
+ * 与 Claude 的 default / default[1m] 同构：默认入口使用这两个名字，网关按 Key 的
  * 配置解析成真实模型。窗口写死在目录里，因为 Codex 是按 context_window 决定
  * 何时压缩上下文的——「1M」这件事必须由客户端自己看见。
  */
@@ -2960,19 +3005,16 @@ export const CODEX_RESERVED_ALIASES: ReadonlyArray<{slug: string; window: number
 export const PROVIDER_INDEX_MODEL_LIMIT = 6;
 
 /**
- * 给 Codex 的 p1/p1[1m]… 菜单。无论 Key 当前调度模式是什么都固定发布：
- * 一键写入配置必须能在客户端直接选到全部六个行号，不能因为旧 Key 仍是
- * order/rotate 就少写 pN，导致菜单与实际链路不一致。
+ * 为 Codex 按窗口分组发布六个行号；先选 1M 的行，再选 4M 的行，避免交错。
+ * 保持旧目录固定发布六行的约定，不因当前链路短或 Key 切换调度模式而截断。
  */
 export function codexProviderIndexReservedAliases(): Array<{slug: string; window: number; label: string; description: string}> {
   const out: Array<{slug: string; window: number; label: string; description: string}> = [];
-  // 固定发布 p1..p6（含 [1m]），不按当前备选行数截断：增删链路行时客户端目录保持稳定。
-  for (let index = 1; index <= PROVIDER_INDEX_MODEL_LIMIT; index += 1) {
-    const base = `p${index}`;
-    out.push(
-      {slug: base, window: CODEX_STANDARD_CONTEXT_WINDOW, label: `${base} · row ${index}`, description: `Provider row ${index} (272K context)`},
-      {slug: `${base}[1m]`, window: 1_000_000, label: `${base}[1m] · row ${index}`, description: `Provider row ${index} (1M context)`},
-    );
+  for (const [tag, window] of [['1m', 1_000_000], ['4m', CODEX_CONTEXT_WINDOW_4M]] as const) {
+    for (let index = 1; index <= PROVIDER_INDEX_MODEL_LIMIT; index += 1) {
+      const slug = `p${index}[${tag}]`;
+      out.push({slug, window, label: slug, description: `Provider row ${index} (${tag.toUpperCase()} context)`});
+    }
   }
   return out;
 }
@@ -2986,6 +3028,7 @@ function codexCatalogEntry(input: {
   effort: string;
   reasoningLevels: Array<{ effort: string; description: string }>;
   priority: number;
+  visible: boolean;
 }) {
   return {
     slug: input.slug,
@@ -2996,7 +3039,7 @@ function codexCatalogEntry(input: {
     context_window: input.context,
     max_context_window: input.context,
     shell_type: 'shell_command',
-    visibility: 'list',
+    visibility: input.visible ? 'list' : 'hide',
     supported_in_api: true,
     priority: input.priority,
     availability_nux: null,
@@ -3013,13 +3056,17 @@ function codexCatalogEntry(input: {
   };
 }
 
+/** 按 Key 调度模式选 Codex 默认入口；序号绑定的第一行与 default[1m] 路由等价。 */
+export function codexDefaultModel(key: APIKey): string {
+  return key.scheduleMode === 'provider_index' ? 'p1[1m]' : 'default[1m]';
+}
+
+/** 生成 Codex 配置预览，实际模型仍按网关的 Key 与 Provider 配置解析。 */
 export function buildApiKeyCodexConfig(key: APIKey, route: Route | undefined, endpoints: OutputEndpoint[], publicBase: string, provider?: Provider, keepOfficialLogin?: boolean) {
   const providerID = sanitizeClientConfigID(key.name);
-  // 模型名固定写 "default[1m]"：真正用哪个模型由网关按这把 Key 的配置解析
-  // （别名 → 固定模型 → provider 默认模型），同时让 Codex 按 1M 窗口计算
-  // 上下文。这样换模型、换 provider 都在平台上完成，Codex 的 config.toml
-  // 不用反复重写，也不会因为客户端记着一个早就换掉的真名而发请求出去。
-  const model = 'default[1m]';
+  // 默认按 1M 窗口计算：序号绑定用 p1[1m]，其它调度用 default[1m]。真实模型仍由
+  // 网关解析，换模型或 Provider 不用因为真名过期而重写 config.toml。
+  const model = codexDefaultModel(key);
   const effort = resolveCodexReasoningEffort(key);
   const baseURL = `${apiKeyGatewayRoot(endpoints, publicBase)}/openai/v1`;
   const warning = !route || route.outputProtocol !== 'openai_responses'
@@ -3759,7 +3806,7 @@ export function buildApiKeyCodexConfigPatchScript(
     'def _build_agents_block(mode: str) -> str:',
     '    mc, ml = _agents_mode_meta(mode)',
     '    if mc == "provider_index":',
-    '        detail = f"- 当前 API Key 调度模式为「{ml}」：显式传 \"default\" 会固定落到第 1 行（`p1`）而不是主对话模型；仅在用户明确要求跨行指定模型时，从可用模型目录选择 `p1`～`p6` / `pN[1m]` 或具体模型名。"',
+    '        detail = f"- 当前 API Key 调度模式为「{ml}」：显式传 \"default\" 会固定落到第 1 行（`p1[1m]`）而不是主对话模型；仅在用户明确要求跨行指定模型时，从目录选择 `p1[1m]`～`p6[1m]`、`p1[4m]`～`p6[4m]` 或具体模型名。"',
     '    else:',
     '        detail = f"- 当前 API Key 调度模式为「{ml}」：省略 `model` 会自动继承父对话所选模型；显式传 \"default\" 会退回默认模型配置，仅在用户明确要求子 agent 使用其他模型时从可用模型目录选择。"',
     '    return "\n".join([AGENTS_BEGIN, f"<!-- lpg-codex-agents-version: 1; schedule-mode: {mc} -->", "## 子 agent 模型继承与路由约定（由 LLM Protocol Gateway 自动维护）", "- 调用 `spawn_agent` 派发子 agent 时，除非用户明确指定切换其他模型，否则**禁止填写 `model` 参数（尤其不要填 \"default\"）**，必须省略 `model` 字段以继承主对话当前使用的模型。", detail, AGENTS_END]) + "\n"',

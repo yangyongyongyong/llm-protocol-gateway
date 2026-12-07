@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"net/http"
 	"sort"
 	"strings"
 	"sync"
@@ -34,7 +35,7 @@ type RequestLog struct {
 	CacheTokens      int64  `json:"cacheTokens"`                // cache-read/hit portion only
 	CacheWriteTokens int64  `json:"cacheWriteTokens,omitempty"` // cache-creation portion, billed inside input
 	// CostMicros is what the gateway's own price table says this request cost,
-	// in micro US dollars. Priced says whether a price row existed: an
+	// in micro US dollars. Priced says whether both usage and a price row were available: an
 	// unpriced request is 未计价 in the console, never a $0.00 that looks like a
 	// free model. Costs are computed at request time so a later price edit does
 	// not rewrite what a past request cost.
@@ -80,6 +81,14 @@ type RequestLog struct {
 	RequestBody      string          `json:"requestBody,omitempty"`
 	ResponseBody     string          `json:"responseBody,omitempty"`
 	Analysis         RequestAnalysis `json:"analysis"`
+}
+
+// UsageStatus 给用量与健康统计的状态分桶；单条日志仍保留实际发出的 HTTP 状态。
+func (l RequestLog) UsageStatus() int {
+	if l.Analysis.StreamFailed && l.Status >= 200 && l.Status < 300 {
+		return http.StatusBadGateway
+	}
+	return l.Status
 }
 
 const (
@@ -521,7 +530,7 @@ func (s *Store) Query(query RequestLogQuery) RequestLogPage {
 		if !query.To.IsZero() && !item.Time.Before(query.To) {
 			continue
 		}
-		if !statusClassMatches(query.Status, item.Status) {
+		if !statusClassMatches(query.Status, item.UsageStatus()) {
 			continue
 		}
 		if keyNameFilter != "" && !strings.Contains(strings.ToLower(item.APIKeyName), keyNameFilter) {
@@ -1321,12 +1330,13 @@ func AggregateStatus(logs []RequestLog, from, to time.Time) []StatusBucketStats 
 		if (!from.IsZero() && log.Time.Before(from)) || (!to.IsZero() && !log.Time.Before(to)) {
 			continue
 		}
+		status := log.UsageStatus()
 		switch {
-		case log.Status >= 200 && log.Status < 300:
+		case status >= 200 && status < 300:
 			buckets["2xx"]++
-		case log.Status >= 400 && log.Status < 500:
+		case status >= 400 && status < 500:
 			buckets["4xx"]++
-		case log.Status >= 500 && log.Status < 600:
+		case status >= 500 && status < 600:
 			buckets["5xx"]++
 		default:
 			buckets["other"]++

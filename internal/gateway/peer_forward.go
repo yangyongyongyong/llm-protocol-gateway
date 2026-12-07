@@ -270,7 +270,7 @@ func (s *Server) forwardPeerRequest(w http.ResponseWriter, r *http.Request, acco
 		logModel := finalizeRequestLogModel(model, model, overrideModel)
 		w.Header().Set(peerModelOverriddenHeader, "1")
 		if protocol == "" || providerSupportsProtocolForModel(provider, protocol, overrideModel) {
-			decision := peerDecisionFor(provider, protocol)
+			decision := peerDecisionFor(provider, protocol, overrideModel)
 			s.servePeerProtocolWithLogModel(w, r, account, decision, overrideModel, logModel, payload)
 			return
 		}
@@ -281,6 +281,7 @@ func (s *Server) forwardPeerRequest(w http.ResponseWriter, r *http.Request, acco
 			Action:          "convert",
 			ConversionLabel: fmt.Sprintf("%s -> %s", protocol.DisplayName(), provider.Protocol.DisplayName()),
 		}
+		decision = routeDecisionForModel(decision, provider, protocol, overrideModel)
 		s.servePeerConverted(w, r, account, provider, decision, overrideModel, logModel, reqMap, protocol, payload)
 		return
 	}
@@ -335,15 +336,21 @@ func (s *Server) selectPeerProvider(allowed map[string]bool, requestedProviderID
 		if !allowed[provider.ID] || provider.Disabled || provider.Deleted {
 			return false
 		}
-		if protocol != "" && !providerSupportsProtocol(provider, protocol) {
-			return false
+		if protocol != "" {
+			if required := openCodeGoModelProtocol(provider, model); required != "" {
+				if protocol != required {
+					return false
+				}
+			} else if !providerSupportsProtocol(provider, protocol) {
+				return false
+			}
 		}
 		return s.providerServesModel(provider, model)
 	}
 	if requestedProviderID != "" {
 		for _, provider := range state.Providers {
 			if provider.ID == requestedProviderID && servable(provider) {
-				return peerDecisionFor(provider, protocol), true
+				return peerDecisionFor(provider, protocol, model), true
 			}
 		}
 	}
@@ -351,7 +358,7 @@ func (s *Server) selectPeerProvider(allowed map[string]bool, requestedProviderID
 	// 决定，比随机挑更可预测。
 	for _, provider := range state.Providers {
 		if servable(provider) {
-			return peerDecisionFor(provider, protocol), true
+			return peerDecisionFor(provider, protocol, model), true
 		}
 	}
 	return domain.RouteDecision{}, false
@@ -363,9 +370,11 @@ func (s *Server) selectPeerProvider(allowed map[string]bool, requestedProviderID
 // servePeerProtocol 直接交给 provider 的端点，不做协议转换（转换需要
 // 目的协议的转换器与回包整形，而"父网关看到的就是子网关看到的那份报文"正是
 // 这条链路最容易解释的性质）。
-func peerDecisionFor(provider domain.Provider, protocol domain.Protocol) domain.RouteDecision {
+func peerDecisionFor(provider domain.Provider, protocol domain.Protocol, model string) domain.RouteDecision {
 	effective := provider.Protocol
-	if protocol != "" && providerSupportsProtocol(provider, protocol) {
+	if required := openCodeGoModelProtocol(provider, model); required != "" {
+		effective = required
+	} else if protocol != "" && providerSupportsProtocol(provider, protocol) {
 		effective = protocol
 	}
 	return domain.RouteDecision{

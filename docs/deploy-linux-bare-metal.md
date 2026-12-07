@@ -285,10 +285,10 @@ sudo firewall-cmd --permanent --add-port=18093/tcp && sudo firewall-cmd --reload
 
 ## 9. 首次登录与配置
 
-1. 浏览器打开 `http://<服务器IP>:18093/`，会自动跳转 `/login`。
-2. 首次访问显示「设置管理密码」表单（至少 8 位），提交即完成注册并直接进入控制台
-   （对应 `POST /__auth/setup`，该接口只在未设置密码时可用）。
-3. 若服务器上不方便开浏览器，也可在服务器本机（SSH 里）用 curl 设置：
+1. 公网 `/login` 只显示账号与密码；独立账号按自己的密码登录，不需要先初始化内置 `admin`。
+2. 未设密且无现有配置的实例可从局域网直连首设密码（至少 8 位）。已在用的实例必须通过本机入口
+   补设内置密码；公网即使已登录，也不能设置、修改、重置密码或创建带初始密码的控制台账号。
+3. 服务器没桌面时，通过 SSH 在服务端本机（容器部署请在相同网络命名空间）用 curl 首设：
 
    ```bash
    curl -s -X POST http://127.0.0.1:18093/__auth/setup \
@@ -521,7 +521,7 @@ sudo systemctl start llm-protocol-gateway
 | 启动失败，日志 `cannot bind gateway listen address` | 端口被占用（常见于另有一个手动实例）。`ss -ltnp \| grep 18093` 找到并停掉旧进程 |
 | 打开 `IP:18093` 404 或空白页 | `web/dist` 未构建或路径不对。确认 `GATEWAY_WEB_DIST` 目录里有 `index.html`，没有则回到第 4.1 节构建 |
 | 本机能访问，远程访问不了 | 防火墙/安全组没放行；确认监听在 `0.0.0.0`：`ss -ltnp \| grep 18093` 应显示 `0.0.0.0:18093`（只显示 `127.0.0.1:18093` 说明配了 `GATEWAY_ADDR=127.0.0.1:...`） |
-| 一直跳 `/login`，无法设置密码 | 说明密码已设置过（`/__auth/setup` 只在未配置时可用，重复调用返回 409）。直接登录即可；忘记密码用下面的恢复命令 |
+| 公网只显示登录，不能设置密码 | 这是预期行为。用已有账号登录；若需要使用尚未配置的内置 `admin`，在服务端本机执行首设。已配置后重复调用 `/__auth/setup` 返回 409；忘记密码用下面的恢复命令 |
 | 忘记管理密码 | 在服务器本机（SSH）执行，loopback 请求免当前密码校验：<br>`curl -s -X POST http://127.0.0.1:18093/__auth/password -H 'Content-Type: application/json' -d '{"newPassword":"新密码至少8位"}'` |
 | 调用上游全部 TLS 失败 | 缺 `ca-certificates`（第 1 节）；或出站 443 被安全组/公司网关拦；检查是否意外设置了 `HTTP_PROXY`/`HTTPS_PROXY` |
 | UI 上切换「局域网暴露」无效果 | 因为 systemd 里固定了 `GATEWAY_ADDR`，属于预期行为，改绑定地址请编辑 unit 后重启 |

@@ -3,6 +3,7 @@ package gateway
 import (
 	"container/list"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -161,7 +162,7 @@ func applyOpenCodeZenHeaders(request *http.Request, provider domain.Provider, bo
 }
 
 // isOpenCodeGoProvider reports whether this provider points at OpenCode Go's
-// paid deployment (…/zen/go/…).
+// paid deployment (…/zen/go/… or …/inference/go/…).
 //
 // Go serves Claude on the same root as OpenAI (`/v1/messages`), unlike the
 // `/anthropic` sibling layout most relays use. That endpoint also authenticates
@@ -180,21 +181,40 @@ func isOpenCodeGoProvider(provider domain.Provider) bool {
 		return false
 	}
 	path := strings.TrimRight(strings.ToLower(parsed.Path), "/")
-	return path == "/zen/go" || strings.HasPrefix(path, "/zen/go/")
+	return path == "/zen/go" || strings.HasPrefix(path, "/zen/go/") ||
+		path == "/inference/go" || strings.HasPrefix(path, "/inference/go/")
 }
 
-// applyOpenCodeGoClaudeHeaders dresses a Claude-protocol request for OpenCode Go:
-// the endpoint wants the key in `x-api-key` and a stable `x-opencode-session`,
-// otherwise it answers 401 or "MissingSessionID" even though the route exists.
+const (
+	openCodeGoSubQSavantID      = "subq-savant-1.4-free"
+	openCodeGoSubQSavantContext = 4_194_304
+	openCodeGoResponsesURL      = "https://opencode.ai/inference/go/openai/v1/responses"
+)
+
+// isOpenCodeGoSubQSavantModel 识别 Go 目录中声明 4,194,304 token 的 SubQ 型号。
+func isOpenCodeGoSubQSavantModel(model string) bool {
+	return strings.EqualFold(strings.TrimSpace(model), openCodeGoSubQSavantID)
+}
+
+// openCodeGoModelProtocol 返回指定模型实际要求的协议，不改变 Provider 的全局配置。
+// SubQ 的目录只声明原生 Responses；误发 Chat、Claude 或 Zen 免费入口都不是同一条线路。
+func openCodeGoModelProtocol(provider domain.Provider, model string) domain.Protocol {
+	if isOpenCodeGoSubQSavantModel(model) && isOpenCodeGoProvider(provider) {
+		return domain.ProtocolOpenAIResponses
+	}
+	return ""
+}
+
 // openCodeGoNativeResponsesModel 判断模型在 OpenCode Go 上是否原生走 /responses 端点。
 // OpenCode Go 的 deepseek/glm/kimi/hy 等模型仅原生支持 chat-completions，走 /responses 兼容层
-// 在长上下文或 Codex 工具调用下容易异常；仅 gpt/grok/muse/o-series 走原生 /responses。
+// 在长上下文或 Codex 工具调用下容易异常；SubQ 和 gpt/grok/muse/o-series 走原生 /responses。
 func openCodeGoNativeResponsesModel(model string) bool {
 	lower := strings.ToLower(strings.TrimSpace(model))
 	if lower == "" {
 		return false
 	}
-	return strings.HasPrefix(lower, "gpt-") ||
+	return isOpenCodeGoSubQSavantModel(lower) ||
+		strings.HasPrefix(lower, "gpt-") ||
 		strings.HasPrefix(lower, "grok-") ||
 		strings.HasPrefix(lower, "muse-") ||
 		strings.HasPrefix(lower, "o1") ||
@@ -204,25 +224,42 @@ func openCodeGoNativeResponsesModel(model string) bool {
 
 // applyOpenCodeGoOpenAISessionHeaders 为 OpenCode Go 的 OpenAI Chat / Responses 请求补齐
 // x-opencode-session 头，避免未配置 RequestAdapter 时上游直接返回 400 MissingSessionID。
-func applyOpenCodeGoOpenAISessionHeaders(request *http.Request, provider domain.Provider, body []byte) {
+func applyOpenCodeGoOpenAISessionHeaders(request, incoming *http.Request, provider domain.Provider, body []byte) {
 	if request == nil || !isOpenCodeGoProvider(provider) {
 		return
+	}
+	// 按 Go 的接入约定使用网关自身的标识，不冒充 OpenCode CLI；用户可用 Adapter 覆盖。
+	if request.Header.Get("User-Agent") == "" {
+		request.Header.Set("User-Agent", "LLMProtocolGateway/1.0")
 	}
 	if strings.TrimSpace(request.Header.Get("x-opencode-session")) != "" {
 		return
 	}
-	seed := strings.TrimSpace(request.Header.Get("X-Session-Id"))
-	if !openCodeZenRealSession(seed) {
-		seed = strings.TrimSpace(extractPromptCacheKeyFromBody(body))
+	seed := firstNonEmpty(request.Header.Get("X-Session-Id"), requestSessionID(incoming, nil))
+	if seed == "" {
+		seed = extractPromptCacheKeyFromBody(body)
 	}
-	if !openCodeZenRealSession(seed) {
-		seed = provider.ID + "|" + openCodeZenFirstUserText(body)
+	if seed == "" {
+		if text := openCodeZenFirstUserText(body); text != "" {
+			// 摘要限定 LRU 的内存，避免把一个 4M 上下文的首条消息长期当键保存。
+			seed = fmt.Sprintf("%x", sha256.Sum256([]byte(text)))
+		}
 	}
-	session := openCodeZenSessionID(seed)
+	var session string
+	switch {
+	case openCodeZenRealSession(seed):
+		session = seed
+	case seed != "":
+		session = openCodeZenSessionID(provider.ID + "|" + seed)
+	default:
+		// 没有可复用的会话信息时，不让同一个 Provider 的无关对话共用会话。
+		session = openCodeZenNewID("ses", true)
+	}
 	request.Header.Set("x-opencode-session", session)
 	request.Header.Set("x-opencode-session-id", session)
 }
 
+// applyOpenCodeGoClaudeHeaders 为 Claude 入口补齐 x-api-key 和稳定会话头。
 func applyOpenCodeGoClaudeHeaders(request *http.Request, provider domain.Provider, body []byte) {
 	if request == nil || !isOpenCodeGoProvider(provider) {
 		return
@@ -425,15 +462,25 @@ func openCodeZenNewID(prefix string, descending bool) string {
 
 const openCodeZenBase62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
+// openCodeZenFirstUserText 在 Chat / Responses 请求中找首条用户文本，作为缺失会话标识时的兜底。
 func openCodeZenFirstUserText(body []byte) string {
+	type message struct {
+		Role    string          `json:"role"`
+		Content json.RawMessage `json:"content"`
+	}
 	var payload struct {
-		Messages []struct {
-			Role    string          `json:"role"`
-			Content json.RawMessage `json:"content"`
-		} `json:"messages"`
+		Messages []message       `json:"messages"`
+		Input    json.RawMessage `json:"input"`
 	}
 	if json.Unmarshal(body, &payload) != nil {
 		return ""
+	}
+	if len(payload.Messages) == 0 && len(payload.Input) > 0 {
+		var text string
+		if json.Unmarshal(payload.Input, &text) == nil {
+			return text
+		}
+		_ = json.Unmarshal(payload.Input, &payload.Messages)
 	}
 	for _, message := range payload.Messages {
 		if !strings.EqualFold(message.Role, "user") {

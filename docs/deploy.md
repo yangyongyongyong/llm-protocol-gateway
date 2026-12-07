@@ -37,8 +37,10 @@ docker run -d --name llm-protocol-gateway \
 curl -s http://127.0.0.1:18093/__health   # {"status":"ok",...}
 ```
 
-打开 `http://<服务器IP>:18093/`：非本机访问会跳转 `/login`，**首次需设置管理员密码**
-（本机 `127.0.0.1` 直连才自动免密）。之后在控制台添加 Provider / API Key。
+打开 `http://<服务器IP>:18093/`：非本机访问会跳转 `/login`。公网入口只接受已有账号和密码，
+不会显示首次设密表单。空实例可用局域网 IP 直连首设；若已有数据或通过 Ingress/反代访问，
+请在服务进程所在的网络命名空间用回环地址初始化，见[首次登录与配置](deploy-linux-bare-metal.md#9-首次登录与配置)。
+只有本网关 `127.0.0.1` 直连免登录。之后在控制台添加 Provider / API Key。
 
 ## 二、Docker Compose
 
@@ -94,7 +96,8 @@ docker buildx build --platform linux/amd64,linux/arm64 \
   [裸机部署 · 4.3 构建溯源](deploy-linux-bare-metal.md#43-构建溯源线上二进制必须能对应到一个-commit)
   或直接运行 `./scripts/verify-build-provenance.sh <binary> <commit>`。
 - **持久化**：务必挂载 `/data`，否则容器重建会丢失 Provider / Key / 日志配置。
-- **管理员密码**：经 Service/Ingress（非 loopback）访问时不免密，首访设密码即可。
+- **管理员密码**：经公网、反代或 Ingress 登录后也不能设置、修改或重置控制台密码。
+  容器网络若不保留直连来源，在容器内以 loopback 初始化；不要让代理把外部流量的 Host 改写成回环或内网主机名且省略转发标记。
 - **OAuth 类 Provider**（Claude / ChatGPT / Cursor）登录需交互式浏览器回调，headless
   容器不便完成；容器场景建议用 **API Key（Bearer）Provider**，或在桌面端登录后用
   「导出 / 导入 Provider」把已授权配置带入容器。

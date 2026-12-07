@@ -84,10 +84,10 @@ type UsageEvent struct {
 	CacheTokens    int64
 	// CacheWriteTokens is the cache-creation part already inside InputTokens;
 	// CostMicros is what the gateway's price table says the request cost, in
-	// micro US dollars, and 0 with no price row means 未计价 rather than free.
+	// micro US dollars, and 0 without pricing means 未计价 rather than free.
 	CacheWriteTokens int64
 	CostMicros       int64
-	// Priced says a price row existed, so a cost of 0 can be told apart from an
+	// Priced says usage and a price row were available, so a cost of 0 can be told apart from an
 	// unpriced request.
 	Priced bool
 	// RxBytes/TxBytes are the forwarded request/response payload sizes.

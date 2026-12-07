@@ -385,6 +385,7 @@ func providerChatRoundResult(round providerChatHTTPResult) map[string]any {
 	return result
 }
 
+// testProviderChat 按选中模型实际使用的协议探测对话，保持与转发线路一致。
 func (s *Server) testProviderChat(r *http.Request, providerID string, req providerChatTestRequest, started time.Time) (map[string]any, int) {
 	provider, err := s.router.ProviderByID(providerID)
 	if err != nil {
@@ -414,6 +415,9 @@ func (s *Server) testProviderChat(r *http.Request, providerID string, req provid
 	}
 
 	model := providerTestModel(provider, req.Model)
+	if protocol := openCodeGoModelProtocol(provider, model); protocol != "" {
+		provider.Protocol = protocol
+	}
 
 	// Payload shape follows the provider's own protocol (api_key providers of
 	// any of the three supported protocols, not just OpenAI Chat): the

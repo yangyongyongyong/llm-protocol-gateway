@@ -1,12 +1,46 @@
 package store
 
 import (
+	"net/http"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/luca/llm-protocol-gateway/internal/monitor"
 )
+
+// 未上报用量与明确用量为零分开；日志仍是 HTTP 200，但流失败归到错误筛选。
+func TestUnknownUsageIsNotPricedOnBackfill(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "gateway.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	now := time.Now()
+	if err := db.AppendRequestLogs([]monitor.RequestLog{
+		{Time: now, Model: "unknown", Status: http.StatusOK, Analysis: monitor.RequestAnalysis{UsageUnknown: true, StreamFailed: true}},
+		{Time: now, Model: "reported-zero", Status: http.StatusOK},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	counts, err := db.BackfillUnpricedCosts(now.Add(-time.Minute), now.Add(time.Minute), func(row UnpricedRequestRow) PricedRequestResolution {
+		if row.Model != "reported-zero" {
+			t.Errorf("unknown usage reached backfill: %+v", row)
+		}
+		return PricedRequestResolution{Priced: true}
+	})
+	if err != nil || counts.Updated != 1 || counts.CostMicros != 0 {
+		t.Fatalf("backfill=%+v, err=%v", counts, err)
+	}
+	failure, err := db.QueryRequestLogs(monitor.RequestLogQuery{Status: "5xx"})
+	if err != nil || len(failure.Items) != 1 || failure.Items[0].Status != http.StatusOK || !failure.Items[0].Analysis.UsageUnknown || failure.Items[0].Priced {
+		t.Fatalf("failure query=%+v, err=%v", failure, err)
+	}
+	success, err := db.QueryRequestLogs(monitor.RequestLogQuery{Status: "2xx"})
+	if err != nil || len(success.Items) != 1 || success.Items[0].Model != "reported-zero" || !success.Items[0].Priced {
+		t.Fatalf("success query=%+v, err=%v", success, err)
+	}
+}
 
 // TestUsageDailyProviderModelAndBackfill 验证 provider_model 与 key_provider_model
 // 的持久化加载、Schema 升级回填及按当前价格补算未计价请求（且不覆盖已计价历史）。

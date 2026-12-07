@@ -308,7 +308,7 @@ func TestOpenCodeGoSessionHeadersAndModelProtocolSupport(t *testing.T) {
 		ProtocolSupport: []string{"openai_chat", "openai_responses", "claude"},
 	}
 	req, _ := http.NewRequest(http.MethodPost, "https://opencode.ai/zen/go/v1/chat/completions", nil)
-	applyOpenCodeGoOpenAISessionHeaders(req, provider, []byte(`{"model":"deepseek-v4.1-flash","prompt_cache_key":"thread-abc"}`))
+	applyOpenCodeGoOpenAISessionHeaders(req, nil, provider, []byte(`{"model":"deepseek-v4.1-flash","prompt_cache_key":"thread-abc"}`))
 	if got := req.Header.Get("x-opencode-session"); !openCodeZenRealSession(got) {
 		t.Fatalf("expected derived x-opencode-session, got %q", got)
 	}

@@ -1,20 +1,15 @@
 package gateway
 
 import (
-	"bytes"
-	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 
 	"github.com/luca/llm-protocol-gateway/internal/domain"
 	"github.com/luca/llm-protocol-gateway/internal/monitor"
 )
 
-// /__auth/setup 只在"全新实例"上开放：没有任何管理员口令、也没有任何用户
-// 账号、控制台里还没有任何配置。只要实例已经在用（有账号或有配置），公网上
-// 谁先到都不能把自己设成管理员；这类实例必须由本机补设口令。
-func TestRemoteSetupRefusedOnInstanceInUse(t *testing.T) {
+// /__auth/setup 只在空实例上允许局域网首设；已在用的实例必须由本机补设内置口令。
+func TestLANSetupRefusedOnInstanceInUse(t *testing.T) {
 	cases := []struct {
 		name  string
 		users []domain.User
@@ -35,17 +30,13 @@ func TestRemoteSetupRefusedOnInstanceInUse(t *testing.T) {
 			store := newMemoryAdminAuthStore()
 			server.SetAdminAuthStore(store)
 			server.userStore = newMemoryUserStore(tc.users...)
-			handler := server.Handler()
-
-			body, _ := json.Marshal(map[string]string{"password": "attacker-pass-1"})
-			req := httptest.NewRequest(http.MethodPost, "/__auth/setup", bytes.NewReader(body))
-			req.Host = "console.lucadesign.uk"
-			req.RemoteAddr = "203.0.113.50:443"
-			req.Header.Set("Content-Type", "application/json")
-			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, req)
+			status := consolePasswordStatus(t, consolePasswordRequest(server, http.MethodGet, "/__auth/status", "", "192.168.10.5:18093", "192.168.10.6:5000", nil, ""))
+			if !status.CanManagePasswords || status.CanSetupAdminPassword || status.Authenticated {
+				t.Fatalf("unexpected LAN status for an in-use instance: %+v", status)
+			}
+			rec := consolePasswordRequest(server, http.MethodPost, "/__auth/setup", `{"password":"test-pass-1"}`, "192.168.10.5:18093", "192.168.10.6:5000", nil, "")
 			if rec.Code != http.StatusForbidden {
-				t.Fatalf("remote setup on an in-use instance = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+				t.Fatalf("LAN setup on an in-use instance = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
 			}
 			if store.Setting(settingAdminPassword) != "" {
 				t.Fatal("remote caller changed the admin password of an in-use instance")
@@ -63,15 +54,11 @@ func TestLoopbackSetupAllowedOnInstanceInUse(t *testing.T) {
 	store := newMemoryAdminAuthStore()
 	server.SetAdminAuthStore(store)
 	server.userStore = newMemoryUserStore(domain.User{ID: "u1", Username: "luca", Role: domain.UserRoleAdmin, Enabled: true})
-	handler := server.Handler()
-
-	body, _ := json.Marshal(map[string]string{"password": "desktop-pass-1"})
-	req := httptest.NewRequest(http.MethodPost, "/__auth/setup", bytes.NewReader(body))
-	req.Host = "127.0.0.1:18093"
-	req.RemoteAddr = "127.0.0.1:5000"
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
+	status := consolePasswordStatus(t, consolePasswordRequest(server, http.MethodGet, "/__auth/status", "", "127.0.0.1:18093", "127.0.0.1:5000", nil, ""))
+	if !status.CanSetupAdminPassword || !status.LocalBypass || !status.Authenticated {
+		t.Fatalf("unexpected local setup status on an in-use instance: %+v", status)
+	}
+	rec := consolePasswordRequest(server, http.MethodPost, "/__auth/setup", `{"password":"desktop-pass-1"}`, "127.0.0.1:18093", "127.0.0.1:5000", nil, "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("loopback setup = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
 	}
@@ -80,22 +67,18 @@ func TestLoopbackSetupAllowedOnInstanceInUse(t *testing.T) {
 	}
 }
 
-// 全新实例（无口令、无账号、无配置）仍然允许公网首设，否则远程部署没法初始化。
-func TestRemoteSetupAllowedOnFreshInstance(t *testing.T) {
+// 空实例可在局域网直连时初始化，但不把其他内网请求当成本机免登录。
+func TestLANSetupAllowedOnFreshInstance(t *testing.T) {
 	server := NewServer(NewRouter(domain.GatewayState{}), monitor.NewStore())
 	store := newMemoryAdminAuthStore()
 	server.SetAdminAuthStore(store)
 	server.userStore = newMemoryUserStore()
-	handler := server.Handler()
-
-	body, _ := json.Marshal(map[string]string{"password": "owner-pass-1"})
-	req := httptest.NewRequest(http.MethodPost, "/__auth/setup", bytes.NewReader(body))
-	req.Host = "console.lucadesign.uk"
-	req.RemoteAddr = "203.0.113.60:443"
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
+	status := consolePasswordStatus(t, consolePasswordRequest(server, http.MethodGet, "/__auth/status", "", "[fd00::5]:18093", "[fd00::6]:5000", nil, ""))
+	if !status.CanSetupAdminPassword || status.Authenticated || status.LocalBypass || !status.RequireAuth {
+		t.Fatalf("unexpected fresh LAN auth status: %+v", status)
+	}
+	rec := consolePasswordRequest(server, http.MethodPost, "/__auth/setup", `{"password":"owner-pass-1"}`, "[fd00::5]:18093", "[fd00::6]:5000", nil, "")
 	if rec.Code != http.StatusOK {
-		t.Fatalf("fresh remote setup = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		t.Fatalf("fresh LAN setup = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
 	}
 }

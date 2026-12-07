@@ -28,6 +28,7 @@ import {
   buildClaudeCodeSwitcherScript,
   clientConfigsForProtocol,
   codexCatalogPathForHome,
+  codexDefaultModel,
   copyToClipboard,
   fallbackModelOverridesFromModels,
   fallbackModelsForKey,
@@ -1157,7 +1158,7 @@ function RoutingTab({
         </div>
         <span className="akc-bar-hint">
           <InfoTip text={providerIndexMode
-            ? 'provider_index 模式给每一行一个固定编号 p1/p2/...；Codex 选 pN（以及 pN[1m]）时只打第 N 行，不会按会话粘性或普通调度改道。'
+            ? 'Codex 选 pN[1m] 或 pN[4m] 都只请求第 N 行，不沿用会话上一次的模型。所选窗口仍需该行的上游模型支持。'
             : '同一段对话仍然钉在它已建好缓存的账号上（会话粘性优先于调度模式）；被标记「异常」的候选永远排在最后，但不会被跳过。'} />
           {fallbackIds.length === 0
             ? '配置至少一行后切换调度模式'
@@ -1980,7 +1981,7 @@ function ClientTab({
         token: keyItem.key,
         providerID: sanitizeClientConfigID(keyItem.name),
         providerName: keyItem.name || 'LLM Gateway',
-        model: 'default[1m]',
+        model: codexDefaultModel(keyItem),
         reasoningEffort: resolveCodexReasoningEffort(keyItem),
         catalogPath: codexCatalogPathForHome(),
         catalog: buildApiKeyCodexModelCatalogJSON(keyItem, primary),
@@ -2110,7 +2111,7 @@ function ClientTab({
               type="button"
               className={`akc-client-btn${copied === 'codex-local' ? ' copied' : ''}`}
               disabled={!route || applyingClients}
-              title="在本机写入 ~/.codex（config.toml + auth.json + 模型目录，模型固定为 default[1m]），Codex CLI 与 Desktop 同时生效；走 /openai/v1 端点，与 Claude 的配置互不影响"
+              title={`在本机写入 Codex 配置和模型目录（默认 ${codexDefaultModel(keyItem)}），CLI 与 Desktop 共用；不影响 Claude 的配置`}
               onClick={() => void applyCodexLocally()}
             >
               <BrandIcon icon="codex-color" name="codex" size={15} />
@@ -2248,9 +2249,9 @@ export function buildClientConfigText(
 ) {
   const base = `${gatewayURL}${route.outputProtocol === 'claude' ? '/anthropic' : route.outputProtocol === 'openai_responses' ? '/openai/v1' : '/v1'}`;
   const realModel = keyItem.modelOverride?.trim() || provider?.defaultModel?.trim() || 'auto';
-  // Codex 与 Claude Code 都使用网关的保留别名，默认选择 1M 窗口；真实模型由
-  // API Key 的模型覆写或 Provider 默认模型决定。OpenCode 仍需要具体模型名。
-  const model = client === 'opencode' ? realModel : 'default[1m]';
+  // Codex 和 Claude Code 默认选择 1M 窗口；真实模型由网关配置决定。
+  // OpenCode 仍使用具体模型名。
+  const model = client === 'opencode' ? realModel : client === 'codex' ? codexDefaultModel(keyItem) : 'default[1m]';
   if (client === 'claude') {
     return JSON.stringify({env: {ANTHROPIC_BASE_URL: base, ANTHROPIC_AUTH_TOKEN: keyItem.key, ANTHROPIC_MODEL: model}}, null, 2);
   }

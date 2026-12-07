@@ -50,6 +50,7 @@ import {
     routeTestResultFromBody,
     clearUICache,
     computeStableLogsRowHeight,
+    consoleAuthMode,
     diffFreshLogRows,
     FreshLogEntryState,
     mergeFreshLogAnimations,
@@ -64,7 +65,7 @@ import {
     defaultThinkingValueForField,
     deriveUIDomainFromAPI,
     endpointURL,
-    explainHttpStatus,
+    explainTrafficLogStatus,
     fallbackState,
     fetchWithTimeout,
     findRouteForBinding,
@@ -155,6 +156,7 @@ import {
     trafficLogProviderLabel,
     toggleProviderSelection,
     trafficLogServing,
+    trafficLogTokens,
     trafficRanksEqual,
     trafficRanksFromMap,
     uiCacheScope,
@@ -186,6 +188,7 @@ import {groupProvidersByBrand, providerKeySelectOptions, providerSelectOptions} 
 import {ChatTestDialog, type ChatTestTab} from './components/chat_test';
 import {QuotaKeeperPanel} from './components/quota_keeper';
 import {ReplayPanel, ScheduleTracePanel, trafficLogRowKey, TrafficLogTable} from './components/traffic_log';
+import {TrafficLogColumnSettings, useTrafficLogColumnLayout} from './components/traffic_log_columns';
 import {IconSelect, SearchableModelSelect} from './components/selects';
 import {ProviderCatalogDialog} from './components/provider_catalog';
 import {ProviderGroupsDialog} from './components/provider_groups';
@@ -611,9 +614,14 @@ function App() {
   const backendFailStreakRef = useRef(0);
   const [backendReconnecting, setBackendReconnecting] = useState(false);
   const [authStatus, setAuthStatus] = useState<AdminAuthStatus | null>(() => bootSession.auth);
+  const [logsColumnLayout, setLogsColumnLayout, logsColumnScope] = useTrafficLogColumnLayout(authStatus ? uiCacheScope(authStatus) : undefined);
   // 角色判断只依赖 authStatus；提前声明，Provider 分组筛选的 useMemo 也要用。
   const isNormalUser = Boolean(authStatus?.authenticated && authStatus.role === 'user');
   const isAdminUser = Boolean(authStatus?.authenticated && authStatus.role === 'admin');
+  // 公网和老服务端未声明能力时都不开放密码写入；权限仍由当前角色和后端再次校验。
+  const canManageConsolePasswords = Boolean(authStatus?.authenticated && authStatus.canManagePasswords === true);
+  const isBuiltInAdmin = Boolean(authStatus?.localBypass || authStatus?.userId === 'admin');
+  const hasConsolePassword = Boolean(authStatus?.configured || (authStatus?.authenticated && !isBuiltInAdmin));
   // 权限点：管理员为 ['*']；旧会话没有列表时 navVisibleFor 回退到旧白名单。
   const permissions = authStatus?.permissions;
   const legacyUser = isLegacyUserAuth(authStatus);
@@ -2103,16 +2111,25 @@ function App() {
     ]);
   }
 
-  async function submitAdminAuth(mode: 'setup' | 'login') {
+  // 登录只校验账号与原始密码，长度与二次确认只用于受信任入口首设。
+  async function submitAdminAuth() {
+    if (authBusy) return;
+    const mode = consoleAuthMode(authStatus);
+    const username = authUsername.trim();
     setAuthBusy(true);
     setAuthError('');
     try {
-      if (authPassword.length < 8) {
-        setAuthError('密码至少 8 位');
-        return;
-      }
-      if (mode === 'setup' && authPassword !== authPasswordConfirm) {
-        setAuthError('两次输入的密码不一致');
+      if (mode === 'setup') {
+        if (authPassword.trim().length < 8) {
+          setAuthError('密码至少 8 位');
+          return;
+        }
+        if (authPassword !== authPasswordConfirm) {
+          setAuthError('两次输入的密码不一致');
+          return;
+        }
+      } else if (!username || !authPassword) {
+        setAuthError(!username ? '请输入账号' : '请输入密码');
         return;
       }
       const response = await fetch(`${API_BASE}/__auth/${mode}`, {
@@ -2121,7 +2138,7 @@ function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(mode === 'setup'
           ? { password: authPassword }
-          : { username: authUsername.trim(), password: authPassword, trustDevice: authTrustDevice }),
+          : { username, password: authPassword, trustDevice: authTrustDevice }),
       });
       if (!response.ok) {
         throw new Error(await authRejectionMessage(response, mode === 'setup' ? '设置密码失败' : '登录失败'));
@@ -2144,7 +2161,7 @@ function App() {
       setStateHydrated(true);
       showToast(mode === 'setup' ? '管理员密码已设置' : '登录成功');
     } catch (error) {
-      setAuthError(String(error));
+      setAuthError(error instanceof Error ? error.message : String(error));
     } finally {
       setAuthBusy(false);
     }
@@ -2171,10 +2188,16 @@ function App() {
     }
   }
 
+  // 内网只允许登录身份修改自己的口令；本机免登录态操作的是内置 admin。
   async function updateAdminPassword() {
+    if (!canManageConsolePasswords || adminPasswordBusy) return;
     setAdminPasswordBusy(true);
     try {
-      if (adminNewPassword.length < 8) {
+      if (hasConsolePassword && !authStatus?.localBypass && !adminCurrentPassword) {
+        showToast('请输入当前密码');
+        return;
+      }
+      if (adminNewPassword.trim().length < 8) {
         showToast('新密码至少 8 位');
         return;
       }
@@ -2192,12 +2215,11 @@ function App() {
         }),
       });
       if (!response.ok) throw new Error(await authRejectionMessage(response, '更新管理密码失败'));
-      const data = await response.json() as AdminAuthStatus;
-      setAuthStatus(data);
+      await refreshAuthStatus();
       setAdminCurrentPassword('');
       setAdminNewPassword('');
       setAdminNewPasswordConfirm('');
-      showToast(data.configured ? '管理密码已更新' : '管理密码已设置');
+      showToast(hasConsolePassword ? '密码已更新' : '管理密码已设置');
     } catch (error) {
       showToast(`更新管理密码失败：${String(error)}`);
     } finally {
@@ -5671,7 +5693,10 @@ function App() {
   const providerThinkingPresets = chatTestProvider ? thinkingPresetsForProtocol(chatTestProvider.protocol) : null;
   const isExplicitLoginPage = typeof window !== 'undefined' && window.location.pathname === '/login';
   const needsAuthGate = Boolean((authChecked && authStatus?.requireAuth && !authStatus.authenticated) || isExplicitLoginPage);
-  const authSetupMode = Boolean(needsAuthGate && authStatus && !authStatus.configured);
+  const authSetupMode = needsAuthGate && consoleAuthMode(authStatus) === 'setup';
+  const loginHint = authStatus?.configured === false
+    ? '请用已有账号登录。内置 admin 未设置密码，请在网关本机的「设置 → 管理密码」中设置。'
+    : '请输入已配置的账号和密码。设置或修改密码请通过网关本机或局域网直连。';
   // 侧栏模型：按权限点过滤后的分层分组（隐藏项不渲染，空分组整组不渲染），
   // 再按搜索词同时匹配菜单名与分组名。搜索时命中的分组强制展开，不写回折叠状态。
   const navSearch = navQuery.trim().toLowerCase();
@@ -5710,7 +5735,7 @@ function App() {
           setAuthPasswordConfirm={setAuthPasswordConfirm}
           authBusy={authBusy}
           authError={authError}
-          setAuthError={setAuthError}
+          loginHint={loginHint}
           trustDevice={authTrustDevice}
           setTrustDevice={setAuthTrustDevice}
           onSubmit={submitAdminAuth}
@@ -7361,6 +7386,7 @@ function App() {
                     全链路请求追踪与流量审计：支持按时间段、状态码、密钥及 Provider 筛选；展示首字延迟（TTFT）与各阶段耗时。
                   </p>
                 </div>
+                <TrafficLogColumnSettings key={logsColumnScope} layout={logsColumnLayout} onChange={setLogsColumnLayout} />
               </div>
 
               {/* 筛选条：日志页的主人是日志本身，所以这里只占两行——一行「搜索 + 日期
@@ -7484,7 +7510,7 @@ function App() {
                     { id: '2xx', label: '2xx 正常', tone: 'green' },
                     { id: '499', label: '499 客户端取消', tone: 'slate' },
                     { id: '4xx', label: '4xx 限流/异常', tone: 'amber' },
-                    { id: '5xx', label: '5xx 熔断/故障', tone: 'red' },
+                    { id: '5xx', label: '5xx / 流失败', tone: 'red' },
                   ] as const).map((chip) => (
                     <button
                       key={chip.id}
@@ -7664,6 +7690,7 @@ function App() {
                   <>
                     <TrafficLogTable
                       logs={displayedLogs}
+                      columns={logsColumnLayout}
                       freshDelays={Object.fromEntries(Object.entries(logsFreshAnimations).map(([k, v]) => [k, v.delayMs]))}
                       providers={state.providers || []}
                       routes={state.routes || []}
@@ -7715,6 +7742,7 @@ function App() {
             <UsersPage
               canView={canDo('users.view') || canDo('users.manage')}
               canManage={canDo('users.manage')}
+              canManagePasswords={canManageConsolePasswords}
               roleOptions={rolesModel.options}
               refreshRoleOptions={rolesModel.refresh}
               onToast={showToast}
@@ -7923,60 +7951,57 @@ function App() {
             <div className="card panel">
               <div className="panel-header">
                 <div>
-                  <h2 className="panel-title">管理密码</h2>
-                  <p className="panel-desc">保护公网与局域网管理页。本机 App 可免登录；忘记密码时可在本机重置。</p>
+                  <h2 className="panel-title">{isBuiltInAdmin ? '管理密码' : '账号密码'}</h2>
+                  <p className="panel-desc">本机或局域网直连时可管理密码；公网访问仅支持登录。</p>
                 </div>
-                <Badge tone={authStatus?.configured ? 'green' : 'amber'}>{authStatus?.configured ? '已设置' : '未设置'}</Badge>
+                <Badge tone={hasConsolePassword ? 'green' : 'amber'}>{hasConsolePassword ? '已设置' : '未设置'}</Badge>
               </div>
               <div className="public-simple-card">
-                <div className="hint-text">{authStatus?.localBypass
-                    ? '当前为本机访问，可直接设置或重置管理密码。'
-                    : '当前为远程访问，修改密码需验证当前密码。'}</div>
-                {authStatus?.configured && !authStatus.localBypass ? (
-                  <label className="field">
-                    <span>当前密码</span>
-                    <input
-                      type="password"
-                      autoComplete="current-password"
-                      value={adminCurrentPassword}
-                      onChange={(event) => setAdminCurrentPassword(event.target.value)}
-                    />
-                  </label>
-                ) : null}
-                {authStatus?.configured && authStatus.localBypass ? (
-                  <label className="field">
-                    <span>当前密码（可选，本机可留空重置）</span>
-                    <input
-                      type="password"
-                      autoComplete="current-password"
-                      value={adminCurrentPassword}
-                      onChange={(event) => setAdminCurrentPassword(event.target.value)}
-                    />
-                  </label>
-                ) : null}
-                <label className="field">
-                  <span>{authStatus?.configured ? '新密码' : '设置密码'}</span>
-                  <input
-                    type="password"
-                    autoComplete="new-password"
-                    value={adminNewPassword}
-                    onChange={(event) => setAdminNewPassword(event.target.value)}
-                    placeholder="至少 8 位"
-                  />
-                </label>
-                <label className="field">
-                  <span>确认新密码</span>
-                  <input
-                    type="password"
-                    autoComplete="new-password"
-                    value={adminNewPasswordConfirm}
-                    onChange={(event) => setAdminNewPasswordConfirm(event.target.value)}
-                  />
-                </label>
+                <div className="hint-text">{!canManageConsolePasswords
+                    ? '请在网关本机或通过局域网地址直连后操作。'
+                    : authStatus?.localBypass
+                      ? '当前为本机访问，可直接设置或重置内置 admin 的密码。'
+                      : '当前为局域网直连，修改密码需验证当前密码。'}</div>
+                {canManageConsolePasswords && (
+                  <>
+                    {hasConsolePassword ? (
+                      <label className="field">
+                        <span>{authStatus?.localBypass ? '当前密码（可选，本机可留空重置）' : '当前密码'}</span>
+                        <input
+                          type="password"
+                          autoComplete="current-password"
+                          value={adminCurrentPassword}
+                          onChange={(event) => setAdminCurrentPassword(event.target.value)}
+                        />
+                      </label>
+                    ) : null}
+                    <label className="field">
+                      <span>{hasConsolePassword ? '新密码' : '设置密码'}</span>
+                      <input
+                        type="password"
+                        autoComplete="new-password"
+                        value={adminNewPassword}
+                        onChange={(event) => setAdminNewPassword(event.target.value)}
+                        placeholder="至少 8 位"
+                      />
+                    </label>
+                    <label className="field">
+                      <span>确认新密码</span>
+                      <input
+                        type="password"
+                        autoComplete="new-password"
+                        value={adminNewPasswordConfirm}
+                        onChange={(event) => setAdminNewPasswordConfirm(event.target.value)}
+                      />
+                    </label>
+                  </>
+                )}
                 <div className="public-simple-actions">
-                  <button className="btn primary" disabled={adminPasswordBusy} onClick={() => void updateAdminPassword()}>
-                    {adminPasswordBusy ? '保存中…' : authStatus?.configured ? '更新管理密码' : '设置管理密码'}
-                  </button>
+                  {canManageConsolePasswords ? (
+                    <button className="btn primary" disabled={adminPasswordBusy} onClick={() => void updateAdminPassword()}>
+                      {adminPasswordBusy ? '保存中…' : hasConsolePassword ? '更新密码' : '设置管理密码'}
+                    </button>
+                  ) : null}
                   {authStatus?.requireAuth ? (
                     <button className="btn" type="button" disabled={authBusy} onClick={() => void logoutAdmin()}>退出登录</button>
                   ) : null}
@@ -8031,7 +8056,8 @@ function App() {
       ) : null}
 
       {trafficLogDetail && (() => {
-        const statusInfo = explainHttpStatus(trafficLogDetail.status);
+        const statusInfo = explainTrafficLogStatus(trafficLogDetail);
+        const tokens = trafficLogTokens(trafficLogDetail);
         const canceled = isTrafficLogCanceled(trafficLogDetail);
         const hasReqBody = Boolean(trafficLogDetail.requestBody?.trim());
         const hasRespBody = Boolean(trafficLogDetail.responseBody?.trim());
@@ -8135,20 +8161,20 @@ function App() {
               </div>
               <div className="log-audit-chip">
                 <span>输入 Token</span>
-                <b>{trafficLogDetail.inputTokens}</b>
+                <b title={tokens.input == null ? '上游未报告用量' : undefined}>{tokens.input ?? '未知'}</b>
               </div>
               <div className="log-audit-chip">
                 <span>输出 Token</span>
-                <b>{trafficLogDetail.outputTokens}</b>
+                <b title={tokens.output == null ? '上游未报告用量' : undefined}>{tokens.output ?? '未知'}</b>
               </div>
               <div className="log-audit-chip">
                 <span>缓存读取</span>
-                <b>{trafficLogDetail.cacheTokens ?? 0}{trafficLogDetail.cacheWriteTokens ? ` · 写 ${trafficLogDetail.cacheWriteTokens}` : ''}</b>
+                <b>{tokens.cache ?? '未知'}{tokens.cacheWrite ? ` · 写 ${tokens.cacheWrite}` : ''}</b>
               </div>
               <div className="log-audit-chip">
                 <span>成本</span>
-                <b title={trafficLogDetail.priced ? '按请求结束时价格表算出，之后改价不回算' : '这条请求没有价格行（或早于成本功能）：是「未计价」，不是免费'}>
-                  {trafficLogDetail.priced ? formatCostMicros(trafficLogDetail.costMicros) : '未计价'}
+                <b title={trafficLogDetail.priced ? '按请求结束时价格表算出，之后改价不回算' : tokens.input == null ? '上游未报告用量，不能计价' : '这条请求未计价，不是免费'}>
+                  {trafficLogDetail.priced ? formatCostMicros(trafficLogDetail.costMicros ?? 0) : '未计价'}
                 </b>
               </div>
               <div className="log-audit-chip">
@@ -8481,7 +8507,7 @@ function App() {
                     <div className="troubleshoot-row"><span>首字 TTFT 耗时</span><b>{trafficLogDetail.ttftMs ?? '-'} ms</b></div>
                     <div className="troubleshoot-row"><span>上游 TTFB 耗时</span><b>{trafficLogDetail.upstreamTtfbMs ?? '-'} ms</b></div>
                     <div className="troubleshoot-row"><span>网关开销 (Overhead)</span><b>{trafficLogDetail.gatewayOverheadMs ?? '-'} ms</b></div>
-                    <div className="troubleshoot-row"><span>Token (输入/输出/缓存)</span><span>{trafficLogDetail.inputTokens} / {trafficLogDetail.outputTokens} / {trafficLogDetail.cacheTokens ?? 0}</span></div>
+                    <div className="troubleshoot-row"><span>Token (输入/输出/缓存)</span><span>{tokens.input ?? '未知'} / {tokens.output ?? '未知'} / {tokens.cache ?? '未知'}</span></div>
                     <div className="troubleshoot-row"><span>Timing 标记</span><code>{trafficLogDetail.timingFlags || 'none'}</code></div>
                   </div>
                 </div>

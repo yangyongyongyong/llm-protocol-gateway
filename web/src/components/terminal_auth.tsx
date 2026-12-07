@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import { useEffect, useRef, type FormEvent } from 'react';
 
 export interface TerminalAuthGateProps {
   authSetupMode: boolean;
@@ -10,13 +10,14 @@ export interface TerminalAuthGateProps {
   setAuthPasswordConfirm: (val: string) => void;
   authBusy: boolean;
   authError: string;
-  setAuthError: (val: string) => void;
+  loginHint: string;
   // 「信任此安全设备」由 App 持有：登录请求要把它带给服务端决定会话 cookie 是否持久。
   trustDevice: boolean;
   setTrustDevice: (val: boolean) => void;
-  onSubmit: (mode: 'setup' | 'login') => Promise<void> | void;
+  onSubmit: () => Promise<void> | void;
 }
 
+/** 保留终端风格，登录与受信任入口的首次设密共用表单，不共用输入字段。 */
 export function TerminalAuthGate({
   authSetupMode,
   authUsername,
@@ -27,7 +28,7 @@ export function TerminalAuthGate({
   setAuthPasswordConfirm,
   authBusy,
   authError,
-  setAuthError,
+  loginHint,
   trustDevice,
   setTrustDevice,
   onSubmit,
@@ -35,7 +36,6 @@ export function TerminalAuthGate({
 
   const usernameRef = useRef<HTMLInputElement>(null);
   const passwordRef = useRef<HTMLInputElement>(null);
-  const confirmRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (authSetupMode) {
@@ -47,38 +47,11 @@ export function TerminalAuthGate({
     }
   }, [authSetupMode]);
 
-  // 「30 天内免登录」是服务端决定的（会话 cookie 是否持久），所以勾选状态交给 App
-  // 随登录请求一起提交；localStorage 只记住这台设备上的偏好。
-  const handleTrustDeviceChange = (checked: boolean) => {
-    setTrustDevice(checked);
-  };
-
-  const handleUsernameKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      passwordRef.current?.focus();
-    }
-  };
-
-  const handlePasswordKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      if (authSetupMode) {
-        confirmRef.current?.focus();
-      } else {
-        setAuthError('');
-        void onSubmit('login');
-      }
-    }
-  };
-
-  const handleConfirmKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      setAuthError('');
-      void onSubmit('setup');
-    }
-  };
+  // Enter 和点击走同一条提交路径，具体端点由外层根据服务端能力选择。
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!authBusy) void onSubmit();
+  }
 
   return (
     <div className="auth-terminal-shell">
@@ -95,7 +68,7 @@ export function TerminalAuthGate({
         </div>
 
         {/* Terminal body */}
-        <div className="auth-terminal-body">
+        <form className="auth-terminal-body" method="post" onSubmit={handleSubmit} aria-describedby="auth-terminal-hint">
           {/* Header with Protocol Gateway Logo + Title */}
           <div className="auth-terminal-header">
             <div className="auth-terminal-logo-wrap">
@@ -133,21 +106,24 @@ export function TerminalAuthGate({
             <div className="auth-terminal-line muted">Welcome to LLM Protocol Gateway secure shell.</div>
 
             {/* Prompt Line 1: Username */}
-            <div className="auth-terminal-prompt-line" onClick={() => usernameRef.current?.focus()}>
-              <span className="auth-terminal-prompt">gateway %</span>
-              <input
-                ref={usernameRef}
-                type="text"
-                autoComplete="username"
-                className="auth-terminal-cmd-input"
-                value={authUsername}
-                onChange={(e) => setAuthUsername(e.target.value)}
-                onKeyDown={handleUsernameKeyDown}
-                placeholder="admin"
-                disabled={authBusy}
-                spellCheck={false}
-              />
-            </div>
+            {!authSetupMode && (
+              <div className="auth-terminal-prompt-line" onClick={() => usernameRef.current?.focus()}>
+                <span className="auth-terminal-prompt">gateway %</span>
+                <input
+                  ref={usernameRef}
+                  type="text"
+                  name="username"
+                  aria-label="账号"
+                  autoComplete="username"
+                  className="auth-terminal-cmd-input"
+                  value={authUsername}
+                  onChange={(e) => setAuthUsername(e.target.value)}
+                  placeholder="账号（如 admin）"
+                  disabled={authBusy}
+                  spellCheck={false}
+                />
+              </div>
+            )}
 
             {/* Prompt Line 2: Password */}
             <div className="auth-terminal-prompt-line" onClick={() => passwordRef.current?.focus()}>
@@ -155,11 +131,13 @@ export function TerminalAuthGate({
               <input
                 ref={passwordRef}
                 type="password"
+                name="password"
+                aria-label={authSetupMode ? '新密码' : '密码'}
+                placeholder={authSetupMode ? '设置内置 admin 密码' : '密码'}
                 autoComplete={authSetupMode ? 'new-password' : 'current-password'}
                 className="auth-terminal-cmd-input password-input"
                 value={authPassword}
                 onChange={(e) => setAuthPassword(e.target.value)}
-                onKeyDown={handlePasswordKeyDown}
                 disabled={authBusy}
                 spellCheck={false}
               />
@@ -167,34 +145,33 @@ export function TerminalAuthGate({
 
             {/* Setup Mode: Confirm Password */}
             {authSetupMode && (
-              <div className="auth-terminal-prompt-line" onClick={() => confirmRef.current?.focus()}>
+              <label className="auth-terminal-prompt-line">
                 <span className="auth-terminal-prompt">gateway %</span>
                 <input
-                  ref={confirmRef}
                   type="password"
+                  aria-label="确认密码"
                   autoComplete="new-password"
                   className="auth-terminal-cmd-input password-input"
                   value={authPasswordConfirm}
                   onChange={(e) => setAuthPasswordConfirm(e.target.value)}
-                  onKeyDown={handleConfirmKeyDown}
                   placeholder="再输一次以确认"
                   disabled={authBusy}
                   spellCheck={false}
                 />
-              </div>
+              </label>
             )}
           </div>
 
           {/* Hint Line */}
-          <div className="auth-terminal-hint-line">
+          <div className="auth-terminal-hint-line" id="auth-terminal-hint">
             {authSetupMode
-              ? '首次远程访问，请在上方两行设置并确认管理员密码（至少 8 位），回车进入'
-              : '按 Enter 提交登录（输入框内回车提交密码登录）'}
+              ? '为内置 admin 设置并确认密码（至少 8 位）。'
+              : loginHint}
           </div>
 
           {/* Error Message */}
           {authError ? (
-            <div className="auth-terminal-line error-line">
+            <div className="auth-terminal-line error-line" role="alert">
               [error] {authError}
             </div>
           ) : null}
@@ -202,18 +179,19 @@ export function TerminalAuthGate({
           {/* Busy State */}
           {authBusy ? (
             <div className="auth-terminal-line busy-line">
-              [authenticating...] 正在验证身份凭据，请稍候
+              [authenticating...] {authSetupMode ? '正在设置密码，请稍候' : '正在验证身份凭据，请稍候'}
             </div>
           ) : null}
 
           {/* Checkbox Section */}
-          <div className="auth-terminal-trust-wrapper">
+          {/* 「信任此安全设备」由 App 随登录请求提交；服务端决定会话 cookie 是否持久。 */}
+          {!authSetupMode && <div className="auth-terminal-trust-wrapper">
             <label className="auth-terminal-checkbox-row">
               <input
                 type="checkbox"
                 className="auth-terminal-checkbox-input"
                 checked={trustDevice}
-                onChange={(e) => handleTrustDeviceChange(e.target.checked)}
+                onChange={(e) => setTrustDevice(e.target.checked)}
               />
               <span className={`auth-terminal-checkbox-box ${trustDevice ? 'checked' : ''}`}>
                 {trustDevice && (
@@ -235,20 +213,19 @@ export function TerminalAuthGate({
             <div className="auth-terminal-checkbox-sub">
               仅在个人电脑上勾选；主动退出后将取消本设备信任。
             </div>
-          </div>
+          </div>}
 
           {/* Action Buttons Section */}
           <div className="auth-terminal-actions">
             <button
-              type="button"
+              type="submit"
               className="auth-terminal-btn"
               disabled={authBusy}
-              onClick={() => void onSubmit(authSetupMode ? 'setup' : 'login')}
             >
-              <span>{authBusy ? '登录中…' : authSetupMode ? '设置密码并进入' : '密码登录'}</span>
+              <span>{authSetupMode ? (authBusy ? '设置中…' : '设置密码并进入') : (authBusy ? '登录中…' : '登录')}</span>
             </button>
           </div>
-        </div>
+        </form>
       </div>
     </div>
   );

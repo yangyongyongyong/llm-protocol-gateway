@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -45,7 +46,8 @@ func TestProviderIndexKeepsDuplicateRowsAndRowModels(t *testing.T) {
 	}
 }
 
-func TestProviderIndexRoutesPNAndPN1MToExactRow(t *testing.T) {
+// TestProviderIndexRoutesWindowVariantsToExactRow 验证两个窗口选中同一行，且旧入口可用。
+func TestProviderIndexRoutesWindowVariantsToExactRow(t *testing.T) {
 	t.Parallel()
 	var mu sync.Mutex
 	var models []string
@@ -82,8 +84,8 @@ func TestProviderIndexRoutesPNAndPN1MToExactRow(t *testing.T) {
 		APIKeys: []domain.APIKey{{
 			ID: "k-rows", Name: "K rows", Key: "sk-gw-rows", RouteID: route.ID,
 			ModelOverride:       "primary-model",
-			FallbackProviderIDs: []string{"shared", "shared"},
-			FallbackModels:      []string{"second-model", "third-model"},
+			FallbackProviderIDs: []string{"shared", "shared", "shared", "shared", "shared"},
+			FallbackModels:      []string{"second-model", "third-model", "fourth-model", "fifth-model", openCodeGoSubQSavantID},
 			ScheduleMode:        scheduleModeProviderIndex,
 			Enabled:             true, StreamEnabled: true,
 		}},
@@ -100,31 +102,21 @@ func TestProviderIndexRoutesPNAndPN1MToExactRow(t *testing.T) {
 		return rec
 	}
 
-	if rec := call("p1"); rec.Code != http.StatusOK {
-		t.Fatalf("p1 status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if rec := call("p2"); rec.Code != http.StatusOK {
-		t.Fatalf("p2 status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if rec := call("p3[1m]"); rec.Code != http.StatusOK {
-		t.Fatalf("p3[1m] status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	// provider_index 模式下 default/default[1m] 与 p1/p1[1m] 等价，固定命中第 1 行。
-	if rec := call("default"); rec.Code != http.StatusOK {
-		t.Fatalf("default status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if rec := call("default[1m]"); rec.Code != http.StatusOK {
-		t.Fatalf("default[1m] status=%d body=%s", rec.Code, rec.Body.String())
+	for _, model := range []string{"p1", "p2", "p3[1m]", "p3[4m]", "p6[1m]", "p6[4m]", "default", "default[1m]"} {
+		if rec := call(model); rec.Code != http.StatusOK {
+			t.Fatalf("%s status=%d body=%s", model, rec.Code, rec.Body.String())
+		}
 	}
 	mu.Lock()
 	gotModels := append([]string(nil), models...)
 	mu.Unlock()
-	if len(gotModels) != 5 || gotModels[0] != "primary-model" || gotModels[1] != "second-model" || gotModels[2] != "third-model" || gotModels[3] != "primary-model" || gotModels[4] != "primary-model" {
-		t.Fatalf("upstream models = %v", gotModels)
+	wantModels := []string{"primary-model", "second-model", "third-model", "third-model", openCodeGoSubQSavantID, openCodeGoSubQSavantID, "primary-model", "primary-model"}
+	if !slices.Equal(gotModels, wantModels) {
+		t.Fatalf("upstream models = %v, want %v", gotModels, wantModels)
 	}
 
-	if rec := call("p4"); rec.Code != http.StatusBadRequest {
-		t.Fatalf("p4 status=%d body=%s, want 400", rec.Code, rec.Body.String())
+	if rec := call("p7[4m]"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("p7[4m] status=%d body=%s, want 400", rec.Code, rec.Body.String())
 	}
 }
 
@@ -135,11 +127,19 @@ func TestProviderIndexDefaultAliasesBindToFirstRow(t *testing.T) {
 			t.Fatalf("%s index=%d ok=%v, want row 1", model, index, ok)
 		}
 	}
-	if index, ok := providerIndexAliasIndex("p3[1m]"); !ok || index != 3 {
-		t.Fatalf("p3[1m] index=%d ok=%v, want row 3", index, ok)
+	for _, model := range []string{"p3[1m]", " p3[4M] ", "p3[2m]"} {
+		if index, ok := providerIndexAliasIndex(model); !ok || index != 3 {
+			t.Fatalf("%s index=%d ok=%v, want row 3", model, index, ok)
+		}
+	}
+	for _, model := range []string{"p0[4m]", "p1[3m]", "default[4m]", "vendor[4m]"} {
+		if index, ok := providerIndexAliasIndex(model); ok {
+			t.Fatalf("非保留名 %s 被解析成第 %d 行", model, index)
+		}
 	}
 }
 
+// TestProviderIndexModelAliasesAreGeneratedForSixRows 校验分组顺序，不受已配置行数影响。
 func TestProviderIndexModelAliasesAreGeneratedForSixRows(t *testing.T) {
 	t.Parallel()
 	key := domain.APIKey{
@@ -147,7 +147,10 @@ func TestProviderIndexModelAliasesAreGeneratedForSixRows(t *testing.T) {
 		FallbackProviderIDs: []string{"a", "b", "c", "d", "e", "f"},
 	}
 	got := providerIndexModelAliases(key, providerIndexCatalogLimit)
-	want := []string{"p1", "p1[1m]", "p2", "p2[1m]", "p3", "p3[1m]", "p4", "p4[1m]", "p5", "p5[1m]", "p6", "p6[1m]"}
+	want := []string{
+		"p1[1m]", "p2[1m]", "p3[1m]", "p4[1m]", "p5[1m]", "p6[1m]",
+		"p1[4m]", "p2[4m]", "p3[4m]", "p4[4m]", "p5[4m]", "p6[4m]",
+	}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("aliases=%v want=%v", got, want)
 	}
