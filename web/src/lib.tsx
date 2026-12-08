@@ -2707,6 +2707,10 @@ export function promoteApiKeyProviderAt(
   }
   const promotedId = ids[promoteIndex];
   const promotedModel = (models[promoteIndex] || '').trim();
+  // provider_index allows the same Provider to occupy several rows with a
+  // different model on each row. The promotion is a row swap even when the
+  // provider id is identical: the new primary must inherit that row's model,
+  // and the old primary row must keep the old primary model.
   if (currentPrimaryProviderId.trim()) {
     ids[promoteIndex] = currentPrimaryProviderId;
     models[promoteIndex] = (currentPrimaryModelOverride || '').trim();

@@ -702,6 +702,19 @@ test('重复 Provider 的每行模型按行号搬运，不按 Provider ID 覆盖
   assert.deepEqual(pruned, {ids: ['a', 'b'], models: ['ma', 'mb']});
 });
 
+test('promoteApiKeyProviderAt：同一 Provider 的 p2 也能提升并交换模型', () => {
+  const swap = lib.promoteApiKeyProviderAt(
+    0,
+    {providerIds: ['shared', 'shared'], models: ['subq-model', 'other-model']},
+    'shared',
+    'deepseek-model',
+  );
+  assert.equal(swap.providerId, 'shared');
+  assert.equal(swap.modelOverride, 'subq-model');
+  assert.deepEqual(swap.fallbackProviderIds, ['shared', 'shared']);
+  assert.deepEqual(swap.fallbackModels, ['deepseek-model', 'other-model']);
+});
+
 test('promoteApiKeyProviderAt：按行提升重复 Provider，不拿错模型', () => {
   const swap = lib.promoteApiKeyProviderAt(
     2,

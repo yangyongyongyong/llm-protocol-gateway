@@ -5076,7 +5076,7 @@ function App() {
     const fallbackIds = key.fallbackProviderIds || [];
     if (promoteIndex < 0 || promoteIndex >= fallbackIds.length) return;
     const promoteProviderId = fallbackIds[promoteIndex];
-    if (!promoteProviderId || promoteProviderId === currentPrimaryId) return;
+    if (!promoteProviderId) return;
     const swap = promoteApiKeyProviderAt(
       promoteIndex,
       {providerIds: fallbackIds, models: fallbackModelsForKey(key)},
