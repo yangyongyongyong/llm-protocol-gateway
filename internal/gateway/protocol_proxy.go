@@ -235,6 +235,7 @@ func (s *Server) doOpenAIProviderRequest(ctx context.Context, r *http.Request, p
 
 func (s *Server) proxyOpenAIResponses(w http.ResponseWriter, r *http.Request, provider domain.Provider, model string, body []byte, skipIncomingAuth bool) (int, TokenUsage, []byte, error) {
 	upstreamURL := resolveProviderResponsesURL(provider, model)
+	body = normalizeOpenCodeGoResponsesToolOutput(body, model)
 	clientStream := requestBodyWantsStream(body)
 	if provider.AuthType == domain.AuthTypeChatGPTOAuth {
 		// Upstream Codex always streams; pass SSE through to the client.

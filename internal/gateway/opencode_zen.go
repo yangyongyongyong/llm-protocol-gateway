@@ -205,6 +205,49 @@ func openCodeGoModelProtocol(provider domain.Provider, model string) domain.Prot
 	return ""
 }
 
+// normalizeOpenCodeGoResponsesToolOutput flattens tool-result output for the
+// SubQ native Responses endpoint. Its schema accepts a string (and rejects an
+// array or object), while Codex/Chat histories may carry content parts or an
+// already converted image payload. Text survives; image parts are converted to
+// a short text reference so the existing image-note path can still explain them.
+func normalizeOpenCodeGoResponsesToolOutput(body []byte, model string) []byte {
+	if !isOpenCodeGoSubQSavantModel(model) {
+		return body
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return body
+	}
+	input, _ := payload["input"].([]any)
+	if len(input) == 0 {
+		return body
+	}
+	changed := false
+	for _, raw := range input {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		switch strings.TrimSpace(stringValue(item["type"])) {
+		case "function_call_output", "custom_tool_call_output", "tool_search_output":
+			output := item["output"]
+			if _, ok := output.(string); ok {
+				continue
+			}
+			item["output"] = responsesContentToString(output)
+			changed = true
+		}
+	}
+	if !changed {
+		return body
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return body
+	}
+	return encoded
+}
+
 // openCodeGoNativeResponsesModel 判断模型在 OpenCode Go 上是否原生走 /responses 端点。
 // OpenCode Go 的 deepseek/glm/kimi/hy 等模型仅原生支持 chat-completions，走 /responses 兼容层
 // 在长上下文或 Codex 工具调用下容易异常；SubQ 和 gpt/grok/muse/o-series 走原生 /responses。
