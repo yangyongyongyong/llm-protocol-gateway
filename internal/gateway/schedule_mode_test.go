@@ -156,3 +156,31 @@ func TestScheduleModeSpreadSurvivesASchemeSwitch(t *testing.T) {
 		t.Fatal("switching back must not keep spread")
 	}
 }
+
+func TestScheduleModePatchKeepsThinkingDepthOverride(t *testing.T) {
+	t.Parallel()
+	router := scheduleModeRouter(t)
+	if _, err := router.UpdateAPIKey("k1", domain.APIKey{
+		Enabled: true, StreamEnabled: true, ScheduleMode: scheduleModeLeastUsed, ThinkingDepthOverride: "max",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := router.UpdateAPIKey("k1", domain.APIKey{
+		Enabled: true, StreamEnabled: true, ScheduleMode: scheduleModeProviderIndex,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.ThinkingDepthOverride != "max" {
+		t.Fatalf("switching schedule mode cleared thinking depth: %q", updated.ThinkingDepthOverride)
+	}
+	changed, err := router.UpdateAPIKey("k1", domain.APIKey{
+		Enabled: true, StreamEnabled: true, ScheduleMode: scheduleModeProviderIndex, ThinkingDepthOverride: "high",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed.ThinkingDepthOverride != "high" {
+		t.Fatalf("explicit thinking depth update was ignored: %q", changed.ThinkingDepthOverride)
+	}
+}

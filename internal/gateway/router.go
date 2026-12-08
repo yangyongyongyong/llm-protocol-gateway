@@ -1235,7 +1235,12 @@ func (r *Router) UpdateAPIKey(keyID string, patch domain.APIKey) (domain.APIKey,
 		if patch.ModelAliases != nil {
 			updated.ModelAliases = normalizeModelAliases(patch.ModelAliases)
 		}
-		updated.ThinkingDepthOverride = strings.TrimSpace(patch.ThinkingDepthOverride)
+		// A PATCH that touches only scheduling/route fields must not erase the
+		// key-level thinking depth. The console sends the field explicitly when
+		// the user changes it; an absent field means "keep what was there".
+		if strings.TrimSpace(patch.ThinkingDepthOverride) != "" {
+			updated.ThinkingDepthOverride = strings.TrimSpace(patch.ThinkingDepthOverride)
+		}
 		updated.MaxOutputTokens = normalizeMaxOutputTokens(patch.MaxOutputTokens)
 		updated.FirstPacketTimeoutSec = clampFirstPacketTimeoutSec(patch.FirstPacketTimeoutSec)
 		updated.SameProviderRetries = clampSameProviderRetries(patch.SameProviderRetries)
