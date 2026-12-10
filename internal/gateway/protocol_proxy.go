@@ -282,7 +282,14 @@ func (s *Server) retryResponsesWithoutReasoningIfNeeded(
 		response.Body = io.NopCloser(bytes.NewReader(errBody))
 		return response
 	}
-	if readErr != nil || !responsesErrorLooksLikeEncryptedContent(errBody) {
+	if readErr != nil {
+		return restore()
+	}
+	// 两种"回放的历史推理无效"错误都走同一整流：
+	//  - encrypted_content 由上一个后端签发（OpenAI invalid_encrypted_content）；
+	//  - thought signature 由 Gemini 针对项目+会话签发，换后端/换账号后失效
+	//    （"invalid thought signature for this project; start a new conversation"）。
+	if !responsesErrorLooksLikeEncryptedContent(errBody) && !shouldRectifyThinkingSignature(errBody) {
 		return restore()
 	}
 	strippedBody, changed := stripResponsesInputReasoning(body)
@@ -515,6 +522,15 @@ func (s *Server) proxyConvertedThroughChat(w http.ResponseWriter, r *http.Reques
 	// before the stream flag was forced to true for an upstream that refuses
 	// non-stream calls (see handleClaudeMessages).
 	ctx := r.Context()
+	// Gemini 兼容上游拒绝 Chat tools 上的 OpenAI strict 字段（HTTP 400:
+	// "google cannot guarantee OpenAI strict function schema semantics"）。
+	// 转换期已按 strict 语义关闭 schema，这里再删掉字段本身，避免上游拒收。
+	if !providerSupportsOpenAIStrict(provider, model) {
+		if tools, ok := chatReq["tools"].([]any); ok {
+			stripChatToolStrict(tools)
+			markTimingFlag(ctx, timingFlagStrictDowngraded)
+		}
+	}
 	upstreamBody, err := json.Marshal(chatReq)
 	if err != nil {
 		return 0, TokenUsage{}, nil, err

@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/luca/llm-protocol-gateway/internal/domain"
 )
 
 // chatToolCallIDs gives every tool call that arrived with no id one, and the tool
@@ -606,15 +608,65 @@ func responsesToolToOpenAIChat(tool map[string]any) map[string]any {
 // copyStrictToChatTool keeps strict mode when crossing into Chat form, where the
 // flag lives at both the tool and the nested function level depending on the
 // upstream. Without it a strict client silently lost its schema guarantee.
+//
+// Google 的 Gemini 兼容层不接受 strict 字段，会直接 400：
+// "google cannot guarantee OpenAI strict function schema semantics"。
+// 对这类上游改为和 Claude 路径一致的等价表达：关闭 schema
+// （additionalProperties=false + 全 required）后删掉 strict 字段。
 func copyStrictToChatTool(out, fn map[string]any, carriers ...map[string]any) {
 	for _, carrier := range carriers {
 		if carrier == nil {
 			continue
 		}
-		if strict, ok := carrier["strict"].(bool); ok {
-			fn["strict"] = strict
-			out["strict"] = strict
-			return
+		strict, ok := carrier["strict"].(bool)
+		if !ok {
+			continue
+		}
+		if strict {
+			// 先把 schema 按 OpenAI 语义收紧：这样即便某个上游（Gemini）
+			// 不接受 strict 字段、需要删掉它，严格约束仍然保留在 schema 里。
+			if schema, ok := fn["parameters"].(map[string]any); ok {
+				closeObjectSchema(schema)
+			}
+		}
+		fn["strict"] = strict
+		out["strict"] = strict
+		return
+	}
+}
+
+// providerSupportsOpenAIStrict reports whether the upstream accepts the OpenAI
+// `strict` flag on Chat tools.
+//
+// 判断必须按"实际目标模型"而不是只看 base_url：OpenCode Go、ty-pod 这类
+// 聚合上游的 base_url 是自己的域名，但请求 gemini-* 模型时会转发给 Google，
+// Google 明确拒绝该字段（HTTP 400 "google cannot guarantee OpenAI strict
+// function schema semantics"）。只看域名会漏掉这些最常见的报错来源。
+func providerSupportsOpenAIStrict(provider domain.Provider, model string) bool {
+	base := strings.ToLower(strings.TrimSpace(provider.BaseURL))
+	if strings.Contains(base, "googleapis.com") || strings.Contains(base, "generativelanguage") {
+		return false
+	}
+	// 模型名里的 gemini 是可靠信号：Google 只对自家模型做这项校验，
+	// 聚合上游把 gemini-* 转发给 Google 时同样会拒绝。
+	if strings.Contains(strings.ToLower(strings.TrimSpace(model)), "gemini") {
+		return false
+	}
+	return true
+}
+
+// stripChatToolStrict removes the OpenAI `strict` flag from Chat tool objects
+// after the schema has already been closed, so Gemini-compatible upstreams
+// accept the request without losing the strict guarantee.
+func stripChatToolStrict(tools []any) {
+	for _, item := range tools {
+		tool, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		delete(tool, "strict")
+		if fn, ok := tool["function"].(map[string]any); ok {
+			delete(fn, "strict")
 		}
 	}
 }

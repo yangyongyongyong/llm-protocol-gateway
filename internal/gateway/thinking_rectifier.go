@@ -80,6 +80,20 @@ func shouldRectifyThinkingSignature(body []byte) bool {
 		(strings.Contains(lower, "not valid") || strings.Contains(lower, "invalid")) {
 		return true
 	}
+	// 场景1c：Gemini 直连渠道要求丢弃历史签名后换新会话重试。
+	// 例："upstream_error: invalid thought signature for this project;
+	//      start a new conversation"
+	// 签名由 Gemini 针对"项目 + 会话"签发，网关无法伪造；剥离回放的历史
+	// reasoning 后重发等价于换新会话，对客户端透明。
+	if strings.Contains(lower, "thought signature") &&
+		strings.Contains(lower, "start a new conversation") {
+		return true
+	}
+	// 场景1d：同义措辞（"signature" 与 "new conversation" 同时出现）。
+	if strings.Contains(lower, "signature") &&
+		strings.Contains(lower, "new conversation") {
+		return true
+	}
 	// 场景5b：signature 字段不被下游接受（第三方渠道，对齐 cc-switch）
 	// 例："xxx.signature: Extra inputs are not permitted"
 	if strings.Contains(lower, "signature") &&

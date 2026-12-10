@@ -26,6 +26,7 @@ const (
 	// finished with a stop_reason but no visible output at all: the client got
 	// an empty answer, and nothing else in the pipeline is able to say so.
 	timingFlagThinkingOnlyEmptyTurn timingFlag = "thinking_only_empty_turn"
+	timingFlagStrictDowngraded      timingFlag = "strict_downgraded"
 )
 
 type timingContextKey struct{}
