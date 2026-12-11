@@ -343,16 +343,54 @@ func mapResponsesStatusToClaudeStopReason(status, incompleteReason string, hasTo
 
 // responsesToClaudeResponseDirect converts a non-streamed Responses response
 // directly into an Anthropic Messages response.
+// responsesStatusFailure 描述一个没有 error 对象、但 status 表明失败的
+// Responses 体；返回空串表示不是失败（或只是 max_output_tokens 这类正常截断）。
+func responsesStatusFailure(payload map[string]any) string {
+	status := strings.ToLower(strings.TrimSpace(stringValue(payload["status"])))
+	if status == "" {
+		return ""
+	}
+	reason := ""
+	if details, ok := payload["incomplete_details"].(map[string]any); ok {
+		reason = strings.ToLower(strings.TrimSpace(stringValue(details["reason"])))
+	}
+	if reason == "" {
+		if errObj, ok := payload["error"].(map[string]any); ok {
+			reason = strings.ToLower(strings.TrimSpace(firstNonEmpty(stringValue(errObj["code"]), stringValue(errObj["message"]))))
+		}
+	}
+	switch status {
+	case "failed", "cancelled", "canceled":
+		if reason != "" {
+			return "response " + status + ": " + reason
+		}
+		return "response " + status
+	case "incomplete":
+		// max_output_tokens 等正常截断不是错误，交给常规解析保留内容。
+		if reason == "content_filter" {
+			return "response incomplete: content_filter"
+		}
+	}
+	return ""
+}
+
 func responsesToClaudeResponseDirect(responsesBody []byte, model string) ([]byte, TokenUsage, error) {
 	var payload map[string]any
 	if err := json.Unmarshal(responsesBody, &payload); err != nil {
 		return nil, TokenUsage{}, err
 	}
-	if errorValue, ok := payload["error"]; ok {
+	if errorValue, ok := payload["error"]; ok && errorValue != nil {
 		return responsesErrorValueToClaudeDirect(errorValue, model)
 	}
 	if detail := strings.TrimSpace(stringValue(payload["detail"])); detail != "" {
 		return responsesErrorValueToClaudeDirect(detail, model)
+	}
+	// Responses 失败体有时没有 error 对象（"error": null）而是 status:"failed"
+	// 加 incomplete_details：SubQ 的内容策略过滤就是这样返回的。不在这里把
+	// 原因取出来，转换后会退化成 "upstream request failed" 占位符，日志和
+	// 客户端都看不出到底为什么失败。
+	if failure := responsesStatusFailure(payload); failure != "" {
+		return responsesErrorValueToClaudeDirect(map[string]any{"type": "api_error", "message": failure}, model)
 	}
 
 	content := make([]any, 0, 4)

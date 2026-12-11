@@ -344,3 +344,25 @@ func TestClaudeToResponsesRequestFloorsTinyOutputBudget(t *testing.T) {
 		})
 	}
 }
+
+// SubQ 的内容策略过滤返回 200 + status:"failed" + error:null；转换时必须把
+// incomplete_details.reason 带出来，不能退化成 "upstream request failed"。
+func TestResponsesFailedBodyKeepsTheReason(t *testing.T) {
+	body := []byte(`{"id":"resp_1","object":"response","status":"failed","error":null,"incomplete_details":{"reason":"content_filter"},"output":[]}`)
+	out, _, err := responsesToClaudeResponseDirect(body, "subq-savant-1.4-free")
+	if err != nil {
+		t.Fatalf("convert: %v", err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(out, &payload); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	errObj, _ := payload["error"].(map[string]any)
+	msg := stringValue(errObj["message"])
+	if !strings.Contains(msg, "content_filter") {
+		t.Fatalf("error message = %q, want the content_filter reason", msg)
+	}
+	if strings.Contains(msg, "upstream request failed") {
+		t.Fatalf("error message kept the placeholder: %q", msg)
+	}
+}
