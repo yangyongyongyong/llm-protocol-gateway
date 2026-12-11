@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/luca/llm-protocol-gateway/internal/domain"
@@ -62,18 +63,17 @@ func TestClaudeStopSequencesMatchOnResponsesUpstream(t *testing.T) {
 	}
 }
 
-// Claude→Responses 的 proxy 全链路：上游收到的 Responses 请求体里没有 stop，
-// 但回给客户端的正文仍按客户的 stop_sequences 报 stop_sequence。
+// Claude 客户端 + Responses 上游的非流式链路：上游返回 Responses 正文，
+// 客户端必须拿到 Claude 正文；客户的 stop_sequences 由网关本地回填。
 func TestResponsesToClaudeProxyHonoursClientStopSequences(t *testing.T) {
 	var sent []byte
-	// The probe upstream answers in Claude shape (what a Claude-protocol provider
-	// returns); the gateway's direct converter turns it into the Responses answer.
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		sent, _ = io.ReadAll(r.Body)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-5",` +
-			`"content":[{"type":"text","text":"answer END"}],"stop_reason":"end_turn",` +
-			`"usage":{"input_tokens":5,"output_tokens":7}}`))
+		_, _ = w.Write([]byte(`{"id":"resp_1","object":"response","status":"completed",` +
+			`"model":"gpt-5","output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed",` +
+			`"content":[{"type":"output_text","text":"answer END"}]}],` +
+			`"usage":{"input_tokens":5,"output_tokens":7,"total_tokens":12}}`))
 	}))
 	defer upstream.Close()
 
@@ -109,7 +109,54 @@ func TestResponsesToClaudeProxyHonoursClientStopSequences(t *testing.T) {
 	if err := json.Unmarshal(body, &answer); err != nil {
 		t.Fatalf("answer body: %v (%s)", err, body)
 	}
-	if answer["status"] != "completed" || answer["stop_sequence"] != "END" {
-		t.Fatalf("answer status/stop_sequence = %#v / %#v, want completed / END", answer["status"], answer["stop_sequence"])
+	if answer["type"] != "message" {
+		t.Fatalf("client must receive a Claude-shaped body, got %s", body)
+	}
+	content, _ := answer["content"].([]any)
+	if !strings.Contains(claudeBlocksVisibleText(content), "answer") {
+		t.Fatalf("answer content lost: %s", body)
+	}
+	if answer["stop_reason"] != "stop_sequence" || answer["stop_sequence"] != "END" {
+		t.Fatalf("answer stop_reason/stop_sequence = %#v / %#v, want stop_sequence / END",
+			answer["stop_reason"], answer["stop_sequence"])
+	}
+}
+
+// SubQ 的内容过滤返回 200 + status:"failed" + error:null：Claude 客户端必须
+// 收到 Claude 形状的错误体，并带上 incomplete_details.reason，而不是一个
+// Responses 形状的 "upstream request failed" 占位符。
+func TestResponsesFailedBodyReachesClaudeClientAsClaudeError(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"resp_1","object":"response","status":"failed","error":null,` +
+			`"incomplete_details":{"reason":"content_filter"},"output":[]}`))
+	}))
+	defer upstream.Close()
+
+	provider := domain.Provider{
+		ID: "p_resp", Name: "resp", Protocol: domain.ProtocolOpenAIResponses,
+		BaseURL: upstream.URL, APIKeySource: "literal:test-secret",
+	}
+	server := NewServer(NewRouter(domain.GatewayState{Providers: []domain.Provider{provider}}), monitor.NewStore())
+	claudeReq := map[string]any{
+		"model":      "claude-sonnet-4-5",
+		"max_tokens": 64,
+		"messages":   []any{map[string]any{"role": "user", "content": "hi"}},
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	_, _, body, _ := server.proxyResponsesToClaudeMessages(rec, req, provider, "gpt-5", claudeReq, false)
+
+	var answer map[string]any
+	if err := json.Unmarshal(body, &answer); err != nil {
+		t.Fatalf("answer body: %v (%s)", err, body)
+	}
+	if answer["type"] != "error" {
+		t.Fatalf("client must receive a Claude error body, got %s", body)
+	}
+	errObj, _ := answer["error"].(map[string]any)
+	msg := stringValue(errObj["message"])
+	if !strings.Contains(msg, "content_filter") {
+		t.Fatalf("error message = %q, want content_filter", msg)
 	}
 }

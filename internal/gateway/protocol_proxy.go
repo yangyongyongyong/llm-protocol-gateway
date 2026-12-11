@@ -618,7 +618,15 @@ func (s *Server) proxyResponsesToClaudeMessages(w http.ResponseWriter, r *http.R
 	// 回包时本地匹配回填：直接转换器看不到客户端原始字段，只能从这里注入。
 	r, clientStopSequences := rememberConvertedStopSequences(r, claudeReq["stop_sequences"])
 	return s.proxyConvertedThroughResponses(w, r, provider, model, responsesReq, skipIncomingAuth, func(body []byte, model string) ([]byte, TokenUsage, error) {
-		return claudeToResponsesResponseDirect(body, model, nil, clientStopSequences...)
+		// 上游是 Responses、客户端是 Claude：必须用 Responses→Claude 的直接
+		// 转换器。这里曾误用 claudeToResponsesResponseDirect（反方向），把
+		// Claude 客户端拿到的 200 正文转成了 Responses 形状，客户端解析失败，
+		// 表现为「模型不可用」——SubQ 这类原生 Responses 上游全部中招。
+		converted, usage, err := responsesToClaudeResponseDirect(body, model)
+		if err != nil {
+			return converted, usage, err
+		}
+		return fillClaudeStopSequence(converted, clientStopSequences), usage, nil
 	}, streamResponsesToClaudeEventsDirect)
 }
 

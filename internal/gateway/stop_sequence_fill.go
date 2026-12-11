@@ -252,3 +252,36 @@ func sanitizeClaudeStopSequencesBody(body []byte) []byte {
 	}
 	return rewritten
 }
+
+// fillClaudeStopSequence 在转换后的 Claude 正文上按客户端 stop_sequences
+// 本地回填 stop_reason / stop_sequence：Responses 上游看不到这些序列，网关
+// 只能自己匹配。返回新正文；没有变化时原样返回。
+func fillClaudeStopSequence(claudeBody []byte, sequences []string) []byte {
+	if len(sequences) == 0 {
+		return claudeBody
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(claudeBody, &payload); err != nil {
+		return claudeBody
+	}
+	if stringValue(payload["type"]) == "error" {
+		return claudeBody
+	}
+	content, _ := payload["content"].([]any)
+	stopReason := stringValue(payload["stop_reason"])
+	nextReason, sequence := claudeStopReasonWithSequence(stopReason, claudeBlocksVisibleText(content), sequences)
+	if nextReason == stopReason && sequence == nil {
+		return claudeBody
+	}
+	payload["stop_reason"] = nextReason
+	if sequence != nil {
+		payload["stop_sequence"] = sequence
+	} else {
+		delete(payload, "stop_sequence")
+	}
+	out, err := json.Marshal(payload)
+	if err != nil {
+		return claudeBody
+	}
+	return out
+}
