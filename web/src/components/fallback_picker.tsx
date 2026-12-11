@@ -125,6 +125,10 @@ export function FallbackProviderPicker({providers, providerGroups = [], selected
   );
 
   // 左侧永远显示全部 Provider：同一行可以反复加入，形成 p1/p2/... 的独立节点。
+  //
+  // 渲染只保留真正有意义的层级：带管理员分组的 Provider 才显示分组标题；
+  // 没有分组的直接平铺 Provider 行，不再用品牌兜底分组多套一层头。品牌分组
+  // 仍用于搜索和顶部筛选胶囊，所以筛选口径不变。
   const narrow = React.useCallback((list: Provider[]) => {
     const allGroups = groupProvidersByBrand(list, providerGroups);
     const groupTitleByKey = new Map(allGroups.map((group) => [group.key, group.title]));
@@ -138,8 +142,40 @@ export function FallbackProviderPicker({providers, providerGroups = [], selected
       icon: group.icon,
       count: group.items.length,
     }));
-    const sections = groupProvidersByBrand(matched, providerGroups).filter((group) => !groupKey || group.key === groupKey);
-    const shown = sections.flatMap((group) => group.items);
+    const shown = matched.filter((item) => {
+      if (!groupKey) return true;
+      const key = providerSelectionGroup(item, providerGroups)?.key || providerGroupLabel(item);
+      return key === groupKey;
+    });
+    const grouped = new Map<string, {key: string; title: string; icon: string; items: Provider[]; header: boolean}>();
+    const ungrouped: Provider[] = [];
+    for (const provider of shown) {
+      const managed = providerSelectionGroup(provider, providerGroups);
+      if (!managed) {
+        ungrouped.push(provider);
+        continue;
+      }
+      const section = grouped.get(managed.key);
+      if (section) {
+        section.items.push(provider);
+        continue;
+      }
+      grouped.set(managed.key, {
+        key: managed.key,
+        title: managed.title,
+        icon: providerIcon(provider),
+        items: [provider],
+        header: true,
+      });
+    }
+    const sections = [...grouped.values()].sort((left, right) => {
+      const leftIndex = providerGroups.findIndex((group) => `provider-group:${group.id}` === left.key);
+      const rightIndex = providerGroups.findIndex((group) => `provider-group:${group.id}` === right.key);
+      return (leftIndex < 0 ? Number.MAX_SAFE_INTEGER : leftIndex) - (rightIndex < 0 ? Number.MAX_SAFE_INTEGER : rightIndex);
+    });
+    if (ungrouped.length > 0) {
+      sections.push({key: '__ungrouped__', title: '', icon: '', items: ungrouped, header: false});
+    }
     return {matched, shown, groups, sections};
   }, [query, groupKey, providerGroups]);
   const left = narrow(providers);
@@ -311,14 +347,16 @@ export function FallbackProviderPicker({providers, providerGroups = [], selected
               const groupIds = group.items.map((item) => item.id);
               return (
                 <div className="fpp-group" key={group.key}>
-                  <ProviderGroupHeader
-                    title={group.title}
-                    count={group.items.length}
-                    icon={group.icon}
-                    picked={groupPickState(group.items, pickedLeft)}
-                    hint="勾选整组后，再点下方「加入备选」"
-                    onToggle={(checked) => setPickedLeft((current) => selectionToggleGroup(current, groupIds, checked))}
-                  />
+                  {group.header ? (
+                    <ProviderGroupHeader
+                      title={group.title}
+                      count={group.items.length}
+                      icon={group.icon}
+                      picked={groupPickState(group.items, pickedLeft)}
+                      hint="勾选整组后，再点下方「加入备选」"
+                      onToggle={(checked) => setPickedLeft((current) => selectionToggleGroup(current, groupIds, checked))}
+                    />
+                  ) : null}
                   {group.items.map((provider) => {
                     const picked = pickedLeft.includes(provider.id);
                     const used = countById[provider.id] || 0;
