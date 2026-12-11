@@ -510,21 +510,25 @@ export function ApiKeyDetailPanel({
                     ? 'Codex 选 pN[1m] 或 pN[4m] 都固定请求第 N 行。后缀只决定客户端的上下文预算，请按行绑定支持该窗口的模型。'
                     : '同一段对话仍然钉在它已建好缓存的账号上（会话粘性优先于调度模式）；被标记「异常」的候选永远排在最后，但不会被跳过。'
                 }</div>
-                <div className="field" style={{ marginTop: 10 }}>
-                  <Switch
-                    checked={keyItem.sessionAffinityDisabled !== true}
-                    label="会话粘滞"
-                    disabled={saving}
-                    onChange={(value) => void onUpdateField(keyItem, 'sessionAffinityDisabled', !value)}
-                  />
-                  <div className="hint-text">{
-                    (keyItem.scheduleMode || '') === 'provider_index'
-                      ? 'provider_index 本来就不读取会话粘滞；这个开关会保留给切回其他调度模式时使用。'
-                      : '关闭后不沿用会话历史和 Key 粘滞位，每一轮都按调度模式重新选择；已有会话记录会保留，重新开启后在有效期内继续生效。'
-                  }</div>
-                </div>
               </div>
             ) : null}
+            {/* 粘滞开关不跟「有没有备选」绑定：没有备选时它只是暂时无目标可切，
+                但用户仍应能在这里找到并预设自己的偏好。 */}
+            <div className="field" style={{ marginTop: 10 }}>
+              <Switch
+                checked={keyItem.sessionAffinityDisabled !== true}
+                label="会话粘滞"
+                disabled={saving}
+                onChange={(value) => void onUpdateField(keyItem, 'sessionAffinityDisabled', !value)}
+              />
+              <div className="hint-text">{
+                fallbackIds.length === 0
+                  ? '当前只有首选 Provider，粘滞没有可切换的目标；配置备选后会按这里的开关生效。'
+                  : (keyItem.scheduleMode || '') === 'provider_index'
+                    ? 'provider_index 本来就不读取会话粘滞；这个开关会保留给切回其他调度模式时使用。'
+                    : '关闭后不沿用会话历史和 Key 粘滞位，每一轮都按调度模式重新选择；已有会话记录会保留，重新开启后在有效期内继续生效。'
+              }</div>
+            </div>
             {/* 额度也是「这把 Key 能干什么」的治理项，和调度放同一节。 */}
             <ApiKeyQuotaSection
               keyItem={keyItem}
