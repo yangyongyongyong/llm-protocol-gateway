@@ -186,6 +186,13 @@ func classifyProviderFailover(status int, body []byte, transportErr error, fiveH
 			return maybeDowngradeHardUsage(failoverHard, fmt.Sprintf("http_%d_usage", status), fiveHourUtil)
 		}
 		return failoverSoft, fmt.Sprintf("http_%d", status)
+	case status >= 520 && status <= 526, status == 530:
+		// Cloudflare origin errors (520-526, 530). 524 in particular is the
+		// "origin did not answer before the edge timeout" page: the upstream
+		// gateway or its origin is slow, not this request's prompt. Treat it
+		// like 502/503/504 so the next candidate gets a chance instead of
+		// handing the HTML error page to the client.
+		return failoverSoft, fmt.Sprintf("http_%d", status)
 	case status == http.StatusBadGateway || status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout:
 		return failoverSoft, fmt.Sprintf("http_%d", status)
 	case status == http.StatusUnauthorized || status == http.StatusForbidden:
@@ -207,6 +214,12 @@ func classifyProviderFailover(status int, body []byte, transportErr error, fiveH
 		}
 		if workBuddyPromptRefused(status, body) {
 			return failoverPromptRefusal, "prompt_refused"
+		}
+		if mediaRefusalText(msg) {
+			// The upstream's media/MIME adapter turned the request away. It is a
+			// property of that upstream's conversion, not the account: advance to
+			// the next candidate without resting anyone.
+			return failoverPromptRefusal, "media_refused"
 		}
 		return failoverNone, ""
 	default:
@@ -243,6 +256,17 @@ func busyRefusalText(msg string) bool {
 		strings.Contains(msg, "10605") ||
 		strings.Contains(msg, "is busy") ||
 		strings.Contains(msg, "排进队列")
+}
+
+// mediaRefusalText matches the Gemini-family refusal for a content part whose
+// media URI or MIME type its adapter cannot use. Different upstreams expose
+// different media support, so the request is advanced down the chain instead
+// of being blamed on the account.
+func mediaRefusalText(msg string) bool {
+	if strings.Contains(msg, "invalid media uri") || strings.Contains(msg, "invalid mime") {
+		return true
+	}
+	return strings.Contains(msg, "invalid_parameter") && strings.Contains(msg, "media")
 }
 
 func maybeDowngradeHardUsage(class failoverClass, reason string, fiveHourUtil *float64) (failoverClass, string) {

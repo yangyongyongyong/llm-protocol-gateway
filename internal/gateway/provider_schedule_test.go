@@ -351,6 +351,19 @@ func TestFailoverStillTriesAllWhenEverythingIsMarkedUnavailable(t *testing.T) {
 	}
 }
 
+// Cloudflare's 524 is an origin timeout, not an answer. It must advance the
+// chain like 502/503/504 instead of being returned to the client as a page.
+func TestFailoverAdvancesOnCloudflareTimeout(t *testing.T) {
+	f := newFailoverFixture(t, 524, 0, "")
+	rec := f.request(t)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected the backup to serve after a 524, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if f.backup.Load() != 1 {
+		t.Fatalf("expected exactly one backup hit, got %d", f.backup.Load())
+	}
+}
+
 // A plain 500 is a request-shaped failure, not a provider-shaped one: it must
 // not burn the fallback chain.
 func TestFailoverDoesNotAdvanceOnNonFailoverStatus(t *testing.T) {
