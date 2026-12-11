@@ -313,3 +313,34 @@ func TestResponsesToClaudeDropsTrailingThinking(t *testing.T) {
 		}
 	}
 }
+
+// Claude Code 的权限分类器会发 max_tokens: 1 的小请求；OpenCode Go 的 SubQ
+// 上游要求 max_output_tokens >= 16，转换时必须兜底下限，否则这类请求全部
+// 400，表现为分类器不可用、工具调用被拦。
+func TestClaudeToResponsesRequestFloorsTinyOutputBudget(t *testing.T) {
+	cases := []struct {
+		name  string
+		input any
+		want  any
+	}{
+		{"one", float64(1), responsesMinOutputTokens},
+		{"eight", float64(8), responsesMinOutputTokens},
+		{"sixteen", float64(16), float64(16)},
+		{"large", float64(4096), float64(4096)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := map[string]any{
+				"max_tokens": tc.input,
+				"messages":   []any{map[string]any{"role": "user", "content": "hi"}},
+			}
+			out, err := claudeToResponsesRequestDirect(req, "subq-savant-1.4-free")
+			if err != nil {
+				t.Fatalf("convert: %v", err)
+			}
+			if got := out["max_output_tokens"]; got != tc.want {
+				t.Fatalf("max_output_tokens = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

@@ -253,6 +253,22 @@ func claudeThinkingToResponsesEffort(claudeReq map[string]any) string {
 	return ""
 }
 
+// responsesMinOutputTokens 是 Claude→Responses 转换允许的最小输出预算。
+//
+// 客户端（Claude Code 的权限分类器等）会发 max_tokens: 1～8 的小请求；
+// OpenCode Go 的 SubQ 上游明确要求 max_output_tokens >= 16，原样转发会让
+// 这类请求全部 400，表现为分类器不可用、工具调用被拦。16 个 token 对任何
+// 上游都无害，因此在这里统一兜底。
+const responsesMinOutputTokens = 16
+
+// clampResponsesOutputTokens 把小于下限的正整数抬到下限，其余原样返回。
+func clampResponsesOutputTokens(value any) any {
+	if n, ok := intFromAny(value); ok && n > 0 && n < responsesMinOutputTokens {
+		return responsesMinOutputTokens
+	}
+	return value
+}
+
 // claudeToResponsesRequestDirect converts an Anthropic Messages request directly
 // into an OpenAI Responses request (no Chat intermediate).
 func claudeToResponsesRequestDirect(claudeReq map[string]any, model string) (map[string]any, error) {
@@ -273,7 +289,7 @@ func claudeToResponsesRequestDirect(claudeReq map[string]any, model string) (map
 	responsesReq["input"] = input
 
 	if maxTokens, exists := claudeReq["max_tokens"]; exists {
-		responsesReq["max_output_tokens"] = maxTokens
+		responsesReq["max_output_tokens"] = clampResponsesOutputTokens(maxTokens)
 	}
 	if stream, ok := claudeReq["stream"].(bool); ok && stream {
 		responsesReq["stream"] = true
