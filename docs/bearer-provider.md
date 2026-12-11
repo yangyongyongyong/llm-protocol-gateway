@@ -121,6 +121,16 @@ Responses 客户端（Codex）转 OpenAI Chat 时，网关会对两类常见 400
 
 > 注意：普通的 400（如 thinking 块签名类错误）**不会** failover / 标记异常——它们由 thinking
 > 整流器就地修复重试，见 `internal/gateway/thinking_rectifier.go`。
+>
+> **Responses 的历史推理不可移植**：客户端回放的历史 `reasoning` 可能由另一个账号/后端签发，
+> 通用 Responses 上游会报 `Referenced reasoning item ... was not found or has expired`
+> 或 `invalid_encrypted_content`。网关在收到这类 400 后自动去掉历史 reasoning 项重试一次，
+> 不需要为每个新模型单独适配；reasoning 只是内部推理态，不丢用户消息或工具结果。
+>
+> **工具 schema 的 strict 元数据**：Responses 直通前会递归补齐 function/custom 工具对象
+> 的 `additionalProperties` 与 `required`。部分兼容上游（如 muse）即使没有显式 strict，
+> 也会要求嵌套对象声明这些字段；这是通用协议兼容，不按模型名特判。
+>
 > 打标时 app log 会写 `provider marked unavailable kind=soft|hard reason=...`。
 
 ### 5.3 异常后的周期性重探
@@ -251,8 +261,16 @@ Provider 上的 `maxConcurrentRequests` + `queueWaitSeconds`：
 每次请求把决策过程记进请求日志的 `analysis` 里（与上下文统计同一个 JSON，无需新表）：
 `scheduleMode` / `candidates`（排好序的候选）/ `sessionPinned` / `attempts[]`
 （每个候选：provider、model、status、`reason`、耗时、`deferred` 回答被丢弃、`skipped` 根本没发出）。
-控制台在 API 日志详情的「调度轨迹」里逐条列出；早于该功能的日志没有这些字段，
+控制台在 API 日志详情的「调度轨迹」里逐条列出；主表 Provider 列还会直接显示红色的「失败 N」：
+只要某次请求真的有候选发出过并失败（HTTP 非 2xx、直通失败、连接错误、首包超时、回答被丢弃），
+不必点开详情就能看到失败次数，悬停可看每个失败候选的 Provider、模型、状态码和错误摘要。
+被跳过（未授权/未锁定模型）或客户端主动断开的不算失败。早于该功能的日志没有这些字段，
 页面直说"未记录"，不补一个看起来像真相的空链。reason 取值见 `internal/gateway/schedule_trace.go`。
+
+### 6.7 等待上游首包时的 SSE 心跳
+流式请求（包括下游网关经 `/__peer/chat/completions` 的直通）如果 10 秒内还没等到上游任何响应，网关会先向下游提交 `200 + text/event-stream`，之后每 15 秒写一条 `: ping` 注释帧，直到上游真正开始返回。这样 Cloudflare 等反代不会把长时间静默的源站连接当成空闲连接掐掉。
+
+代价是响应已提前提交：若上游随后失败，客户端收到的是对应协议的 SSE error 帧，而不是原始 HTTP 状态码；快速请求仍在 10 秒宽限内走普通 HTTP 错误与故障转移路径。心跳本身不计入 TTFT。
 
 ---
 

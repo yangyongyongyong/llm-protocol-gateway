@@ -27,6 +27,10 @@ const (
 	// an empty answer, and nothing else in the pipeline is able to say so.
 	timingFlagThinkingOnlyEmptyTurn timingFlag = "thinking_only_empty_turn"
 	timingFlagStrictDowngraded      timingFlag = "strict_downgraded"
+	// Responses 历史状态不可移植时的两次回退：先去掉 reasoning，再把工具历史
+	// 展平。分开记，日志才能回答“第二次到底有没有执行”。
+	timingFlagReasoningStripRetry     timingFlag = "reasoning_strip_retry"
+	timingFlagToolHistoryFlattenRetry timingFlag = "tool_history_flatten_retry"
 )
 
 type timingContextKey struct{}

@@ -126,3 +126,17 @@ func TestRequestIsStreaming(t *testing.T) {
 		t.Fatal("Accept: text/event-stream must count")
 	}
 }
+
+func TestRequestBodyIsStreaming(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	if !requestBodyIsStreaming(req, []byte(`{"stream":true}`)) {
+		t.Fatal("stream:true body must count")
+	}
+	if requestBodyIsStreaming(req, []byte(`{"stream":false}`)) {
+		t.Fatal("stream:false body must not count")
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	if !requestBodyIsStreaming(req, []byte(`not-json`)) {
+		t.Fatal("Accept header must count when the body is unparsable")
+	}
+}

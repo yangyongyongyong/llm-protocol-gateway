@@ -54,6 +54,26 @@ func (s *Server) servePeerProtocolWithLogModel(w http.ResponseWriter, r *http.Re
 		recorded []byte
 		callErr  error
 	)
+	// 对端直通不经过 executeProtocolFlowWithFailover，必须在这里单独挂预流心跳：
+	// 上游长时间不回首包时，先向下游提交 SSE 并持续发 ": ping"，避免 Cloudflare
+	// 或下游客户端把静默连接掐掉。快速请求仍在 10 秒宽限内走普通 HTTP 状态。
+	var pre *preStreamHeartbeat
+	if requestBodyIsStreaming(r, payload) {
+		pre = newPreStreamHeartbeat(w, provider.Protocol)
+		w = pre
+	}
+	defer func() {
+		if pre == nil {
+			return
+		}
+		if callErr != nil && pre.HeartbeatStarted() && !isClientCanceled(r, callErr) {
+			pre.WriteError(callErr)
+		}
+		pre.Stop()
+		if pre.HeartbeatStarted() {
+			s.logs.AddApp("info", "peer pre-stream heartbeat used", fmt.Sprintf("gateway=%s elapsed=%s", account.gatewayIDValue(), time.Since(started).Round(time.Second)))
+		}
+	}()
 	// 按 provider 的协议选直通函数。上游 payload 的协议在选 provider 时已经
 	// 对齐过（见 selectPeerProvider），所以这里不存在"协议对不上"的分支。
 	switch provider.Protocol {
@@ -133,18 +153,22 @@ func (s *Server) servePeerConverted(
 
 // recordPeerRequestLog 记一条对端请求。
 //
-// 父网关这一侧只留用量，不留正文：那一次对话是子网关的用户跟模型说的，
-// 父网关既不是它的服务对象，也没有留存它的理由——"只统计透传过来的用量"
-// 正是当初定下的边界。所以请求正文一栏只写 provider 与模型（足够对上账），
-// 响应正文留空；链路上的 ingress 标记照常写，用量与状态照常写。
+// 正常成功的对端对话只留用量，不留正文：那一次对话是子网关的用户跟模型说的，
+// 父网关不是它的服务对象。但只要本次失败（HTTP 非 2xx、或 200 SSE 里带错误帧），
+// 就保留下游送来的完整请求体，供父网关定位协议兼容/历史回放问题；客户端主动
+// 取消（499）例外，仍只留摘要。所有正文落库前都走同一套脱敏。
 func (s *Server) recordPeerRequestLog(r *http.Request, started time.Time, account peerAccount, provider domain.Provider, model string, status int, usage TokenUsage, requestBody, responseBody []byte) {
 	summary := fmt.Sprintf(`{"peerGatewayId":%q,"providerId":%q,"model":%q}`, account.gatewayIDValue(), provider.ID, model)
+	failed := status < 200 || status >= 300 || extractResponseErrorMessage(responseBody) != ""
+	loggedRequestBody := []byte(summary)
 	var errorBody []byte
-	if status < 200 || status >= 300 || extractResponseErrorMessage(responseBody) != "" {
-		// 失败原因要留：包含 HTTP >= 400 或 HTTP 200 SSE 流内错误帧，它是父网关
-		// 自己排障时唯一能看到的线索，正常无错 2xx 对话仍不留存正文。
+	if failed {
+		// 失败原因要留：包含 HTTP >= 400 或 HTTP 200 SSE 流内错误帧。
 		errorBody = responseBody
+		if status != statusClientClosedRequest && len(requestBody) > 0 {
+			loggedRequestBody = requestBody
+		}
 	}
 	s.recordRequestLogFromRequest(r, started, account.Key, true, "", provider.ID, model, "peer",
-		string(provider.Protocol), requestPathOf(r), status, usage, []byte(summary), errorBody)
+		string(provider.Protocol), requestPathOf(r), status, usage, loggedRequestBody, errorBody)
 }

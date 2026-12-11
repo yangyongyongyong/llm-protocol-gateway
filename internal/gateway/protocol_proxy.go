@@ -234,6 +234,10 @@ func (s *Server) doOpenAIProviderRequest(ctx context.Context, r *http.Request, p
 }
 
 func (s *Server) proxyOpenAIResponses(w http.ResponseWriter, r *http.Request, provider domain.Provider, model string, body []byte, skipIncomingAuth bool) (int, TokenUsage, []byte, error) {
+	// Responses 兼容上游对工具 schema 的解释不完全一致：有的在 non-strict
+	// 工具上仍要求所有对象显式声明 additionalProperties。这里在直通前统一
+	// 递归补齐，避免“换一个通用 Responses 模型就要为它单独写兼容”。
+	body = normalizeResponsesToolSchemasForUpstream(body)
 	upstreamURL := resolveProviderResponsesURL(provider, model)
 	body = normalizeOpenCodeGoResponsesToolOutput(body, model)
 	clientStream := requestBodyWantsStream(body)
@@ -258,9 +262,11 @@ func (s *Server) proxyOpenAIResponses(w http.ResponseWriter, r *http.Request, pr
 }
 
 // retryResponsesWithoutReasoningIfNeeded implements Strategy 3 for the Responses
-// passthrough path (see proxyOpenAIResponses). It only acts on an upstream error
-// that mentions encrypted_content; otherwise the original response is returned
-// untouched (its buffered body restored so the caller can stream it as-is).
+// passthrough path (see proxyOpenAIResponses). It acts on upstream errors saying
+// the replayed reasoning state is not portable (foreign encrypted content,
+// expired/missing reasoning item, or invalid thought signature); otherwise the
+// original response is returned untouched (its buffered body restored so the
+// caller can stream it as-is).
 func (s *Server) retryResponsesWithoutReasoningIfNeeded(
 	ctx context.Context,
 	r *http.Request,
@@ -285,24 +291,172 @@ func (s *Server) retryResponsesWithoutReasoningIfNeeded(
 	if readErr != nil {
 		return restore()
 	}
-	// 两种"回放的历史推理无效"错误都走同一整流：
+	// 三类"回放的历史推理无效"错误都走同一整流：
 	//  - encrypted_content 由上一个后端签发（OpenAI invalid_encrypted_content）；
 	//  - thought signature 由 Gemini 针对项目+会话签发，换后端/换账号后失效
-	//    （"invalid thought signature for this project; start a new conversation"）。
-	if !responsesErrorLooksLikeEncryptedContent(errBody) && !shouldRectifyThinkingSignature(errBody) {
+	//    （"invalid thought signature for this project; start a new conversation"）；
+	//  - reasoning item 的 id 只在签发它的账号/后端有效，换账号后可能
+	//    "not found or has expired"（muse 等 Responses 兼容上游会这样回）。
+	if !responsesErrorLooksLikeUnportableReasoning(errBody) {
 		return restore()
 	}
 	strippedBody, changed := stripResponsesInputReasoning(body)
 	if !changed {
 		return restore()
 	}
+	markTimingFlag(ctx, timingFlagReasoningStripRetry)
 	retried, err := s.doOpenAIProviderRequest(ctx, r, provider, upstreamURL, strippedBody, accept, skipIncomingAuth)
 	if err != nil {
 		// Retry transport failed: surface the original upstream error, not a
 		// synthetic one, so the client/log sees what actually happened.
 		return restore()
 	}
-	return retried
+	if retried.StatusCode < 400 {
+		return retried
+	}
+	// 有些 Gemini 兼容上游即使没有 reasoning 项，也会拒绝历史 function_call：
+	// 它们要求每个 call 都带可用 thought signature。网关拿不到上游签名的私钥，
+	// 所以第二次回退把工具历史展平成普通文本消息，保留调用参数和结果内容。
+	retriedBody, retriedReadErr := io.ReadAll(retried.Body)
+	_ = retried.Body.Close()
+	restoreRetried := func() *http.Response {
+		retried.Body = io.NopCloser(bytes.NewReader(retriedBody))
+		return retried
+	}
+	if retriedReadErr != nil || !responsesErrorLooksLikeUnportableReasoning(retriedBody) {
+		return restoreRetried()
+	}
+	flattenedBody, flattened := flattenResponsesToolHistory(strippedBody)
+	if !flattened {
+		return restoreRetried()
+	}
+	markTimingFlag(ctx, timingFlagToolHistoryFlattenRetry)
+	secondRetry, err := s.doOpenAIProviderRequest(ctx, r, provider, upstreamURL, flattenedBody, accept, skipIncomingAuth)
+	if err != nil {
+		return restoreRetried()
+	}
+	return secondRetry
+}
+
+// flattenResponsesToolHistory 把历史 function_call / *_call_output 改写成普通
+// 文本消息。它只作为签名被拒后的最后回退：结构化工具历史会被上游当成需要
+// thought signature 的对象，而把内容写成文本后模型仍能读到参数和工具结果。
+func flattenResponsesToolHistory(body []byte) ([]byte, bool) {
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return body, false
+	}
+	input, ok := payload["input"].([]any)
+	if !ok || len(input) == 0 {
+		return body, false
+	}
+	out := make([]any, 0, len(input))
+	changed := false
+	for _, raw := range input {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			out = append(out, raw)
+			continue
+		}
+		itemType := strings.ToLower(strings.TrimSpace(stringValue(item["type"])))
+		switch {
+		case itemType == "function_call" || itemType == "custom_tool_call" || itemType == "tool_search_call":
+			var text strings.Builder
+			text.WriteString("[tool call]")
+			if name := stringValue(item["name"]); name != "" {
+				text.WriteString(" " + name)
+			}
+			if callID := stringValue(item["call_id"]); callID != "" {
+				text.WriteString(" call_id=" + callID)
+			}
+			if args := responsesValueToText(firstPresent(item, "arguments", "input")); args != "" {
+				text.WriteString("\n" + args)
+			}
+			out = append(out, map[string]any{
+				"type": "message", "role": "assistant",
+				"content": []any{map[string]any{"type": "output_text", "text": text.String()}},
+			})
+			changed = true
+		case strings.HasSuffix(itemType, "_call_output") || itemType == "tool_search_output":
+			var text strings.Builder
+			text.WriteString("[tool result]")
+			if callID := stringValue(item["call_id"]); callID != "" {
+				text.WriteString(" call_id=" + callID)
+			}
+			output, images := splitToolResultImages(item["output"])
+			if output != "" {
+				text.WriteString("\n" + output)
+			}
+			if len(images) > 0 {
+				fmt.Fprintf(&text, "\n[%d image output(s) omitted]", len(images))
+			}
+			out = append(out, map[string]any{
+				"type": "message", "role": "user",
+				"content": []any{map[string]any{"type": "input_text", "text": text.String()}},
+			})
+			changed = true
+		default:
+			out = append(out, raw)
+		}
+	}
+	if !changed {
+		return body, false
+	}
+	payload["input"] = out
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return body, false
+	}
+	return encoded, true
+}
+
+// firstPresent 返回 item 里第一个存在的字段值。
+func firstPresent(item map[string]any, keys ...string) any {
+	for _, key := range keys {
+		if value, ok := item[key]; ok && value != nil {
+			return value
+		}
+	}
+	return nil
+}
+
+// responsesValueToText 保留字符串原文，其余 JSON 值压缩成一行。
+func responsesValueToText(value any) string {
+	switch typed := value.(type) {
+	case nil:
+		return ""
+	case string:
+		return typed
+	default:
+		return compactJSONString(typed)
+	}
+}
+
+// responsesErrorLooksLikeUnportableReasoning 判断错误是否属于“客户端回放的历史
+// reasoning 状态在本上游不可用”这一类。这类错误可以安全地去掉 reasoning 重试：
+// reasoning 是内部推理态，不承载用户/工具内容，丢掉只会让模型重新推理。
+func responsesErrorLooksLikeUnportableReasoning(errBody []byte) bool {
+	if responsesErrorLooksLikeEncryptedContent(errBody) || shouldRectifyThinkingSignature(errBody) {
+		return true
+	}
+	text := strings.ToLower(string(errBody))
+	if !strings.Contains(text, "reasoning") && !strings.Contains(text, "thought") {
+		return false
+	}
+	for _, phrase := range []string{
+		"not found or has expired",
+		"not found",
+		"has expired",
+		"expired",
+		"invalid reasoning",
+		"unknown reasoning",
+		"reasoning item",
+	} {
+		if strings.Contains(text, phrase) {
+			return true
+		}
+	}
+	return false
 }
 
 // responsesErrorLooksLikeEncryptedContent reports whether an upstream error body
@@ -336,13 +490,11 @@ func stripResponsesInputReasoning(body []byte) ([]byte, bool) {
 				continue
 			}
 			// agent_message / inter-agent carriers may keep encrypted_content as
-			// the task body. Only strip stray ciphertext on other item types
-			// (OpenAI rejects foreign reasoning ciphertext).
-			if itemType != "agent_message" && itemType != "inter_agent_communication" {
-				if _, has := item["encrypted_content"]; has {
-					delete(item, "encrypted_content")
-					changed = true
-				}
+			// the task body. Everything else drops foreign reasoning state,
+			// including signatures nested in content parts or call items.
+			preserveTaskBody := itemType == "agent_message" || itemType == "inter_agent_communication"
+			if _, itemChanged := stripResponsesReasoningState(item, preserveTaskBody); itemChanged {
+				changed = true
 			}
 		}
 		filtered = append(filtered, raw)
@@ -356,6 +508,68 @@ func stripResponsesInputReasoning(body []byte) ([]byte, bool) {
 		return body, false
 	}
 	return rewritten, true
+}
+
+// responsesReasoningBlockTypes 是内容数组里只承载内部推理状态的块类型。
+var responsesReasoningBlockTypes = map[string]bool{
+	"reasoning":         true,
+	"thinking":          true,
+	"redacted_thinking": true,
+	"thought_signature": true,
+}
+
+// isResponsesSignatureKey 识别各协议对推理签名的不同命名：Gemini 的
+// thought_signature、Anthropic 的 signature、以及带前后缀的变体。
+func isResponsesSignatureKey(key string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(key))
+	normalized = strings.NewReplacer("-", "_", " ", "_").Replace(normalized)
+	return strings.Contains(normalized, "signature")
+}
+
+// isResponsesReasoningBlockType 判断内容块是否只承载内部推理/签名。
+func isResponsesReasoningBlockType(blockType string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(blockType))
+	return responsesReasoningBlockTypes[normalized] || strings.Contains(normalized, "thought")
+}
+
+// stripResponsesReasoningState 递归删除推理签名与（非任务正文的）加密推理态。
+// preserveEncrypted 只给 agent_message / inter_agent_communication 用：它们的
+// encrypted_content 是任务正文，但 thought_signature 仍然不可跨后端回放。
+func stripResponsesReasoningState(value any, preserveEncrypted bool) (any, bool) {
+	switch typed := value.(type) {
+	case map[string]any:
+		changed := false
+		for key, child := range typed {
+			if isResponsesSignatureKey(key) || (!preserveEncrypted && key == "encrypted_content") {
+				delete(typed, key)
+				changed = true
+				continue
+			}
+			rewritten, childChanged := stripResponsesReasoningState(child, preserveEncrypted)
+			if childChanged {
+				typed[key] = rewritten
+				changed = true
+			}
+		}
+		return typed, changed
+	case []any:
+		kept := make([]any, 0, len(typed))
+		changed := false
+		for _, child := range typed {
+			if block, ok := child.(map[string]any); ok && isResponsesReasoningBlockType(stringValue(block["type"])) {
+				changed = true
+				continue
+			}
+			rewritten, childChanged := stripResponsesReasoningState(child, preserveEncrypted)
+			if childChanged {
+				changed = true
+			}
+			kept = append(kept, rewritten)
+		}
+		return kept, changed
+	default:
+		return value, false
+	}
 }
 
 func (s *Server) proxyResponsesToOpenAIChat(w http.ResponseWriter, r *http.Request, provider domain.Provider, model string, openAIReq map[string]any, skipIncomingAuth bool) (int, TokenUsage, []byte, error) {

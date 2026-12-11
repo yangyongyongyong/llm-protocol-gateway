@@ -133,3 +133,50 @@ func containsAll(haystack string, needles ...string) bool {
 	}
 	return true
 }
+
+// Responses 工具的嵌套对象也必须补齐 additionalProperties；muse 这类通用
+// Responses 兼容上游会对嵌套 schema 做同样的 strict 校验。
+func TestCloseObjectSchemaRecursesIntoNestedObjects(t *testing.T) {
+	schema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"target": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path": map[string]any{"type": "string"},
+					"options": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"recursive": map[string]any{"type": "boolean"},
+						},
+					},
+				},
+			},
+			"items": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"name": map[string]any{"type": "string"},
+					},
+				},
+			},
+		},
+	}
+	closeObjectSchema(schema)
+	if schema["additionalProperties"] != false {
+		t.Fatalf("root additionalProperties not closed: %#v", schema)
+	}
+	target := schema["properties"].(map[string]any)["target"].(map[string]any)
+	if target["additionalProperties"] != false {
+		t.Fatalf("nested object additionalProperties not closed: %#v", target)
+	}
+	options := target["properties"].(map[string]any)["options"].(map[string]any)
+	if options["additionalProperties"] != false {
+		t.Fatalf("deep object additionalProperties not closed: %#v", options)
+	}
+	items := schema["properties"].(map[string]any)["items"].(map[string]any)["items"].(map[string]any)
+	if items["additionalProperties"] != false {
+		t.Fatalf("array item additionalProperties not closed: %#v", items)
+	}
+}

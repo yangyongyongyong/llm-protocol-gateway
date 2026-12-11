@@ -8081,6 +8081,12 @@ html[data-theme="dark"] .quota-next { background: var(--surface-strong); }
 }
 /* 位次算不出来（密钥的备选链后来被改过）：只说「换过」，不编一个数字出来。 */
 .tlog-served.unknown { background: var(--surface-sunken); color: var(--muted); }
+/* 首选/中间候选真实发出去后失败：不把它藏进详情，主行直接给出失败次数。 */
+.tlog-attempt-failed {
+  flex-shrink: 0; padding: 1px 5px; border-radius: 5px; font-style: normal;
+  background: var(--red-soft); color: var(--red-text);
+  font-size: var(--fs-xs); font-weight: 700; font-family: var(--mono);
+}
 .tlog-proto {
   display: flex; align-items: center; gap: 4px;
   min-width: 0; overflow: hidden; white-space: nowrap;

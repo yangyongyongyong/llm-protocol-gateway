@@ -178,7 +178,7 @@ Token、缓存读取 / 写入 Token、已计价成本与计价覆盖率。口径
 父网关可以在「网关互联 → 注册到本机的下游网关」为每个下游点「请求覆盖」，在上游强制改写该下游发来的请求参数（不需下游修改配置或重注册，保存后立即生效）：
 
 - **Provider 与 Model（必须组合选择）**：要么同时选择目标 Provider 与目标 Model，要么同时留空保持默认透传。强制覆盖时，父网关会忽略下游建议的 `providerId` 与请求体里的 `model`，目标 Provider 仍必须在当前已授权集合内；若下游请求协议与目标 Provider 原生协议不一致，父网关会自动走内置协议转换器转发。
-- **OpenCode Go 仅 Chat 模型强制转换与对端日志防失真**：若覆盖目标为 OpenCode Go 的非 Responses 原生模型（如 `deepseek-v4.1-flash`、`glm-5.3` 等），父网关会将下游 `openai_responses` 请求转为 `openai_chat` 发往 `/chat/completions` 并自动补齐 `x-opencode-session`；对端请求在父网关仅留存摘要而不存对话正文，未上报 `usage` 时不再拿摘要长度估算成 `29` token，且即使上游返回 HTTP 200 SSE 错误帧也会提取错误摘要记入 `errorDescription`。
+- **OpenCode Go 仅 Chat 模型强制转换与对端日志防失真**：若覆盖目标为 OpenCode Go 的非 Responses 原生模型（如 `deepseek-v4.1-flash`、`glm-5.3` 等），父网关会将下游 `openai_responses` 请求转为 `openai_chat` 发往 `/chat/completions` 并自动补齐 `x-opencode-session`；成功的对端请求在父网关仅留存摘要；失败（非 2xx 或 SSE 错误帧）则保留完整请求体（最多 32 MiB，落库前脱敏），客户端主动取消（499）仍只留摘要。未上报 `usage` 时不再拿摘要长度估算成 `29` token，且即使上游返回 HTTP 200 SSE 错误帧也会提取错误摘要记入 `errorDescription`。
 - **思考深度（可选，默认透传）**：支持 `low` / `medium` / `high` / `xhigh` / `max`，留空时完全透传下游原请求里的 `reasoning` / `thinking` 参数；设定后既可与 `Provider + Model` 一起生效，也可在保持 `Provider + Model` 透传的前提下单独覆盖思考深度。
 - **请求覆盖防连坐保护**：父网关命中请求覆盖时会在内部对端响应附带 `X-Gateway-Model-Overridden`（由下游消费并剥离，不透传给终端客户端），下游据此在保留本次失败转移能力的同时，不再把父网关整条通道或原请求模型误判进入冷却；同时 CloudBase 连接器透传 `HTTP 413` 而不伪装成 `502`，单次请求体超限（`413`）不会触发渠道停用。
 - 接口：`PATCH /__peers/{id}/override`（`providerId`、`model`、`thinkingDepth`），`GET /__peers` 同步返回 `overrideProviderId`、`overrideModel`、`overrideThinkingDepth`。

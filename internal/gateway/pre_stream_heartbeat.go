@@ -198,6 +198,17 @@ func (w *preStreamHeartbeat) Stop() {
 	}
 }
 
+// requestBodyIsStreaming 在只有原始请求体时判断是否流式：优先读 JSON 的
+// stream 字段，解析失败再退回 Accept 头。对端入口拿到的是 payload 字节，
+// 没有预先解析好的 map。
+func requestBodyIsStreaming(r *http.Request, body []byte) bool {
+	var req map[string]any
+	if json.Unmarshal(body, &req) == nil {
+		return requestIsStreaming(r, req)
+	}
+	return r != nil && strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
+}
+
 func requestIsStreaming(r *http.Request, req map[string]any) bool {
 	if stream, _ := req["stream"].(bool); stream {
 		return true

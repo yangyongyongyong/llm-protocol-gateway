@@ -467,21 +467,84 @@ func copyToolStrictFlag(out map[string]any, carriers ...map[string]any) {
 
 // closeObjectSchema sets additionalProperties=false and requires every declared
 // property, the Anthropic-side meaning of OpenAI strict mode.
+//
+// 递归处理 properties / items / anyOf 等子 schema：muse 这类通用 Responses
+// 上游不仅检查顶层，还会要求嵌套对象也显式给出 additionalProperties；只在
+// 顶层补 false 会让真实工具链继续 400。这里的修改是幂等的。
 func closeObjectSchema(schema map[string]any) {
-	if schema == nil || stringValue(schema["type"]) != "object" {
+	if schema == nil {
 		return
 	}
-	schema["additionalProperties"] = false
-	properties, _ := schema["properties"].(map[string]any)
-	if len(properties) == 0 {
+	closeObjectSchemaNode(schema, true)
+}
+
+// closeObjectSchemaNode 递归关闭对象 schema；root 为 true 时保持旧行为：
+// 顶层对象即使没有 properties 也写 additionalProperties=false。
+func closeObjectSchemaNode(schema map[string]any, root bool) {
+	if schema == nil {
 		return
 	}
-	required := make([]any, 0, len(properties))
-	for name := range properties {
-		required = append(required, name)
+	nodeType := strings.TrimSpace(stringValue(schema["type"]))
+	isObject := nodeType == "object" || (nodeType == "" && schemaHasObjectKeywords(schema))
+	if isObject {
+		schema["additionalProperties"] = false
+		properties, _ := schema["properties"].(map[string]any)
+		if len(properties) == 0 {
+			if root {
+				schema["properties"] = map[string]any{}
+			}
+		} else {
+			required := make([]any, 0, len(properties))
+			for name := range properties {
+				required = append(required, name)
+			}
+			sort.Slice(required, func(i, j int) bool { return required[i].(string) < required[j].(string) })
+			schema["required"] = required
+			for _, child := range properties {
+				if childSchema, ok := child.(map[string]any); ok {
+					closeObjectSchemaNode(childSchema, false)
+				}
+			}
+		}
 	}
-	sort.Slice(required, func(i, j int) bool { return required[i].(string) < required[j].(string) })
-	schema["required"] = required
+	// 数组元素、组合分支、附加属性 schema 里也可能藏着对象。
+	for _, key := range []string{"items", "additionalProperties"} {
+		if child, ok := schema[key].(map[string]any); ok {
+			closeObjectSchemaNode(child, false)
+		}
+	}
+	for _, key := range []string{"anyOf", "oneOf", "allOf"} {
+		if children, ok := schema[key].([]any); ok {
+			for _, raw := range children {
+				if child, ok := raw.(map[string]any); ok {
+					closeObjectSchemaNode(child, false)
+				}
+			}
+		}
+	}
+	for _, key := range []string{"$defs", "definitions"} {
+		if defs, ok := schema[key].(map[string]any); ok {
+			for _, child := range defs {
+				if childSchema, ok := child.(map[string]any); ok {
+					closeObjectSchemaNode(childSchema, false)
+				}
+			}
+		}
+	}
+}
+
+// schemaHasObjectKeywords 识别省略 type 但仍是对象形状的 schema。
+func schemaHasObjectKeywords(schema map[string]any) bool {
+	if schema == nil {
+		return false
+	}
+	if _, ok := schema["properties"]; ok {
+		return true
+	}
+	if _, ok := schema["additionalProperties"]; ok {
+		return true
+	}
+	return false
 }
 
 func claudeToolToOpenAI(tool map[string]any) map[string]any {

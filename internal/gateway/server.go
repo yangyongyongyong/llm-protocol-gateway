@@ -1785,6 +1785,9 @@ const requestStatsLogLimit = 5000
 const (
 	logBodyCapOK    = 128 * 1024 // 2xx 请求体上限：128 KiB（满足日常长提示词与对话审计）
 	logBodyCapError = 256 * 1024 // 非 2xx 请求体/响应体上限：256 KiB
+	// 对端透传失败时保留完整请求体，便于在父网关定位下游送来的历史/工具结构。
+	// 上限就是入口本身允许的最大请求体，不会无界增长。
+	logBodyCapPeerError = int(peerRequestBodyLimit)
 )
 
 // statusClientClosedRequest is nginx's 499 (Client Closed Request): the
@@ -1871,6 +1874,9 @@ func (s *Server) recordRequestLogEx(r *http.Request, started time.Time, matchedK
 	logSuccessBodies := s.Log2xxBodies()
 	requestBodyCap := 0
 	switch {
+	case treatAsFailure && action == "peer" && status != statusClientClosedRequest:
+		// 对端失败保留完整请求体；客户端主动断开不属于上游故障，仍只留摘要。
+		requestBodyCap = logBodyCapPeerError
 	case treatAsFailure:
 		requestBodyCap = logBodyCapError
 	case logSuccessBodies:

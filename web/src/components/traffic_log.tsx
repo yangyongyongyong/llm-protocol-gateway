@@ -18,6 +18,8 @@ import {
     summarizeReplayBody,
     trafficLogKeyLabel,
     trafficLogKeyTitle,
+    trafficLogFailedAttempts,
+    trafficLogFailedAttemptsTitle,
     trafficLogNativeFallback,
     trafficLogPeerChain,
     trafficLogProviderLabel,
@@ -301,11 +303,17 @@ export function TrafficLogTable({ logs, providers, routes, apiKeys, columns, onO
                 const provider = providers.find((item) => item.id === log.providerId);
                 // providerId 记的就是真正服务的那条：与路由首选不一致，说明这条走了备选。
                 const serving = trafficLogServing(log, providers, routes || [], apiKeys || []);
-                const failoverTitle = serving
-                  ? `首选「${providerDisplayLabel(serving.primary, '未绑定')}」未承接，本条由${serving.rank ? `备选 ${serving.rank}` : '其他 Provider'}「${providerDisplayLabel(provider, log.providerId || '未知')}」服务`
-                  : undefined;
+                const failedAttempts = trafficLogFailedAttempts(log);
+                const failedTitle = trafficLogFailedAttemptsTitle(log, providers);
+                const failoverTitle = [
+                  serving
+                    ? `首选「${providerDisplayLabel(serving.primary, '未绑定')}」未承接，本条由${serving.rank ? `备选 ${serving.rank}` : '其他 Provider'}「${providerDisplayLabel(provider, log.providerId || '未知')}」服务`
+                    : '',
+                  failedTitle || '',
+                ].filter(Boolean).join('\n\n') || undefined;
                 return <span className="tlog-provider" title={failoverTitle}>
                   {serving ? <i className={`tlog-served${serving.rank ? '' : ' unknown'}`}>{serving.rank ? `备${serving.rank}` : '切换'}</i> : null}
+                  {failedAttempts.length > 0 ? <i className="tlog-attempt-failed">失败 {failedAttempts.length}</i> : null}
                   {provider ? <ProviderLabel provider={provider} size={14} stack /> : trafficLogProviderLabel(log, providers)}
                 </span>;
               }

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/luca/llm-protocol-gateway/internal/domain"
 	"github.com/luca/llm-protocol-gateway/internal/monitor"
@@ -655,5 +656,28 @@ func TestPeerChatForwardsWithSupportedNativeProtocol(t *testing.T) {
 	}
 	if !strings.Contains(recorder.Body.String(), "native ok") {
 		t.Fatalf("body = %s", recorder.Body.String())
+	}
+}
+
+// 对端直通不经过 executeProtocolFlowWithFailover；上游迟迟不回首包时，
+// 预流心跳也必须在这条路径上真正发到下游。
+func TestPeerChatPreStreamHeartbeatWhileUpstreamSilent(t *testing.T) {
+	withShortPreStreamHeartbeat(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(60 * time.Millisecond)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"ok\":true}\n\n")
+	}))
+	defer upstream.Close()
+
+	server, token := peerForwardServer(t, upstream)
+	recorder := peerChat(t, server, token, map[string]any{
+		"model": "claude-sonnet-4-5", "stream": true, "messages": []any{},
+	})
+	if !strings.Contains(recorder.Body.String(), ": ping\n\n") {
+		t.Fatalf("peer path sent no pre-stream heartbeat: %s", recorder.Body.String())
+	}
+	if !strings.Contains(recorder.Body.String(), `"ok":true`) {
+		t.Fatalf("real upstream body missing: %s", recorder.Body.String())
 	}
 }

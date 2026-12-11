@@ -112,6 +112,30 @@ test('cloudflareAuthPollOutcome: 授权成功就收尾，不再等待', () => {
   assert.equal(lib.cloudflareAuthPollOutcome({authorized: true, elapsedMs: 700000, timeoutMs: 600000}), 'authorized');
 });
 
+test('API 日志主行能列出真实失败过的候选，不把失败藏进详情', () => {
+  const providers = [
+    {id: 'muse', name: 'OpenCode Go', protocol: 'openai_chat'},
+    {id: 'tuya', name: '公司月度api', protocol: 'openai_responses'},
+  ];
+  const log = {
+    status: 200, providerId: 'tuya', model: 'p1[1m] -> deepseek-v4.1-flash',
+    analysis: { attempts: [
+      {providerId: 'muse', model: 'muse-ember-1.1-free', status: 400, reason: 'native_passthrough_failed', deferred: true, error: 'reasoning item not found'},
+      {providerId: 'muse', model: 'muse-ember-1.1-free', reason: 'transport_error', error: 'additionalProperties required'},
+      {providerId: 'tuya', model: 'deepseek-v4.1-flash', status: 200, reason: 'served'},
+    ]},
+  };
+  const failed = lib.trafficLogFailedAttempts(log);
+  assert.equal(failed.length, 2);
+  assert.equal(failed[0].providerId, 'muse');
+  const title = lib.trafficLogFailedAttemptsTitle(log, providers);
+  assert.ok(title.includes('失败'));
+  assert.ok(title.includes('muse-ember-1.1-free'));
+  assert.ok(title.includes('reasoning item not found'));
+  assert.ok(title.includes('additionalProperties required'));
+  assert.equal(lib.trafficLogFailedAttempts({analysis: {attempts: [{providerId: 'muse', skipped: true, reason: 'disabled'}, {providerId: 'tuya', status: 200, reason: 'served'}]}}).length, 0);
+});
+
 test('isTrafficLogError: 成功响应里的 <nil> 和客户端 499 都不算错误', () => {
   assert.equal(lib.isTrafficLogError({status: 200, errorDescription: '<nil>'}), false);
   assert.equal(lib.isTrafficLogError({status: 200, errorDescription: ''}), false);

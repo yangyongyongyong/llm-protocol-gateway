@@ -2138,6 +2138,39 @@ export function aggregateScheduleAttempts(logs: LogEntry[]): DecisionAggregate[]
     .sort((a, b) => b.attempts - a.attempts || a.providerId.localeCompare(b.providerId));
 }
 
+/**
+ * 这次请求里“真的发出去但失败了”的候选。
+ *
+ * API 日志主表的 providerId 只记最终承接者，首选失败后会看起来像“首选没被使用”。
+ * 调度轨迹里的这些尝试必须能直接暴露给排障：跳过（未授权/未锁定模型）不算失败，
+ * 客户端主动断开也不算上游失败。
+ */
+export function trafficLogFailedAttempts(log: LogEntry) {
+  const attempts = log.analysis?.attempts || [];
+  return attempts.filter((attempt) => {
+    if (attempt.skipped || attempt.reason === 'served' || attempt.reason === 'client_gone') return false;
+    const status = attempt.status;
+    const failedStatus = typeof status === 'number' && (status < 200 || status >= 300);
+    return Boolean(attempt.deferred || failedStatus || attempt.reason === 'transport_error' || attempt.reason === 'first_packet_timeout' || attempt.reason === 'native_passthrough_failed');
+  });
+}
+
+/** 失败候选的悬停摘要：按实际尝试顺序列出 Provider、模型、状态与错误。 */
+export function trafficLogFailedAttemptsTitle(log: LogEntry, providers: Provider[]) {
+  const failed = trafficLogFailedAttempts(log);
+  if (failed.length === 0) return undefined;
+  const lines = failed.map((attempt, index) => {
+    const provider = trafficLogProviderLabel({...log, providerId: attempt.providerId}, providers);
+    const parts = [`#${index + 1} ${provider}`];
+    if (attempt.model) parts.push(attempt.model);
+    if (attempt.status) parts.push(`HTTP ${attempt.status}`);
+    if (attempt.reason) parts.push(attempt.reason);
+    if (attempt.error) parts.push(attempt.error);
+    return parts.join(' · ');
+  });
+  return `本次有 ${failed.length} 个候选失败（最终由当前 Provider 承接）：\n${lines.join('\n')}`;
+}
+
 export function trafficLogServing(log: LogEntry, providers: Provider[], routes: Route[], apiKeys: APIKey[]) {
   const route = routes.find((item) => item.id === log.routeId);
   const primaryId = route?.providerId || '';
