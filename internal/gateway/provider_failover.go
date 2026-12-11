@@ -1507,7 +1507,7 @@ func (s *Server) executeProtocolFlowWithFailover(
 	skipIncomingAuth bool,
 	matchedKey domain.APIKey,
 	gatewayKeyMatched bool,
-) (int, TokenUsage, []byte, domain.RouteDecision, string, error) {
+) (retStatus int, retUsage TokenUsage, retBody []byte, retDecision domain.RouteDecision, retModel string, retErr error) {
 	// One request, one ledger of failures on probation: a Qoder failure is only
 	// charged once some account answers this turn (see provider_cooldown_qoder.go).
 	r = r.WithContext(withQoderBlame(r.Context()))
@@ -1524,6 +1524,20 @@ func (s *Server) executeProtocolFlowWithFailover(
 			return http.StatusTooManyRequests, TokenUsage{}, nil, decision, model, refusal
 		}
 		defer admission.release()
+	}
+	// A streaming request that waits a long time for its first upstream byte
+	// is invisible to edge proxies (Cloudflare cuts around 100s). Commit SSE
+	// headers and keep-alive comments after a short grace period; fast
+	// requests still keep the normal failover path and a real HTTP error.
+	if requestIsStreaming(r, req) {
+		pre := newPreStreamHeartbeat(w, clientProtocol)
+		defer func() {
+			if retErr != nil && pre.HeartbeatStarted() && !isClientCanceled(r, retErr) {
+				pre.WriteError(retErr)
+			}
+			pre.Stop()
+		}()
+		w = pre
 	}
 	// 这个 Key 自己设的等待窗口，沿 context 传到真正发请求的地方（见
 	// effectiveFirstPacketTimeout）。挂在 r 上而不是当参数层层传：发送点在每种

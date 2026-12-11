@@ -181,6 +181,9 @@ type failoverFixture struct {
 	backupID    string
 	preferredUp *atomic.Int64
 	backupUp    *atomic.Int64
+	// upstreamDelay stretches each upstream answer so a test can keep a
+	// request waiting long enough for the early SSE heartbeat to start.
+	upstreamDelay *atomic.Int64
 }
 
 // newFailoverFixture wires two OpenAI-Chat upstreams behind one route and one
@@ -193,6 +196,7 @@ func newFailoverFixture(t *testing.T, preferredStatus, backupStatus int, activeP
 	backupHits := &atomic.Int64{}
 	preferredUp := &atomic.Int64{}
 	backupUp := &atomic.Int64{}
+	upstreamDelay := &atomic.Int64{}
 	preferredUp.Store(int64(preferredStatus))
 	backupUp.Store(int64(backupStatus))
 	upstream := func(name string, hits *atomic.Int64, up *atomic.Int64) *httptest.Server {
@@ -200,7 +204,7 @@ func newFailoverFixture(t *testing.T, preferredStatus, backupStatus int, activeP
 			hits.Add(1)
 			// A couple of milliseconds of work, so an attempt's recorded
 			// duration is a real number instead of a rounding artifact.
-			time.Sleep(3 * time.Millisecond)
+			time.Sleep(3*time.Millisecond + time.Duration(upstreamDelay.Load()))
 			w.Header().Set("Content-Type", "application/json")
 			if failStatus := int(up.Load()); failStatus != 0 {
 				w.WriteHeader(failStatus)
@@ -246,14 +250,15 @@ func newFailoverFixture(t *testing.T, preferredStatus, backupStatus int, activeP
 		APIKeys:   []domain.APIKey{apiKey},
 	})
 	return &failoverFixture{
-		server:      NewServer(router, monitor.NewStore()),
-		router:      router,
-		preferred:   preferredHits,
-		backup:      backupHits,
-		preferredID: preferred.ID,
-		backupID:    backup.ID,
-		preferredUp: preferredUp,
-		backupUp:    backupUp,
+		server:        NewServer(router, monitor.NewStore()),
+		router:        router,
+		preferred:     preferredHits,
+		backup:        backupHits,
+		preferredID:   preferred.ID,
+		backupID:      backup.ID,
+		preferredUp:   preferredUp,
+		backupUp:      backupUp,
+		upstreamDelay: upstreamDelay,
 	}
 }
 
@@ -273,10 +278,21 @@ func (f *failoverFixture) request(t *testing.T) *httptest.ResponseRecorder {
 // session behaves.
 func (f *failoverFixture) requestWithSession(t *testing.T, session string) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
-		strings.NewReader(`{"model":"gpt-requested","messages":[{"role":"user","content":"hi"}]}`))
+	return f.requestWithSessionStream(t, session, false)
+}
+
+func (f *failoverFixture) requestWithSessionStream(t *testing.T, session string, stream bool) *httptest.ResponseRecorder {
+	t.Helper()
+	body := `{"model":"gpt-requested","messages":[{"role":"user","content":"hi"}]}`
+	if stream {
+		body = `{"model":"gpt-requested","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
 	req.Header.Set("Authorization", "Bearer sk-gw-test-schedule")
 	req.Header.Set("Content-Type", "application/json")
+	if stream {
+		req.Header.Set("Accept", "text/event-stream")
+	}
 	if session != "" {
 		req.Header.Set("X-Session-Id", session)
 	}
@@ -361,6 +377,25 @@ func TestFailoverAdvancesOnCloudflareTimeout(t *testing.T) {
 	}
 	if f.backup.Load() != 1 {
 		t.Fatalf("expected exactly one backup hit, got %d", f.backup.Load())
+	}
+}
+
+// A slow streaming turn commits SSE headers and pings before the upstream
+// answers, so an edge proxy sees a live origin instead of a 100-second idle.
+func TestEarlyHeartbeatKeepsSlowStreamingTurnAlive(t *testing.T) {
+	withShortPreStreamHeartbeat(t)
+	f := newFailoverFixture(t, 0, 0, "")
+	f.upstreamDelay.Store(int64(60 * time.Millisecond))
+	rec := f.requestWithSessionStream(t, "chat-slow", true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("slow streaming turn failed: %d: %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.HasPrefix(body, ": ping\n\n") {
+		t.Fatalf("expected early heartbeat before the upstream answer, got %q", body)
+	}
+	if !strings.Contains(body, "preferred") {
+		t.Fatalf("real answer missing after the heartbeat: %q", body)
 	}
 }
 
