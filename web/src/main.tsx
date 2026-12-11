@@ -876,6 +876,7 @@ function App() {
     streamEnabled: true,
     codexForceFast: false,
     scheduleMode: DEFAULT_NEW_API_KEY_SCHEDULE_MODE,
+    sessionAffinityDisabled: false,
   });
   // 模型页的 Provider 筛选分两级：一级是服务商，二级是同一服务商下的账号。
   // 同一个服务商每多登一个账号就多一条同名记录，平铺时一排全是「WorkBuddy 订阅」，
@@ -3850,6 +3851,7 @@ function App() {
       streamEnabled: true,
       codexForceFast: false,
       scheduleMode: DEFAULT_NEW_API_KEY_SCHEDULE_MODE,
+      sessionAffinityDisabled: false,
     });
     setApiKeyModalOpen(true);
   }
@@ -3868,6 +3870,7 @@ function App() {
       streamEnabled: key.streamEnabled !== false,
       codexForceFast: key.codexForceFast === true,
       scheduleMode: key.scheduleMode || DEFAULT_NEW_API_KEY_SCHEDULE_MODE,
+      sessionAffinityDisabled: key.sessionAffinityDisabled === true,
     });
     setApiKeyModalOpen(true);
   }
@@ -5020,6 +5023,7 @@ function App() {
           streamEnabled: apiKeyDraft.streamEnabled,
           codexForceFast: apiKeyDraft.codexForceFast === true,
           scheduleMode: apiKeyDraft.scheduleMode,
+          sessionAffinityDisabled: apiKeyDraft.sessionAffinityDisabled === true,
           enabled: true,
         }),
       });
@@ -5154,6 +5158,7 @@ function App() {
       if (field === 'codexKeepOfficialLogin') patch.codexKeepOfficialLogin = Boolean(value);
       if (field === 'codexForceFast') patch.codexForceFast = Boolean(value);
       if (field === 'scheduleMode') patch.scheduleMode = String(value);
+      if (field === 'sessionAffinityDisabled') patch.sessionAffinityDisabled = Boolean(value);
       if (field === 'enabled') patch.enabled = Boolean(value);
       if (field === 'quotaWindow') patch.quotaWindow = String(value);
       if (field === 'quotaTokens') patch.quotaTokens = Math.max(0, Math.round(Number(value) || 0));

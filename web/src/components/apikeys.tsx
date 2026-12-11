@@ -57,7 +57,7 @@ import {FallbackProviderPicker} from './fallback_picker';
 export type ApiKeyEditableField =
   | 'name' | 'routeId' | 'modelOverride' | 'thinkingDepthOverride' | 'maxOutputTokens'
   | 'firstPacketTimeoutSec' | 'sameProviderRetries'
-  | 'streamEnabled' | 'codexKeepOfficialLogin' | 'codexForceFast' | 'scheduleMode' | 'enabled'
+  | 'streamEnabled' | 'codexKeepOfficialLogin' | 'codexForceFast' | 'scheduleMode' | 'sessionAffinityDisabled' | 'enabled'
   | 'quotaWindow' | 'quotaTokens' | 'quotaCostMicros';
 
 /** 方案命名弹窗：替代 window.prompt——嵌入式浏览器/被浏览器拦截时 prompt 会静默
@@ -510,6 +510,19 @@ export function ApiKeyDetailPanel({
                     ? 'Codex 选 pN[1m] 或 pN[4m] 都固定请求第 N 行。后缀只决定客户端的上下文预算，请按行绑定支持该窗口的模型。'
                     : '同一段对话仍然钉在它已建好缓存的账号上（会话粘性优先于调度模式）；被标记「异常」的候选永远排在最后，但不会被跳过。'
                 }</div>
+                <div className="field" style={{ marginTop: 10 }}>
+                  <Switch
+                    checked={keyItem.sessionAffinityDisabled !== true}
+                    label="会话粘滞"
+                    disabled={saving}
+                    onChange={(value) => void onUpdateField(keyItem, 'sessionAffinityDisabled', !value)}
+                  />
+                  <div className="hint-text">{
+                    (keyItem.scheduleMode || '') === 'provider_index'
+                      ? 'provider_index 本来就不读取会话粘滞；这个开关会保留给切回其他调度模式时使用。'
+                      : '关闭后不沿用会话历史和 Key 粘滞位，每一轮都按调度模式重新选择；已有会话记录会保留，重新开启后在有效期内继续生效。'
+                  }</div>
+                </div>
               </div>
             ) : null}
             {/* 额度也是「这把 Key 能干什么」的治理项，和调度放同一节。 */}

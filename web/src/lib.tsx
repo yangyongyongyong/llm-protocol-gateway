@@ -2366,6 +2366,7 @@ export function buildApiKeyPatchBody(key: APIKey, patch: Partial<APIKey> = {}) {
       patch.fallbackModels ?? fallbackModelsForKey(key),
     ),
     scheduleMode: patch.scheduleMode ?? key.scheduleMode ?? '',
+    sessionAffinityDisabled: patch.sessionAffinityDisabled ?? key.sessionAffinityDisabled ?? false,
     // 额度三件套必须一起重发：后端把「没带字段」当成「保留原值」，但控制台走的是
     // 全量重发，这里漏一个就等于把别的字段顺手抹掉。
     quotaWindow: patch.quotaWindow ?? key.quotaWindow ?? '',

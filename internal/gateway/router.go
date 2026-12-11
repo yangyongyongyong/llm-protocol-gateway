@@ -1253,6 +1253,7 @@ func (r *Router) UpdateAPIKey(keyID string, patch domain.APIKey) (domain.APIKey,
 			return domain.APIKey{}, err
 		}
 		updated.ScheduleMode = mode
+		updated.SessionAffinityDisabled = patch.SessionAffinityDisabled
 		quota, quotaTokens, quotaCost, err := normalizeKeyQuota(patch.QuotaWindow, patch.QuotaTokens, patch.QuotaCostMicros)
 		if err != nil {
 			return domain.APIKey{}, err
@@ -1291,6 +1292,12 @@ func (r *Router) UpdateAPIKey(keyID string, patch domain.APIKey) (domain.APIKey,
 		// 也不该继续压过用户刚刚选择的新首选；会话级 pin 由 sessionAffinityKey
 		// 的 primary-provider 命名空间一起失效。
 		if preferredProviderID != "" && preferredProviderID != previousPreferredProviderID {
+			updated.ActiveProviderID = ""
+		}
+		// Session stickiness is off: there is no sticky position to keep, and
+		// leaving one behind would make the console show a fallback as active
+		// even though the next request starts from the chain head again.
+		if updated.SessionAffinityDisabled {
 			updated.ActiveProviderID = ""
 		}
 		// Keep the active profile's full snapshot in sync with live top-level

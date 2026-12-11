@@ -1155,16 +1155,24 @@ function RoutingTab({
               </button>
             ))}
           </div>
+          <Switch
+            checked={keyItem.sessionAffinityDisabled !== true}
+            label="会话粘滞"
+            disabled={saving}
+            onChange={(value) => void panel.onUpdateField(keyItem, 'sessionAffinityDisabled', !value)}
+          />
         </div>
         <span className="akc-bar-hint">
           <InfoTip text={providerIndexMode
-            ? 'Codex 选 pN[1m] 或 pN[4m] 都只请求第 N 行，不沿用会话上一次的模型。所选窗口仍需该行的上游模型支持。'
-            : '同一段对话仍然钉在它已建好缓存的账号上（会话粘性优先于调度模式）；被标记「异常」的候选永远排在最后，但不会被跳过。'} />
+            ? 'Codex 选 pN[1m] 或 pN[4m] 都只请求第 N 行，不沿用会话上一次的模型。所选窗口仍需该行的上游模型支持。provider_index 本来就不读取会话粘滞。'
+            : '开启时会话粘性优先于调度模式（命中 Prompt Cache）；关闭后不沿用会话历史和 Key 粘滞位，每轮按调度模式重新选择。被标记「异常」的候选永远排在最后，但不会被跳过。'} />
           {fallbackIds.length === 0
             ? '配置至少一行后切换调度模式'
             : providerIndexMode
               ? 'p1 = 首选；p2 起按下面备选行递增'
-              : '会话粘性优先于调度模式（命中 Prompt Cache）'}
+              : keyItem.sessionAffinityDisabled === true
+                ? '会话粘滞已关闭：每轮按调度模式重新选择'
+                : '会话粘性优先于调度模式（命中 Prompt Cache）'}
         </span>
       </div>
 

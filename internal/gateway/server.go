@@ -4936,6 +4936,11 @@ func (s *Server) handleUpdateAPIKey(w http.ResponseWriter, r *http.Request) {
 		if !jsonHasKey(body, "enabled") {
 			patch.Enabled = current.Enabled
 		}
+		// Same trap as Enabled: a one-field PATCH from a script must not
+		// silently turn session affinity back on for a key that opted out.
+		if !jsonHasKey(body, "sessionAffinityDisabled") {
+			patch.SessionAffinityDisabled = current.SessionAffinityDisabled
+		}
 		if !jsonHasKey(body, "quotaWindow") {
 			patch.QuotaWindow = current.QuotaWindow
 		}

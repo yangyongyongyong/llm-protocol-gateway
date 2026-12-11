@@ -168,6 +168,10 @@ func withScheduleMode(mode string) fixtureOption {
 	return func(key *domain.APIKey) { key.ScheduleMode = mode }
 }
 
+func withSessionAffinityDisabled() fixtureOption {
+	return func(key *domain.APIKey) { key.SessionAffinityDisabled = true }
+}
+
 type failoverFixture struct {
 	server      *Server
 	router      *Router
@@ -417,6 +421,52 @@ func TestSessionPinOutranksScheduleMode(t *testing.T) {
 	}
 	if f.preferred.Load() != 5 || f.backup.Load() != 0 {
 		t.Fatalf("the conversation should have stayed on one account, preferred=%d backup=%d", f.preferred.Load(), f.backup.Load())
+	}
+}
+
+// The per-key switch must beat an existing conversation pin: a user who turns
+// stickiness off wants the schedule mode's priority, not the account history.
+func TestSessionAffinityDisabledIgnoresExistingPin(t *testing.T) {
+	f := newFailoverFixture(t, 0, 0, "", withSessionAffinityDisabled())
+	sessionKey := sessionAffinityKey(nil, map[string]any{"session_id": "chat-a"}, "k-sched", f.preferredID, "", f.backupID)
+	f.server.setSessionPin(sessionKey, f.backupID)
+	rec := f.requestWithSession(t, "chat-a")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("turn failed: %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "preferred") || f.backup.Load() != 0 {
+		t.Fatalf("the pin must be ignored, preferred=%d backup=%d body=%s", f.preferred.Load(), f.backup.Load(), rec.Body.String())
+	}
+	if got := f.server.pinStore().sessionPin(sessionKey); got != f.backupID {
+		t.Fatalf("the ignored pin should be kept for a later re-enable, got %q", got)
+	}
+}
+
+// With stickiness off no new pin may be written, including spread mode's
+// pre-request reservation: otherwise turning the switch back on would revive a
+// placement the user never asked to keep.
+func TestSessionAffinityDisabledDoesNotWritePin(t *testing.T) {
+	f := newFailoverFixture(t, 0, 0, "", withScheduleMode(scheduleModeSpread), withSessionAffinityDisabled())
+	rec := f.requestWithSession(t, "chat-a")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("turn failed: %d: %s", rec.Code, rec.Body.String())
+	}
+	sessionKey := sessionAffinityKey(nil, map[string]any{"session_id": "chat-a"}, "k-sched", f.preferredID, scheduleModeSpread, f.backupID)
+	if pinned := f.server.pinStore().sessionPin(sessionKey); pinned != "" {
+		t.Fatalf("stickiness is off but the conversation was pinned to %q", pinned)
+	}
+}
+
+// order mode normally starts from the key-level sticky provider. The switch
+// turns that off too, so the configured chain priority is what runs.
+func TestSessionAffinityDisabledIgnoresKeyStickyProvider(t *testing.T) {
+	f := newFailoverFixture(t, 0, 0, "p-back", withSessionAffinityDisabled())
+	rec := f.request(t)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("turn failed: %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "preferred") || f.backup.Load() != 0 {
+		t.Fatalf("the key sticky provider must be ignored, preferred=%d backup=%d body=%s", f.preferred.Load(), f.backup.Load(), rec.Body.String())
 	}
 }
 

@@ -21,7 +21,7 @@ func TestAPIKeyScheduleModeRoundTrip(t *testing.T) {
 
 	state := domain.GatewayState{
 		APIKeys: []domain.APIKey{
-			{ID: "k1", Name: "k1", Key: "sk-k1", RouteID: "r1", Enabled: true, ScheduleMode: "quota",
+			{ID: "k1", Name: "k1", Key: "sk-k1", RouteID: "r1", Enabled: true, ScheduleMode: "quota", SessionAffinityDisabled: true,
 				Profiles: []domain.KeyProfile{{ID: "pf1", Name: "scheme", RouteID: "r1", ScheduleMode: "least_used", StreamEnabled: true}}},
 			{ID: "k2", Name: "k2", Key: "sk-k2", RouteID: "r1", Enabled: true},
 		},
@@ -44,6 +44,9 @@ func TestAPIKeyScheduleModeRoundTrip(t *testing.T) {
 	if got := byID["k1"].ScheduleMode; got != "quota" {
 		t.Fatalf("expected the mode to survive a restart, got %q", got)
 	}
+	if !byID["k1"].SessionAffinityDisabled {
+		t.Fatal("the session-affinity opt-out must survive a restart")
+	}
 	if len(byID["k1"].Profiles) != 1 || byID["k1"].Profiles[0].ScheduleMode != "least_used" {
 		t.Fatalf("a profile's mode must survive too, got %#v", byID["k1"].Profiles)
 	}
@@ -54,6 +57,7 @@ func TestAPIKeyScheduleModeRoundTrip(t *testing.T) {
 	// And through the update path the failover/recovery writes use.
 	update := byID["k2"]
 	update.ScheduleMode = "rotate"
+	update.SessionAffinityDisabled = true
 	if err := store.UpdateAPIKey(update); err != nil {
 		t.Fatal(err)
 	}
@@ -64,6 +68,9 @@ func TestAPIKeyScheduleModeRoundTrip(t *testing.T) {
 	for _, key := range reloaded {
 		if key.ID == "k2" && key.ScheduleMode != "rotate" {
 			t.Fatalf("UpdateAPIKey lost the mode, got %q", key.ScheduleMode)
+		}
+		if key.ID == "k2" && !key.SessionAffinityDisabled {
+			t.Fatal("UpdateAPIKey lost the session-affinity opt-out")
 		}
 	}
 }

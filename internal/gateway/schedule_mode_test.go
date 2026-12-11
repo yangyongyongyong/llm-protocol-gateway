@@ -184,3 +184,24 @@ func TestScheduleModePatchKeepsThinkingDepthOverride(t *testing.T) {
 		t.Fatalf("explicit thinking depth update was ignored: %q", changed.ThinkingDepthOverride)
 	}
 }
+
+// Turning session stickiness off also drops the key-level sticky provider:
+// keeping it would leave the console pointing at a fallback that the next
+// request no longer prefers.
+func TestDisablingSessionAffinityClearsKeyStickyProvider(t *testing.T) {
+	t.Parallel()
+	router := scheduleModeRouter(t)
+	if _, err := router.UpdateAPIKey("k1", domain.APIKey{Enabled: true, StreamEnabled: true, FallbackProviderIDs: []string{"p2"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := router.SetAPIKeyActiveProvider("k1", "p2"); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := router.UpdateAPIKey("k1", domain.APIKey{Enabled: true, StreamEnabled: true, SessionAffinityDisabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.ActiveProviderID != "" {
+		t.Fatalf("sticky provider survived the opt-out: %q", updated.ActiveProviderID)
+	}
+}

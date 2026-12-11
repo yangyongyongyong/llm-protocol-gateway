@@ -828,6 +828,8 @@ export type APIKey = {
   servingProviderIds?: string[];
   /** 调度模式：'' / order 按链路顺序，rotate 轮流，least_used 挑近几分钟干活最少的，quota 挑额度剩得最多的，spread 把不同会话分到不同账号（每会话独占一个账号两小时），provider_index 按客户端 pN 固定到第 N 行。会话粘性优先，但 provider_index 的 pN 绑定优先于会话粘性。 */
   scheduleMode?: string;
+  /** 关闭会话粘滞：不沿用会话历史 pin，order 模式下也不沿用 Key 级粘滞位。false/缺省 = 保持历史行为。 */
+  sessionAffinityDisabled?: boolean;
   /** 额度窗口：'' 不限 / 'day' 每天（网关本机时区 0 点重置）/ 'month' 每月 1 号 0 点。 */
   quotaWindow?: string;
   /** 窗口内 token 上限（输入含缓存 + 输出，与用量页同口径）。0 = 不限。 */

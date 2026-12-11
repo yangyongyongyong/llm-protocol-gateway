@@ -1034,6 +1034,12 @@ type APIKey struct {
 	// pins. Every mode still skips providers that are unavailable, disabled,
 	// revoked from the key's owner, or cross-protocol without a locked model.
 	ScheduleMode string `json:"scheduleMode,omitempty"`
+	// SessionAffinityDisabled turns off conversation affinity for this key:
+	// a request no longer reuses the Provider pinned by its session history
+	// (and, in order mode, the key-level sticky Provider is ignored too), so
+	// every turn starts from the schedule mode's own ordering. False keeps the
+	// historical behavior. provider_index already bypasses affinity.
+	SessionAffinityDisabled bool `json:"sessionAffinityDisabled,omitempty"`
 	// FallbackModelOverrides maps each fallback provider id to a required fixed
 	// model replacement used when that provider is active.
 	FallbackModelOverrides map[string]string `json:"fallbackModelOverrides,omitempty"`

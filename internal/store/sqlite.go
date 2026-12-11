@@ -315,6 +315,11 @@ func (s *Store) migrate() error {
 	if err := addColumnIfMissing(tx, "api_keys", "schedule_mode", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
+	// session_affinity_disabled: per-key switch that turns off conversation
+	// stickiness. 0 keeps the historical behavior.
+	if err := addColumnIfMissing(tx, "api_keys", "session_affinity_disabled", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
 	if err := addColumnIfMissing(tx, "api_keys", "max_output_tokens", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
@@ -1445,7 +1450,7 @@ func decodeKeyProfiles(raw string) []domain.KeyProfile {
 }
 
 func (s *Store) loadAPIKeys() ([]domain.APIKey, error) {
-	rows, err := s.reader().Query(`SELECT id, name, key, route_id, model_override, model_aliases, thinking_depth_override, max_output_tokens, first_packet_timeout_sec, same_provider_retries, quota_window, quota_tokens, quota_cost_micros, stream_enabled, codex_keep_official_login, fallback_provider_ids, fallback_models, fallback_model_overrides, active_provider_id, owner_user_id, profiles, active_profile_id, schedule_mode, enabled, created_at, last_used_at
+	rows, err := s.reader().Query(`SELECT id, name, key, route_id, model_override, model_aliases, thinking_depth_override, max_output_tokens, first_packet_timeout_sec, same_provider_retries, quota_window, quota_tokens, quota_cost_micros, stream_enabled, codex_keep_official_login, fallback_provider_ids, fallback_models, fallback_model_overrides, active_provider_id, owner_user_id, profiles, active_profile_id, schedule_mode, session_affinity_disabled, enabled, created_at, last_used_at
 		FROM api_keys ORDER BY position, id`)
 	if err != nil {
 		return nil, err
@@ -1462,7 +1467,8 @@ func (s *Store) loadAPIKeys() ([]domain.APIKey, error) {
 		var fallbackModels string
 		var fallbackModelOverrides string
 		var profiles string
-		if err := rows.Scan(&k.ID, &k.Name, &k.Key, &k.RouteID, &k.ModelOverride, &modelAliases, &k.ThinkingDepthOverride, &k.MaxOutputTokens, &k.FirstPacketTimeoutSec, &k.SameProviderRetries, &k.QuotaWindow, &k.QuotaTokens, &k.QuotaCostMicros, &streamEnabled, &codexKeepOfficialLogin, &fallbackProviderIDs, &fallbackModels, &fallbackModelOverrides, &k.ActiveProviderID, &k.OwnerUserID, &profiles, &k.ActiveProfileID, &k.ScheduleMode, &enabled, &k.CreatedAt, &k.LastUsedAt); err != nil {
+		var sessionAffinityDisabled int
+		if err := rows.Scan(&k.ID, &k.Name, &k.Key, &k.RouteID, &k.ModelOverride, &modelAliases, &k.ThinkingDepthOverride, &k.MaxOutputTokens, &k.FirstPacketTimeoutSec, &k.SameProviderRetries, &k.QuotaWindow, &k.QuotaTokens, &k.QuotaCostMicros, &streamEnabled, &codexKeepOfficialLogin, &fallbackProviderIDs, &fallbackModels, &fallbackModelOverrides, &k.ActiveProviderID, &k.OwnerUserID, &profiles, &k.ActiveProfileID, &k.ScheduleMode, &sessionAffinityDisabled, &enabled, &k.CreatedAt, &k.LastUsedAt); err != nil {
 			return nil, err
 		}
 		k.Enabled = enabled != 0
@@ -1477,6 +1483,7 @@ func (s *Store) loadAPIKeys() ([]domain.APIKey, error) {
 		k.Profiles = decodeKeyProfiles(profiles)
 		k.ActiveProfileID = strings.TrimSpace(k.ActiveProfileID)
 		k.ScheduleMode = strings.TrimSpace(k.ScheduleMode)
+		k.SessionAffinityDisabled = sessionAffinityDisabled != 0
 		k.QuotaWindow = strings.TrimSpace(k.QuotaWindow)
 		keys = append(keys, k)
 	}
@@ -1510,9 +1517,9 @@ func (s *Store) CreateAPIKey(key domain.APIKey) error {
 		codexKeepOfficialLogin = 1
 	}
 	_, err := s.db.Exec(`INSERT INTO api_keys
-		(id, name, key, route_id, model_override, model_aliases, thinking_depth_override, max_output_tokens, first_packet_timeout_sec, same_provider_retries, quota_window, quota_tokens, quota_cost_micros, stream_enabled, codex_keep_official_login, fallback_provider_ids, fallback_models, fallback_model_overrides, active_provider_id, owner_user_id, profiles, active_profile_id, schedule_mode, enabled, created_at, last_used_at, position)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		key.ID, key.Name, key.Key, key.RouteID, key.ModelOverride, encodeModelAliases(key.ModelAliases), key.ThinkingDepthOverride, key.MaxOutputTokens, key.FirstPacketTimeoutSec, key.SameProviderRetries, strings.TrimSpace(key.QuotaWindow), key.QuotaTokens, key.QuotaCostMicros, streamEnabled, codexKeepOfficialLogin, encodeProviderIDList(key.FallbackProviderIDs), encodeStringList(key.FallbackModels), encodeFallbackModelOverrides(key.FallbackModelOverrides), strings.TrimSpace(key.ActiveProviderID), strings.TrimSpace(key.OwnerUserID), encodeKeyProfiles(key.Profiles), strings.TrimSpace(key.ActiveProfileID), strings.TrimSpace(key.ScheduleMode), enabled, key.CreatedAt, key.LastUsedAt, position)
+		(id, name, key, route_id, model_override, model_aliases, thinking_depth_override, max_output_tokens, first_packet_timeout_sec, same_provider_retries, quota_window, quota_tokens, quota_cost_micros, stream_enabled, codex_keep_official_login, fallback_provider_ids, fallback_models, fallback_model_overrides, active_provider_id, owner_user_id, profiles, active_profile_id, schedule_mode, session_affinity_disabled, enabled, created_at, last_used_at, position)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		key.ID, key.Name, key.Key, key.RouteID, key.ModelOverride, encodeModelAliases(key.ModelAliases), key.ThinkingDepthOverride, key.MaxOutputTokens, key.FirstPacketTimeoutSec, key.SameProviderRetries, strings.TrimSpace(key.QuotaWindow), key.QuotaTokens, key.QuotaCostMicros, streamEnabled, codexKeepOfficialLogin, encodeProviderIDList(key.FallbackProviderIDs), encodeStringList(key.FallbackModels), encodeFallbackModelOverrides(key.FallbackModelOverrides), strings.TrimSpace(key.ActiveProviderID), strings.TrimSpace(key.OwnerUserID), encodeKeyProfiles(key.Profiles), strings.TrimSpace(key.ActiveProfileID), strings.TrimSpace(key.ScheduleMode), boolToInt(key.SessionAffinityDisabled), enabled, key.CreatedAt, key.LastUsedAt, position)
 	return err
 }
 
@@ -1530,9 +1537,9 @@ func (s *Store) UpdateAPIKey(key domain.APIKey) error {
 		codexKeepOfficialLogin = 1
 	}
 	_, err := s.db.Exec(`UPDATE api_keys
-		SET name = ?, route_id = ?, model_override = ?, model_aliases = ?, thinking_depth_override = ?, max_output_tokens = ?, first_packet_timeout_sec = ?, same_provider_retries = ?, quota_window = ?, quota_tokens = ?, quota_cost_micros = ?, stream_enabled = ?, codex_keep_official_login = ?, fallback_provider_ids = ?, fallback_models = ?, fallback_model_overrides = ?, active_provider_id = ?, owner_user_id = ?, profiles = ?, active_profile_id = ?, schedule_mode = ?, enabled = ?
+		SET name = ?, route_id = ?, model_override = ?, model_aliases = ?, thinking_depth_override = ?, max_output_tokens = ?, first_packet_timeout_sec = ?, same_provider_retries = ?, quota_window = ?, quota_tokens = ?, quota_cost_micros = ?, stream_enabled = ?, codex_keep_official_login = ?, fallback_provider_ids = ?, fallback_models = ?, fallback_model_overrides = ?, active_provider_id = ?, owner_user_id = ?, profiles = ?, active_profile_id = ?, schedule_mode = ?, session_affinity_disabled = ?, enabled = ?
 		WHERE id = ?`,
-		key.Name, key.RouteID, key.ModelOverride, encodeModelAliases(key.ModelAliases), key.ThinkingDepthOverride, key.MaxOutputTokens, key.FirstPacketTimeoutSec, key.SameProviderRetries, strings.TrimSpace(key.QuotaWindow), key.QuotaTokens, key.QuotaCostMicros, streamEnabled, codexKeepOfficialLogin, encodeProviderIDList(key.FallbackProviderIDs), encodeStringList(key.FallbackModels), encodeFallbackModelOverrides(key.FallbackModelOverrides), strings.TrimSpace(key.ActiveProviderID), strings.TrimSpace(key.OwnerUserID), encodeKeyProfiles(key.Profiles), strings.TrimSpace(key.ActiveProfileID), strings.TrimSpace(key.ScheduleMode), enabled, key.ID)
+		key.Name, key.RouteID, key.ModelOverride, encodeModelAliases(key.ModelAliases), key.ThinkingDepthOverride, key.MaxOutputTokens, key.FirstPacketTimeoutSec, key.SameProviderRetries, strings.TrimSpace(key.QuotaWindow), key.QuotaTokens, key.QuotaCostMicros, streamEnabled, codexKeepOfficialLogin, encodeProviderIDList(key.FallbackProviderIDs), encodeStringList(key.FallbackModels), encodeFallbackModelOverrides(key.FallbackModelOverrides), strings.TrimSpace(key.ActiveProviderID), strings.TrimSpace(key.OwnerUserID), encodeKeyProfiles(key.Profiles), strings.TrimSpace(key.ActiveProfileID), strings.TrimSpace(key.ScheduleMode), boolToInt(key.SessionAffinityDisabled), enabled, key.ID)
 	return err
 }
 

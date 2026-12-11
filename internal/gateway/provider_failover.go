@@ -1620,15 +1620,28 @@ func (s *Server) executeProtocolFlowWithFailover(
 			attempts[idx] = entry.ProviderID
 		}
 	} else {
-		sessionKey = sessionAffinityKey(r, req, matchedKey.ID, route.ProviderID, matchedKey.ScheduleMode, matchedKey.FallbackProviderIDs...)
-		attempts = s.failoverAttemptOrder(scheduleInput{
-			chain:   chain,
-			active:  matchedKey.ActiveProviderID,
-			mode:    matchedKey.ScheduleMode,
-			keyID:   matchedKey.ID,
-			advance: true,
-		})
-		attempts, pinnedProviderID = s.applySessionPin(sessionKey, attempts)
+		// SessionAffinityDisabled is the key's opt-out from history-based
+		// stickiness. With it on we neither read nor write the conversation
+		// pin, and order mode also stops rotating the chain to the key-level
+		// sticky provider: every turn starts from the configured priority.
+		if matchedKey.SessionAffinityDisabled {
+			attempts = s.failoverAttemptOrder(scheduleInput{
+				chain:   chain,
+				mode:    matchedKey.ScheduleMode,
+				keyID:   matchedKey.ID,
+				advance: true,
+			})
+		} else {
+			sessionKey = sessionAffinityKey(r, req, matchedKey.ID, route.ProviderID, matchedKey.ScheduleMode, matchedKey.FallbackProviderIDs...)
+			attempts = s.failoverAttemptOrder(scheduleInput{
+				chain:   chain,
+				active:  matchedKey.ActiveProviderID,
+				mode:    matchedKey.ScheduleMode,
+				keyID:   matchedKey.ID,
+				advance: true,
+			})
+			attempts, pinnedProviderID = s.applySessionPin(sessionKey, attempts)
+		}
 	}
 	// Provider 顺序完全由 Key 的调度规则决定；不为了协议直通重排候选。
 	// spread mode decides a conversation's account here, before the request is
@@ -1998,7 +2011,7 @@ func (s *Server) executeProtocolFlowWithFailover(
 		if providerID != strings.TrimSpace(route.ProviderID) {
 			desiredActive = providerID
 		}
-		pinnedThisTurn := providerIndexMode || (pinnedProviderID != "" && providerID == pinnedProviderID)
+		pinnedThisTurn := providerIndexMode || matchedKey.SessionAffinityDisabled || (pinnedProviderID != "" && providerID == pinnedProviderID)
 		// Spread mode is per conversation by definition: every conversation on
 		// this key sits somewhere else, so letting each of them write the
 		// key-level sticky provider would make it flip on every request (one
@@ -2479,10 +2492,17 @@ func (s *Server) decisionForAPIKeyProtocol(route domain.Route, key domain.APIKey
 		return fallback
 	}
 	// Attribute the request to the provider the failover loop will actually try
-	// first, so the log line matches the traffic.
+	// first, so the log line matches the traffic. A key that opted out of
+	// session affinity ignores both the conversation pin and the key-level
+	// sticky provider, mirroring executeProtocolFlowWithFailover.
+	stickyActive := key.ActiveProviderID
+	if key.SessionAffinityDisabled {
+		stickyActive = ""
+		sessionKey = ""
+	}
 	attempts := s.failoverAttemptOrder(scheduleInput{
 		chain:  chain,
-		active: key.ActiveProviderID,
+		active: stickyActive,
 		mode:   key.ScheduleMode,
 		keyID:  key.ID,
 	})
