@@ -36,11 +36,15 @@ func (s *Server) servePeerProtocolWithLogModel(w http.ResponseWriter, r *http.Re
 		provider.Protocol = decision.InputProtocol
 	}
 	started := time.Now()
+	r = r.Clone(r.Context())
+	traceID := ensureGatewayTraceID(r.Header.Get(headerGatewayTraceID))
+	r.Header.Set(headerGatewayTraceID, traceID)
+	w.Header().Set(headerGatewayTraceID, traceID)
 	// 下游的凭据不能以任何形式继续往上游走。Claude 直通在没有配置自己的 key
 	// 时会回退到客户端的 Authorization，而这里那个头正是对端凭据——先摘掉，
 	// 让"provider 自己的凭据"成为唯一可能的来源。
-	r = r.Clone(r.Context())
 	r, timing := attachRequestTiming(r, started)
+	timing.setTraceID(traceID)
 	w = timing.attachTxCounter(w)
 	r.Header.Del("Authorization")
 	r.Header.Del("X-Api-Key")
@@ -118,7 +122,11 @@ func (s *Server) servePeerConverted(
 ) {
 	started := time.Now()
 	r = r.Clone(r.Context())
+	traceID := ensureGatewayTraceID(r.Header.Get(headerGatewayTraceID))
+	r.Header.Set(headerGatewayTraceID, traceID)
+	w.Header().Set(headerGatewayTraceID, traceID)
 	r, timing := attachRequestTiming(r, started)
+	timing.setTraceID(traceID)
 	w = timing.attachTxCounter(w)
 	r.Header.Del("Authorization")
 	r.Header.Del("X-Api-Key")

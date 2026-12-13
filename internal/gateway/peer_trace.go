@@ -97,6 +97,9 @@ func withIngressPeer(r *http.Request, peerGatewayID string) *http.Request {
 	}
 	trace := peerTraceFrom(r.Context())
 	trace.Ingress = strings.TrimSpace(peerGatewayID)
+	if t := requestTimingFrom(r.Context()); t != nil && strings.TrimSpace(t.traceIDValue()) == "" {
+		t.setTraceID(ensureGatewayTraceID(r.Header.Get(headerGatewayTraceID)))
+	}
 	// Origin 已经由 extendGatewayHop 写在头里了，这里补的是"本机看到的值"。
 	if trace.Origin == "" {
 		trace.Origin = strings.TrimSpace(r.Header.Get(headerGatewayOrigin))

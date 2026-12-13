@@ -54,6 +54,8 @@ type gatewayHop struct {
 	Count int
 	// Origin 是发起方 ID，可能为空（老版本的下游）。
 	Origin string
+	// TraceID 是整条逻辑请求的关联标识；空表示旧版下游没带。
+	TraceID string
 }
 
 // parseGatewayHop 从请求头读出链路状态。头是客户端可写的，所以这里只做
@@ -78,6 +80,7 @@ func parseGatewayHop(r *http.Request) gatewayHop {
 		hop.Count = len(hop.Path)
 	}
 	hop.Origin = strings.TrimSpace(r.Header.Get(headerGatewayOrigin))
+	hop.TraceID = ensureGatewayTraceID(r.Header.Get(headerGatewayTraceID))
 	return hop
 }
 
@@ -144,6 +147,9 @@ func extendGatewayHop(hop gatewayHop, selfID string) map[string]string {
 	headers := map[string]string{
 		headerGatewayPath:     strings.Join(path, ","),
 		headerGatewayHopCount: strconv.Itoa(len(path)),
+	}
+	if traceID := strings.TrimSpace(hop.TraceID); traceID != "" {
+		headers[headerGatewayTraceID] = traceID
 	}
 	if origin != "" {
 		headers[headerGatewayOrigin] = origin

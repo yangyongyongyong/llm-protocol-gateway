@@ -58,6 +58,10 @@ type requestTiming struct {
 	flagsMu sync.Mutex
 	flags   map[timingFlag]struct{}
 
+	// traceID is the gateway-chain trace id. It is assigned at ingress or
+	// before egress and shared by every hop of the same logical request.
+	traceID string
+
 	// Scheduling trace (see schedule_trace.go): who was chosen, who was tried,
 	// and why the request moved on. Collected during the flow and read once when
 	// the request log is assembled.
@@ -214,6 +218,9 @@ func requestTimingFrom(ctx context.Context) *requestTiming {
 
 func attachRequestTiming(r *http.Request, started time.Time) (*http.Request, *requestTiming) {
 	t := newRequestTiming(started)
+	if r != nil {
+		t.setTraceID(gatewayTraceIDFromContext(r.Context()))
+	}
 	return r.WithContext(withRequestTiming(r.Context(), t)), t
 }
 
@@ -230,6 +237,29 @@ func (t *requestTiming) addFlag(flag timingFlag) {
 	t.flagsMu.Lock()
 	t.flags[flag] = struct{}{}
 	t.flagsMu.Unlock()
+}
+
+// setTraceID stores the gateway-chain trace id for this request. It is
+// intentionally on requestTiming: the id must survive protocol conversions and
+// deep egress send closures without threading a new parameter through every
+// proxy function.
+func (t *requestTiming) setTraceID(id string) {
+	if t == nil {
+		return
+	}
+	t.flagsMu.Lock()
+	t.traceID = strings.TrimSpace(id)
+	t.flagsMu.Unlock()
+}
+
+// traceIDValue returns the chain trace id, or "" for local/legacy requests.
+func (t *requestTiming) traceIDValue() string {
+	if t == nil {
+		return ""
+	}
+	t.flagsMu.Lock()
+	defer t.flagsMu.Unlock()
+	return strings.TrimSpace(t.traceID)
 }
 
 func (t *requestTiming) markPrepReady() {

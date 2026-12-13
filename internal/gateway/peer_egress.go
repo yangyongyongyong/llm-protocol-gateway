@@ -61,7 +61,19 @@ func (s *Server) sendPeerDoor(ctx context.Context, r *http.Request, provider dom
 		// 防的事。
 		applyProviderAuth(request, current, "")
 		// 链路头整段替换而不是追加：客户端自带的那份不可信（见 extendGatewayHop）。
-		for key, value := range extendGatewayHop(parseGatewayHop(r), s.GatewayID()) {
+		hop := parseGatewayHop(r)
+		// parseGatewayHop already derives the same trace id for legacy callers,
+		// but prefer the timing carrier when this request came through the
+		// middleware so a retry after credential renewal keeps one trace.
+		traceID := requestTimingFrom(ctx).traceIDValue()
+		if traceID == "" {
+			traceID = hop.TraceID
+		}
+		hop.TraceID = traceID
+		if traceID != "" {
+			request.Header.Set(headerGatewayTraceID, traceID)
+		}
+		for key, value := range extendGatewayHop(hop, s.GatewayID()) {
 			request.Header.Set(key, value)
 		}
 		return doHTTPWithTiming(ctx, &http.Client{Timeout: 0}, request)

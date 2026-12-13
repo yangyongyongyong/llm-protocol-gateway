@@ -12,10 +12,14 @@ type RequestLog struct {
 	// ID is the request_logs row id (monotonic autoincrement). Exposed so the
 	// console can freeze a stable pagination snapshot (beforeId) — offset paging
 	// on a time-desc list otherwise shifts as new logs arrive.
-	ID         int64     `json:"id,omitempty"`
-	Time       time.Time `json:"time"`
-	APIKeyID   string    `json:"apiKeyId,omitempty"`
-	APIKeyName string    `json:"apiKeyName,omitempty"`
+	ID   int64     `json:"id,omitempty"`
+	Time time.Time `json:"time"`
+	// TraceID 是跨网关请求的稳定关联标识：发起方生成一次，后续每一跳都带
+	// 同一个值。它不是凭据，只用于把上下游各自的 request_logs 串起来；
+	// 老日志没有该列时为空，查询端必须允许空值。
+	TraceID    string `json:"traceId,omitempty"`
+	APIKeyID   string `json:"apiKeyId,omitempty"`
+	APIKeyName string `json:"apiKeyName,omitempty"`
 	// UserName is a transient display field resolved at query time from the
 	// owning API key's user id (not persisted). Renames reflect immediately.
 	UserName   string `json:"userName,omitempty"`
@@ -164,6 +168,9 @@ type RequestLogQuery struct {
 	// SessionID filters to the requests of one conversation: the scheduler
 	// stamps it into the log's analysis as session_id.
 	SessionID string
+	// TraceID filters to every hop of one gateway-chain request. Empty means no
+	// filter; it is matched exactly against request_logs.trace_id.
+	TraceID string
 	// APIKeyIDs restricts results to logs whose api_key_id is in this set.
 	// Used for per-user data isolation, and for the admin-only "owner user"
 	// log filter; nil means no restriction.
@@ -543,6 +550,9 @@ func (s *Store) Query(query RequestLogQuery) RequestLogPage {
 			continue
 		}
 		if session := strings.TrimSpace(query.SessionID); session != "" && item.Analysis.SessionID != session {
+			continue
+		}
+		if traceID := strings.TrimSpace(query.TraceID); traceID != "" && item.TraceID != traceID {
 			continue
 		}
 		if keyIDSet != nil {

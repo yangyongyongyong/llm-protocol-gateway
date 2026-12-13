@@ -164,6 +164,8 @@ func (a *app) execute(ctx context.Context, args []string) error {
 		return a.commandUpstream(ctx, args[1:])
 	case "downstream", "downstreams":
 		return a.commandDownstream(ctx, args[1:])
+	case "trace", "traces":
+		return a.commandTrace(ctx, args[1:])
 	case "tunnel", "public":
 		return a.commandTunnel(ctx, args[1:])
 	default:
@@ -605,6 +607,63 @@ func (a *app) commandDownstream(ctx context.Context, args []string) error {
 	return a.writeRawJSONOrText(raw)
 }
 
+// commandTrace fetches one gateway-chain trace. The local gateway fans out to
+// every registered upstream with the same trace id; a missing/unreachable peer
+// is reported in its hop instead of hiding the rows that did come back.
+func (a *app) commandTrace(ctx context.Context, args []string) error {
+	selector := ""
+	since, until := "", ""
+	rawMode := false
+	for index := 0; index < len(args); index++ {
+		arg := args[index]
+		switch {
+		case arg == "--raw":
+			rawMode = true
+		case arg == "--since" || arg == "--until":
+			if index+1 >= len(args) {
+				return fmt.Errorf("%s requires a value", arg)
+			}
+			index++
+			if arg == "--since" {
+				since = args[index]
+			} else {
+				until = args[index]
+			}
+		case strings.HasPrefix(arg, "--since="):
+			since = strings.TrimPrefix(arg, "--since=")
+		case strings.HasPrefix(arg, "--until="):
+			until = strings.TrimPrefix(arg, "--until=")
+		case strings.HasPrefix(arg, "-"):
+			return fmt.Errorf("unknown trace option %s", arg)
+		default:
+			if selector != "" {
+				return fmt.Errorf("unexpected argument %q", arg)
+			}
+			selector = strings.TrimSpace(arg)
+		}
+	}
+	if selector == "" {
+		return fmt.Errorf("usage: gatewayctl trace <traceId> [--since RFC3339] [--until RFC3339] [--raw]")
+	}
+	query := url.Values{}
+	query.Set("traceId", selector)
+	if strings.TrimSpace(since) != "" {
+		query.Set("since", strings.TrimSpace(since))
+	}
+	if strings.TrimSpace(until) != "" {
+		query.Set("until", strings.TrimSpace(until))
+	}
+	raw, err := a.request(ctx, http.MethodGet, "/__peer-traces?"+query.Encode(), nil)
+	if err != nil {
+		return err
+	}
+	if rawMode {
+		_, err := fmt.Fprintln(a.out, strings.TrimSpace(string(raw)))
+		return err
+	}
+	return a.writeRawJSONOrText(raw)
+}
+
 func (a *app) commandTunnel(ctx context.Context, args []string) error {
 	action := "status"
 	rawMode := false
@@ -899,6 +958,8 @@ Commands:
   downstream authorize --id ID --provider ID[,ID] | --all
   downstream revoke [--id ID]
   downstream policy --require-approval | --auto-approve
+  trace ID [--since RFC3339] [--until RFC3339]
+                                      correlate one request across local/upstream logs
   tunnel url [--ui] [--raw]           get live Cloudflare/public API or UI URL
   tunnel status|start|stop
 

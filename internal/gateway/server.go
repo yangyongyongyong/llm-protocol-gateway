@@ -788,6 +788,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /__peer/probe", s.handlePeerProbe)
 	mux.HandleFunc("GET /__peer/me", s.handlePeerMe)
 	mux.HandleFunc("GET /__peer/providers", s.handlePeerProviders)
+	// Exact-trace log lookup for the other side of a gateway chain. It never
+	// lists logs; traceId is required and bounded.
+	mux.HandleFunc("GET /__peer/logs", s.handlePeerTraceLogs)
 	mux.HandleFunc("POST /__peer/chat/completions", s.handlePeerChatCompletions)
 	// 管理侧：列出/吊销已注册的下游网关。
 	mux.HandleFunc("GET /__peers", s.handleListPeers)
@@ -806,6 +809,7 @@ func (s *Server) Handler() http.Handler {
 	// "谁连到我"，下半是"我连到谁"。凭据（gwpeer-…）落在 provider 的
 	// apiKeySource 上，所以这一组本质是普通的 provider 管理动作，只是包一层，
 	// 免得运维要在"输入 Provider"里手填一个 /__peer 地址。
+	mux.HandleFunc("GET /__peer-traces", s.handleLocalTraceLogs)
 	mux.HandleFunc("GET /__peer-upstreams", s.handleListPeerUpstreams)
 	// 表单上的「测试连接」：只探连通性与注册来源限制，不建账号、不换凭据。
 	mux.HandleFunc("POST /__peer-upstreams/probe", s.handleProbePeerUpstream)
@@ -878,6 +882,7 @@ func (s *Server) Handler() http.Handler {
 	// 必须包在 mux 外层而不是塞进每个 handler——模型端点和控制台端点都会
 	// 经过这里，漏掉任何一个就等于留了一条能把自己绕死的路径。
 	api = s.withGatewayLoopGuard(api)
+	api = s.withGatewayTraceID(api)
 	// 宿主分离必须在鉴权外层：API 域名上的控制台接口应当"不存在"（404），
 	// 而不是先被鉴权回 401——那等于告诉外面"这里有个管理接口，只是你没登录"。
 	// UI 域名上的模型协议同理，不该先走一遍管理鉴权。
@@ -1187,6 +1192,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 
 	query := monitor.RequestLogQuery{
 		Status:        strings.TrimSpace(r.URL.Query().Get("status")),
+		TraceID:       strings.TrimSpace(r.URL.Query().Get("traceId")),
 		APIKeyName:    strings.TrimSpace(r.URL.Query().Get("apiKeyName")),
 		ProviderID:    strings.TrimSpace(r.URL.Query().Get("providerId")),
 		Model:         strings.TrimSpace(r.URL.Query().Get("model")),
@@ -1838,6 +1844,9 @@ func (s *Server) recordRequestLogFromRequestTTFT(r *http.Request, started time.T
 		}
 		timing = requestTimingFrom(r.Context())
 	}
+	if timing != nil && strings.TrimSpace(timing.traceIDValue()) == "" {
+		timing.setTraceID(ensureGatewayTraceID(r.Header.Get(headerGatewayTraceID)))
+	}
 	s.recordRequestLogEx(r, started, matchedKey, gatewayKeyMatched, routeID, providerID, model, action, protocolFlow, path, status, usage, ttftMs, clientHost, clientIP, accessSource, timing, reasoningEffortFrom(r.Context()), requestBody, responseBody)
 }
 
@@ -1889,8 +1898,13 @@ func (s *Server) recordRequestLogEx(r *http.Request, started time.Time, matchedK
 	if !usageUnknown {
 		costMicros, priced = s.costOf(providerID, model, usage)
 	}
+	traceID := ""
+	if timing != nil {
+		traceID = timing.traceIDValue()
+	}
 	entry := monitor.RequestLog{
 		Time:                  started,
+		TraceID:               traceID,
 		Analysis:              captureRequestAnalysis(r, matchedKey.ID, requestBody),
 		RouteID:               routeID,
 		ProviderID:            providerID,

@@ -68,18 +68,19 @@ func (s *Store) AppendRequestLogs(logs []monitor.RequestLog) error {
 // requestLogInsertSQL / requestLogInsertArgs are shared by the single-row and
 // batched insert paths so the column list can only ever drift in one place.
 const requestLogInsertSQL = `INSERT INTO request_logs (
-	time, api_key_id, api_key_name, route_id, provider_id, model, action, protocol_flow, path,
+	time, trace_id, api_key_id, api_key_name, route_id, provider_id, model, action, protocol_flow, path,
 	status, input_tokens, output_tokens, cache_tokens, cache_write_tokens, cost_micros, priced, latency_ms, ttft_ms,
 	prep_ms, pre_upstream_ms, upstream_ttfb_ms, gateway_overhead_ms, convert_out_ms, post_ms, timing_flags,
 	client_host, client_ip, access_source, reasoning_effort,
 	ingress, egress, peer_gateway_id, peer_direction, peer_origin, peer_path,
 	error_description, request_body, response_body, analysis_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
 func requestLogInsertArgs(log monitor.RequestLog) []any {
 	analysis, _ := json.Marshal(log.Analysis)
 	return []any{
 		log.Time.UTC().Format(time.RFC3339Nano),
+		log.TraceID,
 		log.APIKeyID,
 		log.APIKeyName,
 		log.RouteID,
@@ -409,6 +410,10 @@ func (s *Store) QueryRequestLogs(query monitor.RequestLogQuery) (monitor.Request
 		where = append(where, "json_extract(analysis_json, '$.sessionId') = ?")
 		args = append(args, session)
 	}
+	if traceID := strings.TrimSpace(query.TraceID); traceID != "" {
+		where = append(where, "trace_id = ?")
+		args = append(args, traceID)
+	}
 	if query.APIKeyIDs != nil {
 		// Per-user isolation: an empty (non-nil) set must match nothing.
 		if len(query.APIKeyIDs) == 0 {
@@ -448,7 +453,7 @@ func (s *Store) QueryRequestLogs(query monitor.RequestLogQuery) (monitor.Request
 
 	offset := (page - 1) * pageSize
 	args = append(args, pageSize, offset)
-	selectCols := `id, time, api_key_id, api_key_name, route_id, provider_id, model, action, protocol_flow, path,
+	selectCols := `id, time, trace_id, api_key_id, api_key_name, route_id, provider_id, model, action, protocol_flow, path,
 		status, input_tokens, output_tokens, cache_tokens, cache_write_tokens, cost_micros, priced, latency_ms, ttft_ms,
 		prep_ms, pre_upstream_ms, upstream_ttfb_ms, gateway_overhead_ms, convert_out_ms, post_ms, timing_flags,
 		client_host, client_ip, access_source, reasoning_effort,
@@ -487,7 +492,7 @@ func (s *Store) QueryRequestLogs(query monitor.RequestLogQuery) (monitor.Request
 // RequestLogByID returns a single request log with full request and response bodies.
 // ok is false if the id does not exist.
 func (s *Store) RequestLogByID(id int64) (monitor.RequestLog, bool, error) {
-	row := s.reader().QueryRow(`SELECT id, time, api_key_id, api_key_name, route_id, provider_id, model, action, protocol_flow, path,
+	row := s.reader().QueryRow(`SELECT id, time, trace_id, api_key_id, api_key_name, route_id, provider_id, model, action, protocol_flow, path,
 		status, input_tokens, output_tokens, cache_tokens, cache_write_tokens, cost_micros, priced, latency_ms, ttft_ms,
 		prep_ms, pre_upstream_ms, upstream_ttfb_ms, gateway_overhead_ms, convert_out_ms, post_ms, timing_flags,
 		client_host, client_ip, access_source, reasoning_effort,
@@ -506,13 +511,14 @@ func (s *Store) RequestLogByID(id int64) (monitor.RequestLog, bool, error) {
 
 func scanRequestLog(rows rowScanner) (monitor.RequestLog, error) {
 	var item monitor.RequestLog
-	var timeValue, analysis string
+	var timeValue, analysis, traceID string
 	var ttft, prep, preUp, upTTFB, overhead, convertOut, post sql.NullInt64
 	var timingFlags, clientHost, clientIP, accessSource, reasoning, ingress, egress, peerGateway, peerDirection, peerOrigin, peerPath sql.NullString
 	var pricedValue int
 	if err := rows.Scan(
 		&item.ID,
 		&timeValue,
+		&traceID,
 		&item.APIKeyID,
 		&item.APIKeyName,
 		&item.RouteID,
@@ -558,19 +564,21 @@ func scanRequestLog(rows rowScanner) (monitor.RequestLog, error) {
 		return monitor.RequestLog{}, fmt.Errorf("decode request analysis: %w", err)
 	}
 	item.Priced = pricedValue != 0
+	item.TraceID = traceID
 	applyRequestLogScan(&item, timeValue, ttft, prep, preUp, upTTFB, overhead, convertOut, post, timingFlags, clientHost, clientIP, accessSource, reasoning, ingress, egress, peerGateway, peerDirection, peerOrigin, peerPath)
 	return item, nil
 }
 
 func scanRequestLogSummary(rows rowScanner) (monitor.RequestLog, error) {
 	var item monitor.RequestLog
-	var timeValue, analysis string
+	var timeValue, analysis, traceID string
 	var ttft, prep, preUp, upTTFB, overhead, convertOut, post sql.NullInt64
 	var timingFlags, clientHost, clientIP, accessSource, reasoning, ingress, egress, peerGateway, peerDirection, peerOrigin, peerPath sql.NullString
 	var pricedValue int
 	if err := rows.Scan(
 		&item.ID,
 		&timeValue,
+		&traceID,
 		&item.APIKeyID,
 		&item.APIKeyName,
 		&item.RouteID,
@@ -614,6 +622,7 @@ func scanRequestLogSummary(rows rowScanner) (monitor.RequestLog, error) {
 		return monitor.RequestLog{}, fmt.Errorf("decode request analysis: %w", err)
 	}
 	item.Priced = pricedValue != 0
+	item.TraceID = traceID
 	applyRequestLogScan(&item, timeValue, ttft, prep, preUp, upTTFB, overhead, convertOut, post, timingFlags, clientHost, clientIP, accessSource, reasoning, ingress, egress, peerGateway, peerDirection, peerOrigin, peerPath)
 	return item, nil
 }
@@ -691,6 +700,7 @@ func ensureRequestLogsTable(tx *sql.Tx) error {
 	_, err := tx.Exec(`CREATE TABLE IF NOT EXISTS request_logs (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		time TEXT NOT NULL,
+		trace_id TEXT NOT NULL DEFAULT '',
 		api_key_id TEXT NOT NULL DEFAULT '',
 		api_key_name TEXT NOT NULL DEFAULT '',
 		route_id TEXT NOT NULL DEFAULT '',
@@ -728,6 +738,7 @@ func ensureRequestLogsTable(tx *sql.Tx) error {
 		name string
 		def  string
 	}{
+		{"trace_id", "TEXT NOT NULL DEFAULT ''"},
 		{"ttft_ms", "INTEGER NOT NULL DEFAULT 0"},
 		{"prep_ms", "INTEGER NOT NULL DEFAULT 0"},
 		{"pre_upstream_ms", "INTEGER NOT NULL DEFAULT 0"},
@@ -763,5 +774,9 @@ func ensureRequestLogsTable(tx *sql.Tx) error {
 	// 纯本地流量的这一列是空串，索引条目很少，不会拖慢平时的写入；不建索引
 	// 的话控制台每次查子网关用量都要全表扫，日志上百万行时直接不可用。
 	_, err = tx.Exec(`CREATE INDEX IF NOT EXISTS idx_request_logs_peer_time ON request_logs(peer_gateway_id, time DESC, id DESC) WHERE peer_gateway_id <> ''`)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`CREATE INDEX IF NOT EXISTS idx_request_logs_trace_time ON request_logs(trace_id, time DESC, id DESC) WHERE trace_id <> ''`)
 	return err
 }

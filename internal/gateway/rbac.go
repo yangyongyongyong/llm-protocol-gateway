@@ -209,7 +209,7 @@ func routePermission(method, path string) *domain.Permission {
 		if read {
 			return perm(domain.PermDashboardView)
 		}
-	case "/__logs", "/__request-stats":
+	case "/__logs", "/__request-stats", "/__peer-traces":
 		if read {
 			return perm(domain.PermLogsView)
 		}

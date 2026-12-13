@@ -12,6 +12,12 @@
       "sourceType": "github",
       "skillPath": ".agents/skills/impeccable/SKILL.md",
       "computedHash": "86e265bf3df79c65215f7244d71892ca278370d56dec47a8cc15e8373db3f714"
+    },
+    "llm-protocol-gateway-trace": {
+      "source": "local",
+      "sourceType": "local",
+      "skillPath": ".agents/skills/llm-protocol-gateway-trace/SKILL.md",
+      "computedHash": "d01033ac6c97a6b2061a52e578aebe64df0ec70100f560fcf06b3dfae0ef730b"
     }
   }
 }

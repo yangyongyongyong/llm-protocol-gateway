@@ -74,6 +74,25 @@ gatewayctl downstream revoke --id <userId>
 `revoke` 会立即删掉下游流量凭据，但保留账号、归属和授权记录。被吊销的下游用本机
 保存的用户名密码重新注册即可恢复。
 
+## 跨网关排查（trace）
+
+跨网关请求会携带同一个 `X-Gateway-Trace-Id`，每一跳的请求日志都落为
+`trace_id`。用 trace id 可以一次拿到本机与所有已注册上游的对应日志：
+
+```bash
+gatewayctl trace 4f8b2c9d1e0a7f3b6c5d4e3f2a1b0c9d
+gatewayctl trace 4f8b2c9d1e0a7f3b6c5d4e3f2a1b0c9d --since 2026-12-13T19:00:00+08:00 --until 2026-12-13T20:00:00+08:00
+```
+
+响应里 `gateway.logs` 是本机日志，`peers[]` 是逐个上游拉回的日志；每个 peer 的
+`reachable` / `error` 独立，某台上游不可达不会抹掉其它已拿到的结果。客户端请求
+的响应头也会回显 `X-Gateway-Trace-Id`，可以直接复制。
+
+对应 HTTP 接口：
+
+- 控制台/CLI：`GET /__peer-traces?traceId=...`
+- 对端网关：`GET /__peer/logs?traceId=...`（只接受精确 trace，不接受列表查询）
+
 ## 内网穿透 URL
 
 ```bash
@@ -117,4 +136,6 @@ gatewayctl api PATCH /__settings/peer-max-hops --data '{"hops":4}'
 | 审批下游 | `POST /__peers/{id}/approve` |
 | 修改下游授权 | `PATCH /__peers/{id}/grants` |
 | 吊销下游 | `DELETE /__peers/{id}` |
+| 跨网关 trace 日志 | `GET /__peer-traces?traceId=...` |
+| 对端按 trace 查日志 | `GET /__peer/logs?traceId=...` |
 | 公网隧道状态/URL | `GET /__public` |
