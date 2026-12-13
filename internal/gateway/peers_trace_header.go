@@ -68,7 +68,8 @@ func ensureRequestTraceID(r *http.Request, timing *requestTiming) string {
 }
 
 // withGatewayTraceID gives model traffic a trace id before it reaches any
-// protocol handler. The same id is echoed back so the caller can query the
+// protocol handler. It is installed before admin auth so both model traffic and
+// the trace endpoint's eventual log row share the same value. The same id is echoed back so the caller can query the
 // upstream hop even when the response body itself is opaque or streaming.
 func (s *Server) withGatewayTraceID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
