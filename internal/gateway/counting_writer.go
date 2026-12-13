@@ -80,6 +80,21 @@ func (c *countingResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return nil, nil, errors.New("response writer does not support hijacking")
 }
 
+// committedStatus reports the HTTP status already sent to the client, or 0
+// when nothing has been committed. A body write without an explicit
+// WriteHeader counts as the implicit 200.
+func (c *countingResponseWriter) committedStatus() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.written > 0 && c.status == 0 {
+		return 200
+	}
+	return c.status
+}
+
 // BytesWritten is the total payload delivered to the client.
 func (c *countingResponseWriter) BytesWritten() int64 {
 	if c == nil {

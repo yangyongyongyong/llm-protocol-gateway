@@ -443,3 +443,24 @@ func TestHandleOpenAIResponsesCompactFlattensToolCallsWithoutToolsSchema(t *test
 		t.Fatal("the synthetic summarization request should not carry a tools schema at all")
 	}
 }
+
+// A long Codex history can exceed the summarizer model's own window even
+// though every individual field is small. The compact prompt must be bounded
+// and must keep the newest task, not the oldest chatter.
+func TestFlattenInputToTranscriptBoundsWholeHistory(t *testing.T) {
+	t.Parallel()
+	items := []any{
+		map[string]any{"type": "message", "role": "user", "content": strings.Repeat("old-context ", 50000)},
+		map[string]any{"type": "message", "role": "user", "content": "CURRENT TASK: fix the remaining failure"},
+	}
+	transcript := flattenInputToTranscriptWithLimit(items, 2000)
+	if len(transcript) > 2200 {
+		t.Fatalf("transcript grew past its bound: %d bytes", len(transcript))
+	}
+	if !strings.Contains(transcript, "CURRENT TASK") {
+		t.Fatalf("newest task was dropped: %q", transcript)
+	}
+	if !strings.Contains(transcript, "earlier conversation omitted") {
+		t.Fatalf("missing the omission marker: %q", transcript)
+	}
+}

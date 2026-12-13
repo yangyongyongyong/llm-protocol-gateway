@@ -221,6 +221,12 @@ func classifyProviderFailover(status int, body []byte, transportErr error, fiveH
 			// the next candidate without resting anyone.
 			return failoverPromptRefusal, "media_refused"
 		}
+		if contextWindowRefusalText(msg) {
+			// The history is larger than this model's window. Another account on
+			// the same model cannot make it smaller, but another chain row with a
+			// larger model can; advancing is still the right request-level move.
+			return failoverPromptRefusal, "context_window_exceeded"
+		}
 		return failoverNone, ""
 	default:
 		return failoverNone, ""
@@ -262,6 +268,18 @@ func busyRefusalText(msg string) bool {
 // media URI or MIME type its adapter cannot use. Different upstreams expose
 // different media support, so the request is advanced down the chain instead
 // of being blamed on the account.
+// contextWindowRefusalText recognizes the family of 400s that mean "this
+// history is too large for the selected model". It is request-scoped, not an
+// account failure: the client has to compact, or another chain row must serve
+// the same request.
+func contextWindowRefusalText(msg string) bool {
+	return strings.Contains(msg, "maximum context length") ||
+		strings.Contains(msg, "context_length_exceeded") ||
+		strings.Contains(msg, "context length exceeded") ||
+		strings.Contains(msg, "context window exceeded") ||
+		strings.Contains(msg, "too many tokens") && strings.Contains(msg, "context")
+}
+
 func mediaRefusalText(msg string) bool {
 	if strings.Contains(msg, "invalid media uri") || strings.Contains(msg, "invalid mime") {
 		return true

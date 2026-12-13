@@ -30,6 +30,8 @@ func TestClassifyProviderFailover(t *testing.T) {
 		{name: "524 cloudflare timeout soft", status: 524, want: failoverSoft},
 		{name: "522 cloudflare origin down soft", status: 522, want: failoverSoft},
 		{name: "400 invalid media advances", status: 400, body: `{"code":"INVALID_PARAMETER","messages":"invalid media URI or MIME type"}`, want: failoverPromptRefusal},
+		{name: "400 context window advances", status: 400, body: `{"error":{"message":"Your request resulted in more tokens than this model's maximum context length allows. Please reduce the length of the messages or run compaction.","type":"invalid_request_error"}}`, want: failoverPromptRefusal},
+		{name: "400 context_length_exceeded advances", status: 400, body: `{"error":{"code":"context_length_exceeded","message":"too long"}}`, want: failoverPromptRefusal},
 		{name: "429 usage hard when util high", status: 429, body: `{"error":{"message":"You've hit your usage limit"}}`, util: &utilHigh, want: failoverHard},
 		{name: "429 usage softed when util low", status: 429, body: `{"error":{"message":"You've hit your usage limit"}}`, util: &utilLow, want: failoverSoft},
 		{name: "401 billing hard", status: 401, body: `{"error":{"message":"credit balance too low"}}`, want: failoverHard},

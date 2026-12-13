@@ -267,6 +267,17 @@ func (t *requestTiming) recordCommittedStreamError(err error) int {
 	return t.txCounter.noteStreamError(err)
 }
 
+// committedResponseStatus returns the status already written to the client.
+// The failover loop can return an upstream refusal after the response writer
+// has committed it (notably a non-stream 4xx); the handler must record and
+// return that answer instead of appending a second gateway_error JSON body.
+func (t *requestTiming) committedResponseStatus() int {
+	if t == nil {
+		return 0
+	}
+	return t.txCounter.committedStatus()
+}
+
 // streamedTx returns the bytes delivered to the client. Prefers the writer tally
 // (covers every path); falls back to an explicitly recorded stream count.
 func (t *requestTiming) streamedTx() int64 {

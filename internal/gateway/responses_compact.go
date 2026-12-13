@@ -115,6 +115,16 @@ func expandCompactionItems(items []any) []any {
 // tool-call parsing). reasoning items are dropped: internal chain-of-thought
 // isn't useful in a summary and some providers reject echoing it back anyway.
 func flattenInputToTranscript(items []any) string {
+	return flattenInputToTranscriptWithLimit(items, transcriptMaxLen)
+}
+
+// flattenInputToTranscriptWithLimit is the bounded form used by the compact
+// sub-call. The whole transcript must fit the summarizer model's window; a
+// per-field cap alone does not help a Codex thread with hundreds of tool
+// results, where each field is individually small but their sum is millions
+// of bytes. Keep the newest history (the current task) and a short marker for
+// the omitted older part.
+func flattenInputToTranscriptWithLimit(items []any, maxLen int) string {
 	lines := make([]string, 0, len(items))
 	for _, raw := range items {
 		item, ok := raw.(map[string]any)
@@ -143,13 +153,46 @@ func flattenInputToTranscript(items []any) string {
 			lines = append(lines, "["+role+"] "+truncateForTranscript(text, transcriptFieldMaxLen))
 		}
 	}
-	return strings.Join(lines, "\n\n")
+	if maxLen <= 0 {
+		return strings.Join(lines, "\n\n")
+	}
+	// Build from the newest item backwards so the current task survives the
+	// truncation; reverse the kept blocks before joining.
+	kept := make([]string, 0, len(lines))
+	used := 0
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := lines[i]
+		cost := len(line)
+		if len(kept) > 0 {
+			cost += 2 // "\n\n"
+		}
+		if used+cost > maxLen {
+			break
+		}
+		kept = append(kept, line)
+		used += cost
+	}
+	for left, right := 0, len(kept)-1; left < right; left, right = left+1, right-1 {
+		kept[left], kept[right] = kept[right], kept[left]
+	}
+	prefix := ""
+	if len(kept) < len(lines) {
+		prefix = "[earlier conversation omitted to fit the compaction model's context window]\n\n"
+	}
+	return prefix + strings.Join(kept, "\n\n")
 }
 
 // transcriptFieldMaxLen caps any single field (tool args/output/message text)
 // in the flattened transcript, so one oversized tool result can't blow the
 // whole summarization request past the model's own context window.
 const transcriptFieldMaxLen = 4000
+
+// transcriptMaxLen caps the whole summarization prompt. The compact call is
+// sent to the same model as the conversation; a 5.6 MB transcript exceeds even
+// a 1M-token window and used to turn compaction into another context-length
+// 400. ~1.6 MB of UTF-8 is a conservative ceiling for the summarizer request
+// (the model's own tokenizer may still pack it differently).
+const transcriptMaxLen = 1_600_000
 
 func truncateForTranscript(s string, max int) string {
 	s = strings.TrimSpace(s)

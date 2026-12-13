@@ -5368,6 +5368,10 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 			s.recordRequestLogFromRequestTTFT(r, started, matchedKey, gatewayKeyMatched, route.ID, decision.ProviderID, logModel, decision.Action, decision.ConversionLabel, r.URL.Path, committed, usage, ttftMs, body, responseLog)
 			return
 		}
+		if committed := timing.committedResponseStatus(); committed != 0 {
+			s.recordRequestLogFromRequestTTFT(r, started, matchedKey, gatewayKeyMatched, route.ID, decision.ProviderID, logModel, decision.Action, decision.ConversionLabel, r.URL.Path, committed, usage, ttftMs, body, responseLog)
+			return
+		}
 		errStatus := upstreamErrorStatus(err)
 		s.recordRequestLogFromRequestTTFT(r, started, matchedKey, gatewayKeyMatched, route.ID, decision.ProviderID, logModel, decision.Action, decision.ConversionLabel, r.URL.Path, errStatus, usage, ttftMs, body, []byte(err.Error()))
 		writeOpenAIError(w, errStatus, err.Error())
@@ -5489,6 +5493,10 @@ func (s *Server) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) {
 		}
 		s.logs.AddApp("error", "responses request failed", err.Error())
 		if committed := timing.recordCommittedStreamError(err); committed != 0 {
+			s.recordRequestLogFromRequestTTFT(r, started, matchedKey, gatewayKeyMatched, route.ID, decision.ProviderID, logModel, decision.Action, decision.ConversionLabel, r.URL.Path, committed, usage, ttftMs, body, responseLog)
+			return
+		}
+		if committed := timing.committedResponseStatus(); committed != 0 {
 			s.recordRequestLogFromRequestTTFT(r, started, matchedKey, gatewayKeyMatched, route.ID, decision.ProviderID, logModel, decision.Action, decision.ConversionLabel, r.URL.Path, committed, usage, ttftMs, body, responseLog)
 			return
 		}
@@ -5999,6 +6007,10 @@ func (s *Server) handleClaudeMessages(w http.ResponseWriter, r *http.Request) {
 		}
 		s.logs.AddApp("error", "claude messages request failed", err.Error())
 		if committed := timing.recordCommittedStreamError(err); committed != 0 {
+			s.recordRequestLogFromRequestTTFT(r, started, matchedKey, gatewayKeyMatched, route.ID, decision.ProviderID, logModel, decision.Action, decision.ConversionLabel, r.URL.Path, committed, usage, ttftMs, body, responseLog)
+			return
+		}
+		if committed := timing.committedResponseStatus(); committed != 0 {
 			s.recordRequestLogFromRequestTTFT(r, started, matchedKey, gatewayKeyMatched, route.ID, decision.ProviderID, logModel, decision.Action, decision.ConversionLabel, r.URL.Path, committed, usage, ttftMs, body, responseLog)
 			return
 		}
