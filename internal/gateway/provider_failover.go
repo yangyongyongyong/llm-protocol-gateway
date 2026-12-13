@@ -1889,6 +1889,16 @@ func (s *Server) executeProtocolFlowWithFailover(
 		}
 
 		autoCompactAvailable := canAutoCompactResponses(r, req, clientProtocol)
+		if autoCompactAvailable {
+			if compacted, ok := s.preflightContextCompactIfNeeded(r, req, clientProtocol, route, decision, matchedKey, gatewayKeyMatched, attemptModel, attemptProvider); ok {
+				req = compacted
+				r = r.WithContext(withContextCompactRetry(r.Context()))
+				requestModel, _ = req["model"].(string)
+				i = -1
+				sameNodeRetries = 0
+				continue
+			}
+		}
 		canDefer := i < len(attempts)-1 || autoCompactAvailable
 		writer := newFailoverResponseWriter(w, canDefer)
 		timer := startAttempt()
