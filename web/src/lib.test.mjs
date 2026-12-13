@@ -136,6 +136,19 @@ test('API 日志主行能列出真实失败过的候选，不把失败藏进详�
   assert.equal(lib.trafficLogFailedAttempts({analysis: {attempts: [{providerId: 'muse', skipped: true, reason: 'disabled'}, {providerId: 'tuya', status: 200, reason: 'served'}]}}).length, 0);
 });
 
+test('上下文超限后自动压缩重试不算失败候选', () => {
+  const log = {
+    status: 200,
+    providerId: 'opencode-go',
+    analysis: {attempts: [
+      {providerId: 'opencode-go', status: 200, reason: 'served'},
+      {providerId: 'opencode-go', status: 400, reason: 'context_compacted', deferred: true},
+      {providerId: 'opencode-go', status: 200, reason: 'served'},
+    ]},
+  };
+  assert.equal(lib.trafficLogFailedAttempts(log).length, 0);
+});
+
 test('isTrafficLogError: 成功响应里的 <nil> 和客户端 499 都不算错误', () => {
   assert.equal(lib.isTrafficLogError({status: 200, errorDescription: '<nil>'}), false);
   assert.equal(lib.isTrafficLogError({status: 200, errorDescription: ''}), false);

@@ -2149,6 +2149,11 @@ export function trafficLogFailedAttempts(log: LogEntry) {
   const attempts = log.analysis?.attempts || [];
   return attempts.filter((attempt) => {
     if (attempt.skipped || attempt.reason === 'served' || attempt.reason === 'client_gone') return false;
+    // A context overflow that was compacted and replayed is a handled retry,
+    // not a failed candidate. The replay's own attempt is the one that decides
+    // the outcome; counting the 400 here made every successful automatic
+    // compaction look like "失败 1" next to a 200.
+    if (attempt.reason === 'context_compacted') return false;
     const status = attempt.status;
     const failedStatus = typeof status === 'number' && (status < 200 || status >= 300);
     return Boolean(attempt.deferred || failedStatus || attempt.reason === 'transport_error' || attempt.reason === 'first_packet_timeout' || attempt.reason === 'native_passthrough_failed');
