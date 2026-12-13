@@ -16,8 +16,9 @@ type contextCompactRetryContextKey struct{}
 
 // compactResponsesRequestForRetry turns a Responses request whose history no
 // longer fits the selected model into one that does: an internal summarization
-// call produces a plain-text summary, which replaces the original input. The
-// caller retries the same user turn with that compacted input once.
+// call produces a plain-text summary for the older turns, and the newest input
+// items are replayed verbatim after it (see compactHistoryTail). The caller
+// retries the same user turn with that compacted input once.
 //
 // This is deliberately Responses-only. Chat/Claude histories have different
 // tool schemas and role rules; changing their shape silently is more dangerous
@@ -91,23 +92,26 @@ func (s *Server) compactResponsesRequestForRetry(
 		return nil, false
 	}
 	// Preserve the original request's generation controls and tools; only the
-	// conversation history is replaced. The current user turn is part of the
-	// summary, so keeping the original final message would duplicate it.
+	// conversation history is replaced. The summary is followed by the newest
+	// input items verbatim: in an agent loop those are tool calls and their
+	// results, and keeping only a prose summary loses exactly the state the
+	// model needs to continue. Deliberately do NOT re-append the "latest user
+	// message" here — during an agent loop that message is the instruction that
+	// started the task, often many turns ago, and appending it at the end makes
+	// the model restart the task (apologize, re-read files, repeat tool calls)
+	// on every compaction. The current turn is already in the summary and, when
+	// it is genuinely the last item, in the verbatim tail.
 	compacted := cloneRequestMap(req)
 	compactedInput := []any{map[string]any{
 		"type": "message",
 		"role": "user",
 		"content": []any{map[string]any{
 			"type": "input_text",
-			"text": "[Compacted conversation history from earlier turns]\n\n" + summary,
+			"text": "[Compacted conversation history from earlier turns]\n\n" + summary +
+				"\n\n[The most recent turns follow verbatim. Continue the in-progress task from that state; do not restart the task, re-ask the user, or repeat completed steps.]",
 		}},
 	}}
-	if latest := latestResponsesUserText(items); latest != "" {
-		compactedInput = append(compactedInput, map[string]any{
-			"type": "message", "role": "user",
-			"content": []any{map[string]any{"type": "input_text", "text": latest}},
-		})
-	}
+	compactedInput = append(compactedInput, compactHistoryTail(items, s.compactTailByteBudget(req, model, decision.ProviderID))...)
 	compacted["input"] = compactedInput
 	compacted["model"] = model
 	if compactDecision.ProviderID != "" {
@@ -144,20 +148,151 @@ func withContextCompactRetry(ctx context.Context) context.Context {
 	return context.WithValue(ctx, contextCompactRetryContextKey{}, true)
 }
 
-// latestResponsesUserText keeps the current user instruction exact even though
-// it is also represented in the summary. Tool-only turns return ""; their
-// current state is already in the summary's newest tool result.
-func latestResponsesUserText(items []any) string {
+// Bounds for the verbatim history tail kept after the summary. The tail is
+// what lets an agent continue instead of restarting, so it must be large
+// enough for a few tool calls and their results, but it also has to leave the
+// summary and the tool schema room inside the model's input budget. The byte
+// cap is a hard ceiling; the token-scaled budget below is what normally
+// applies.
+const (
+	compactTailMaxBytes      = 400_000
+	compactTailMinBytes      = 32_000
+	compactTailFallbackBytes = 64_000
+)
+
+// compactTailByteBudget scales the tail to the input budget of the selected
+// model. For a 1M-token window this reaches compactTailMaxBytes; for a 128K
+// window it stays around a quarter of the usable input, which is what keeps
+// the compacted request itself from overflowing a small model.
+func (s *Server) compactTailByteBudget(req map[string]any, model string, providerID string) int {
+	window, reserve, ok := s.modelContextBudget(providerID, model, req)
+	if !ok || window <= 0 {
+		return compactTailFallbackBytes
+	}
+	inputBudget := window - reserve
+	if inputBudget <= 0 {
+		return compactTailMinBytes
+	}
+	// A quarter of the input budget, converted at the estimator's ASCII ratio
+	// of roughly four bytes per token.
+	byteBudget := (inputBudget / 4) * 4
+	if byteBudget > compactTailMaxBytes {
+		byteBudget = compactTailMaxBytes
+	}
+	if byteBudget < compactTailMinBytes {
+		byteBudget = compactTailMinBytes
+	}
+	return byteBudget
+}
+
+// compactHistoryTail returns the newest input items that fit within byteBudget,
+// in their original order. It always keeps at least one item. A kept tool
+// result keeps its matching tool call even when that call fell outside the
+// budget: after Responses→Chat conversion an orphan tool message is rejected
+// by most upstreams. reasoning items are dropped — they carry provider-
+// internal state that cannot be replayed after the history was replaced.
+func compactHistoryTail(items []any, byteBudget int) []any {
+	if len(items) == 0 {
+		return nil
+	}
+	keep := make([]bool, len(items))
+	kept, used := 0, 0
 	for i := len(items) - 1; i >= 0; i-- {
-		item, ok := items[i].(map[string]any)
-		if !ok || stringValue(item["type"]) != "message" || stringValue(item["role"]) != "user" {
+		if !compactTailItemUseful(items[i]) {
 			continue
 		}
-		if text := strings.TrimSpace(responsesContentToString(item["content"])); text != "" {
-			return text
+		size := compactTailItemBytes(items[i])
+		if byteBudget > 0 && kept > 0 && used+size > byteBudget {
+			break
+		}
+		keep[i] = true
+		kept++
+		used += size
+	}
+	if kept == 0 {
+		return nil
+	}
+	needed := make(map[string]bool, kept)
+	for i, item := range items {
+		if !keep[i] {
+			continue
+		}
+		entry, ok := item.(map[string]any)
+		if !ok || !compactTailOutputType(stringValue(entry["type"])) {
+			continue
+		}
+		if callID := stringValue(entry["call_id"]); callID != "" {
+			needed[callID] = true
 		}
 	}
-	return ""
+	for i, item := range items {
+		if keep[i] || len(needed) == 0 {
+			continue
+		}
+		entry, ok := item.(map[string]any)
+		if !ok || !compactTailCallType(stringValue(entry["type"])) {
+			continue
+		}
+		callID := stringValue(entry["call_id"])
+		if needed[callID] {
+			keep[i] = true
+			delete(needed, callID)
+		}
+	}
+	tail := make([]any, 0, kept)
+	for i, item := range items {
+		if keep[i] {
+			tail = append(tail, item)
+		}
+	}
+	// An interrupted agent turn can end with a call whose result never came.
+	// Responses→Chat turns that into an assistant tool_calls message with no
+	// following tool message, which several upstreams reject; give it the same
+	// synthetic result pairFunctionCallsWithOutputs uses.
+	if n := len(tail); n > 0 {
+		if entry, ok := tail[n-1].(map[string]any); ok && compactTailCallType(stringValue(entry["type"])) {
+			if callID := stringValue(entry["call_id"]); callID != "" {
+				tail = append(tail, map[string]any{
+					"type":    "function_call_output",
+					"call_id": callID,
+					"output":  "The turn was interrupted before this call returned. No output is available.",
+				})
+			}
+		}
+	}
+	return tail
+}
+
+func compactTailItemUseful(item any) bool {
+	entry, ok := item.(map[string]any)
+	if !ok {
+		return false
+	}
+	return stringValue(entry["type"]) != "reasoning"
+}
+
+func compactTailItemBytes(item any) int {
+	raw, err := json.Marshal(item)
+	if err != nil {
+		return 0
+	}
+	return len(raw)
+}
+
+func compactTailCallType(kind string) bool {
+	switch kind {
+	case "function_call", "custom_tool_call", "tool_search_call":
+		return true
+	}
+	return false
+}
+
+func compactTailOutputType(kind string) bool {
+	switch kind {
+	case "function_call_output", "custom_tool_call_output", "tool_search_output":
+		return true
+	}
+	return false
 }
 
 // responsesOutputTextFromChat is a small fallback for a summarizer upstream that
