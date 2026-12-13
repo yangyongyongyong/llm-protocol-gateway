@@ -31,6 +31,7 @@ const (
 	// 展平。分开记，日志才能回答“第二次到底有没有执行”。
 	timingFlagReasoningStripRetry     timingFlag = "reasoning_strip_retry"
 	timingFlagToolHistoryFlattenRetry timingFlag = "tool_history_flatten_retry"
+	timingFlagContextCompactRetry     timingFlag = "context_compact_retry"
 )
 
 type timingContextKey struct{}

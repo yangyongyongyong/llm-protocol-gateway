@@ -107,6 +107,7 @@ const SCHEDULE_REASONS: Record<string, { text: string; tone: 'green' | 'amber' |
   decision_failed: { text: 'Provider 不存在', tone: 'slate' },
   client_gone: { text: '客户端已断开', tone: 'slate' },
   native_passthrough_failed: { text: '直通失败 → 转换', tone: 'amber' },
+  context_compacted: { text: '上下文超限 → 已压缩重试', tone: 'cyan' },
 };
 
 export function ScheduleTracePanel({ log, providers }: { log: LogEntry; providers: Provider[] }) {

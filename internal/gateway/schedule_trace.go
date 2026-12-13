@@ -37,6 +37,7 @@ const (
 	attemptReasonUndecidable           = "decision_failed"
 	attemptReasonClientGone            = "client_gone"
 	attemptReasonNativePassthroughFail = "native_passthrough_failed"
+	attemptReasonContextCompacted      = "context_compacted"
 )
 
 type scheduleTrace struct {

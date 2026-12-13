@@ -1888,7 +1888,8 @@ func (s *Server) executeProtocolFlowWithFailover(
 			}
 		}
 
-		canDefer := i < len(attempts)-1
+		autoCompactAvailable := canAutoCompactResponses(r, req, clientProtocol)
+		canDefer := i < len(attempts)-1 || autoCompactAvailable
 		writer := newFailoverResponseWriter(w, canDefer)
 		timer := startAttempt()
 		status, usage, body, execErr := s.executeProtocolFlow(writer, r, route, attemptDecision, attemptModel, attemptReq, clientProtocol, skipIncomingAuth)
@@ -1897,6 +1898,37 @@ func (s *Server) executeProtocolFlowWithFailover(
 			// Keep the attempt's body: a refusal that was held back (nothing
 			// written yet) is what the last attempt answers with.
 			lastStatus, lastUsage, lastBody, lastErr, lastModel = status, usage, body, execErr, attemptModel
+			// Context-window refusals are a property of the history, not of
+			// this account. If the request is a Responses turn, compact it once
+			// and replay the same turn before burning the rest of the chain.
+			refusalText := strings.ToLower(strings.TrimSpace(string(body) + " " + errText(execErr)))
+			if contextWindowRefusalText(refusalText) && writer.deferring() && autoCompactAvailable {
+				if compacted, ok := s.compactResponsesRequestForRetry(r, req, clientProtocol, route, decision, matchedKey, gatewayKeyMatched, model); ok {
+					writer.Discard()
+					// The compact sub-call used the same timing carrier; clear
+					// its upstream marks before replaying the real turn.
+					if t := requestTimingFrom(r.Context()); t != nil {
+						t.resetUpstreamMarks()
+					}
+					markTimingFlag(r.Context(), timingFlagContextCompactRetry)
+					noteScheduleAttempt(r.Context(), monitor.RequestAttempt{
+						ProviderID: providerID, Model: attemptModel, Status: status,
+						Reason: attemptReasonContextCompacted, Deferred: true,
+						Error: "context window exceeded; compacted history and retrying",
+					})
+					req = compacted
+					r = r.WithContext(withContextCompactRetry(r.Context()))
+					requestModel, _ = req["model"].(string)
+					i = -1
+					sameNodeRetries = 0
+					continue
+				}
+				// The compact sub-call failed. If this was the last chain row,
+				// stop pretending another attempt exists: the client must receive
+				// the original refusal rather than an empty 200.
+				canDefer = i < len(attempts)-1
+				writer.canDefer = canDefer
+			}
 			opened := writer.streamOpened()
 			// Client already gone: never advance the chain (backup would reuse the
 			// same canceled context and surface a fake GLM/fallback cancel).
@@ -2032,6 +2064,33 @@ func (s *Server) executeProtocolFlowWithFailover(
 			return status, usage, respBody, attemptDecision, attemptModel, r.Context().Err()
 		}
 
+		// A Responses upstream may return a context-window refusal as a normal
+		// HTTP 400 (pass-through does not turn it into a transport error). This
+		// is the path the live OpenCode Go failure took; compact once and replay
+		// the same turn before the generic failover/refusal handling.
+		if canDefer && status >= http.StatusBadRequest && autoCompactAvailable &&
+			contextWindowRefusalText(strings.ToLower(summarizeUpstreamHTTPError(status, respBody))) {
+			if compacted, ok := s.compactResponsesRequestForRetry(r, req, clientProtocol, route, decision, matchedKey, gatewayKeyMatched, model); ok {
+				writer.Discard()
+				markTimingFlag(r.Context(), timingFlagContextCompactRetry)
+				if t := requestTimingFrom(r.Context()); t != nil {
+					t.resetUpstreamMarks()
+				}
+				noteScheduleAttempt(r.Context(), monitor.RequestAttempt{
+					ProviderID: providerID, Model: attemptModel, Status: status,
+					Reason: attemptReasonContextCompacted, Deferred: true,
+					Error: "context window exceeded; compacted history and retrying",
+				})
+				req = compacted
+				r = r.WithContext(withContextCompactRetry(r.Context()))
+				requestModel, _ = req["model"].(string)
+				i = -1
+				sameNodeRetries = 0
+				continue
+			}
+			canDefer = i < len(attempts)-1
+			writer.canDefer = canDefer
+		}
 		attemptFailoverWorthy := s.applyProviderFailoverOutcomeForModelCtx(r.Context(), providerID, attemptModel, status, respBody, writer.UpstreamHeader("Retry-After"), nil)
 		if canDefer && attemptFailoverWorthy {
 			noteScheduleAttempt(r.Context(), monitor.RequestAttempt{ProviderID: providerID, Model: attemptModel, Status: status, Ms: elapsed, Reason: attemptFailoverReason(respBody), Error: summarizeUpstreamHTTPError(status, respBody), Deferred: true})
