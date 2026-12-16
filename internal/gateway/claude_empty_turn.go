@@ -71,6 +71,23 @@ func (g *claudeEmptyTurnGuard) flushLocked() {
 	}
 }
 
+// WriteSSEHeartbeat 仅在当前没有半帧缓冲时向下游透传心跳，防止 : ping 插进未完成的 SSE 事件。
+func (g *claudeEmptyTurnGuard) WriteSSEHeartbeat() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.buf.Len() != 0 {
+		return nil
+	}
+	if hb, ok := g.dst.(sseHeartbeater); ok {
+		return hb.WriteSSEHeartbeat()
+	}
+	if _, err := g.dst.Write(sseHeartbeatComment); err != nil {
+		return err
+	}
+	g.flushLocked()
+	return nil
+}
+
 // Write cuts the write into whole SSE frames and hands each to writeFrame.
 func (g *claudeEmptyTurnGuard) Write(p []byte) (int, error) {
 	if len(p) == 0 {

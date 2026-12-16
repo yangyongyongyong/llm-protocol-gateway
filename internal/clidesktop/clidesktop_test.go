@@ -104,6 +104,28 @@ func TestEnvForDefaultsToDefault1M(t *testing.T) {
 	}
 }
 
+// provider_index 模式下 Claude Code 与 Codex 对齐，默认入口是第 1 行 p1[1m]。
+func TestEnvForProviderIndexUsesFirstRowAlias(t *testing.T) {
+	env := envFor(Endpoint{
+		BaseURL:      "https://gw.example.com/anthropic",
+		Token:        "sk-gw-test",
+		ScheduleMode: "provider_index",
+	})
+	if env["ANTHROPIC_MODEL"] != "p1[1m]" {
+		t.Fatalf("ANTHROPIC_MODEL = %q, want p1[1m]", env["ANTHROPIC_MODEL"])
+	}
+	for _, key := range []string{"ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL"} {
+		if env[key] != "p1[1m]" {
+			t.Errorf("%s = %q, want p1[1m]", key, env[key])
+		}
+	}
+	for _, key := range []string{"ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"} {
+		if env[key] != "p1" {
+			t.Errorf("%s = %q, want p1", key, env[key])
+		}
+	}
+}
+
 // 旧版本/其它工具可能留下 ANTHROPIC_API_KEY。两个变量同时存在时 Claude Code
 // 会优先用 API_KEY 并提示冲突，旧 Key 失效时表现为 401。写入 AUTH_TOKEN 时
 // 必须把冲突项清掉，同时保留用户自己的其它配置。

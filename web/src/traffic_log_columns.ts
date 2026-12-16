@@ -13,7 +13,7 @@ const TRAFFIC_LOG_COLUMNS = {
   requestedModel: { label: '请求模型', minWidth: 132, grow: 1.15 },
   effectiveModel: { label: '实际模型', minWidth: 112, grow: 1 },
   reasoning: { label: '推理强度', minWidth: 78, title: '上游实际收到的推理设置' },
-  provider: { label: '供应商 · 账号', minWidth: 172, grow: 1.4, title: '实际承接这条请求的 Provider 与账号；带「备N」标记的是首选未服务、由备选第 N 位接的' },
+  provider: { label: '供应商 · 账号', minWidth: 172, grow: 1.4, title: '实际承接这条请求的 Provider 与账号；带「备N」标记的是首选未服务、由备选第 N 位接的；序号绑定模式显示 pN，表示固定第 N 行' },
   // 链路只在父子网关场景下有内容：84px 放得下「直连」或 ←…abcdef 一类缩写。
   peer: { label: '链路', minWidth: 84, title: '这条请求的来路与去向：←下游网关 ID 表示由它送进来，→上游网关 ID 表示本机转给了它；「—」表示旧日志没有链路元数据，无法判定是否直连' },
   protocol: { label: '协议', minWidth: 98 },

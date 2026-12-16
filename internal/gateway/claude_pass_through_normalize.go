@@ -176,6 +176,39 @@ func sanitizeClaudeCountTokensBody(body []byte) []byte {
 	return out
 }
 
+// minimalClaudeUpstreamPassthrough reports whether this provider is a plain
+// API-key Claude-compatible upstream. Those requests are forwarded with only
+// the model the scheduler resolved (plus an explicitly configured Key output
+// cap); no schema, thinking, stop-sequence or beta-header repair is guessed
+// in advance. OAuth and the vendor-specific adapters keep their own paths.
+func minimalClaudeUpstreamPassthrough(provider domain.Provider) bool {
+	switch provider.AuthType {
+	case "", domain.AuthTypeAPIKey:
+		return true
+	default:
+		return false
+	}
+}
+
+// applyClaudeMaxTokensOverride writes only the explicit per-Key output cap.
+// It deliberately leaves every other field (thinking, stop_sequences, tools)
+// untouched, and does nothing when no cap is configured.
+func applyClaudeMaxTokensOverride(body []byte, maxTokens int) []byte {
+	if maxTokens <= 0 {
+		return body
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil || payload == nil {
+		return body
+	}
+	payload["max_tokens"] = maxTokens
+	out, err := json.Marshal(payload)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
 // rewriteClaudeUpstreamMaxTokens 在 Claude 透传发送前，按实际上游模型写入 max_tokens，
 // 忽略 Claude Code 等客户端按「请求模型名」填的预算（模型覆盖场景会偏小截断）。
 // maxTokensOverride>0 时使用密钥级覆盖。

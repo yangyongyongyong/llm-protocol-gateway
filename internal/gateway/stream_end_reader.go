@@ -115,11 +115,6 @@ type closingState struct {
 // Write records the bytes of the body.
 func (r *streamEndReader) Write(p []byte) (int, error) {
 	r.seen += int64(len(p))
-	if !r.wantClosing {
-		if containsDataLine(p) {
-			r.wantClosing = true
-		}
-	}
 	for _, line := range r.line.lines(p) {
 		r.scanLine(line)
 	}
@@ -132,6 +127,12 @@ func (r *streamEndReader) Write(p []byte) (int, error) {
 		kept := make([]byte, closingBodyMax)
 		copy(kept, r.body[drop:])
 		r.body = kept
+	}
+	if !r.wantClosing {
+		// 注释心跳也是 SSE 行，但它只能证明“流已经开始”，不能证明“流已经
+		// 正常闭合”。先把流识别为 SSE；终态仍必须由 response.completed /
+		// response.failed / [DONE] / message_stop 明确给出。
+		r.wantClosing = containsSSELine(r.body)
 	}
 	// The verdict is kept as the body's own answer, written once.
 	r.endedWithClosingFrame = bodyCloses(r.body, r.wantClosing)
@@ -194,6 +195,12 @@ func closingKindOf(line []byte) int {
 		return 0
 	}
 	if len(payload) == 6 && payload[0] == '[' && payload[1] == 'D' && payload[2] == 'O' && payload[3] == 'N' && payload[4] == 'E' && payload[5] == ']' {
+		return 1
+	}
+	if isGeminiTerminalPayload(payload) {
+		// Gemini's alt=sse stream has no synthetic [DONE]; a candidate carrying
+		// finishReason is its closing frame. Treat it as the same no-type/open
+		// family as Chat chunks for the body-level closing check.
 		return 1
 	}
 	switch streamEventType(payload) {
@@ -622,12 +629,22 @@ func trimCR(line []byte) []byte {
 // Anthropic. A body cut mid-frame keeps its partial tail, which closes nothing.
 // This is the body-at-once form of streamEndReader.closed.
 func closesUpstreamStream(body []byte) bool {
-	return bodyCloses(body, bodyHasDataLine(body))
+	return bodyCloses(body, containsSSELine(body))
 }
 
-// bodyHasDataLine says a whole body carries an SSE data line.
-func bodyHasDataLine(body []byte) bool {
-	return bytes.Contains(body, dataColon)
+// containsSSELine says a body carries an SSE line, including a comment
+// heartbeat. A heartbeat starts a stream but never closes it: bodyCloses still
+// requires that stream's terminal event.
+func containsSSELine(p []byte) bool {
+	for _, line := range bytes.Split(p, newlineByte) {
+		line = bytes.TrimSpace(line)
+		if bytes.HasPrefix(line, sseDataPrefixMark) ||
+			bytes.HasPrefix(line, []byte("event:")) ||
+			bytes.HasPrefix(line, []byte(":")) {
+			return true
+		}
+	}
+	return false
 }
 
 // protocolOfBody is the protocol a whole body announces: the first data line
@@ -689,7 +706,35 @@ func endingFrameOf(line []byte) *closingMarker {
 	case responsesClosing[kind]:
 		return &closingMarker{protocol: protocolNameResponses, payload: string(payload)}
 	}
+	if isGeminiTerminalPayload(payload) {
+		return &closingMarker{protocol: protocolNameChat, payload: string(payload)}
+	}
 	return nil
+}
+
+// isGeminiTerminalPayload reports whether a Gemini alt=sse frame is the final
+// chunk: a candidate with finishReason, or a prompt blocked by safety. Gemini
+// does not send [DONE] or a Responses/Claude terminal event, so without this
+// check every successful Gemini stream looks like it was cut at EOF.
+func isGeminiTerminalPayload(payload []byte) bool {
+	var response map[string]any
+	if json.Unmarshal(payload, &response) != nil {
+		return false
+	}
+	if _, hasError := response["error"]; hasError {
+		return true
+	}
+	if feedback, ok := response["promptFeedback"].(map[string]any); ok && stringValue(feedback["blockReason"]) != "" {
+		return true
+	}
+	candidates, _ := response["candidates"].([]any)
+	for _, raw := range candidates {
+		candidate, _ := raw.(map[string]any)
+		if candidate != nil && stringValue(candidate["finishReason"]) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // streamEventType is the top-level "type" member of a payload object, or "".

@@ -18,7 +18,7 @@ import (
 
 // 自定义协议 Provider 的脚本 ABI 与生命周期 API。脚本只负责把私有协议
 // 转成一个标准协议；Provider 对外仍然是 openai_chat / openai_responses /
-// claude，不新增第四种核心 Protocol。
+// claude / gemini，不新增更多核心 Protocol。
 
 type providerScriptValidateRequest struct {
 	Script   domain.ProviderScript `json:"script"`
@@ -115,9 +115,7 @@ func validateProviderScript(script domain.ProviderScript, protocol domain.Protoc
 		result.Warnings = append(result.Warnings, "upstreamBaseUrl 为空：只有脚本内部固定了上游地址时才可这样配置")
 	}
 	switch protocol {
-	case "", domain.ProtocolOpenAIChat, domain.ProtocolOpenAIResponses, domain.ProtocolClaude:
-	case domain.ProtocolGemini:
-		result.Errors = append(result.Errors, "脚本 Provider 当前只支持 openai_chat / openai_responses / claude，不支持 gemini")
+	case "", domain.ProtocolOpenAIChat, domain.ProtocolOpenAIResponses, domain.ProtocolClaude, domain.ProtocolGemini:
 	default:
 		result.Errors = append(result.Errors, fmt.Sprintf("不支持的 Provider 协议 %q", protocol))
 	}
@@ -130,6 +128,8 @@ func validateProviderScript(script domain.ProviderScript, protocol domain.Protoc
 			requiredPaths = append(requiredPaths, "/v1/messages")
 		case domain.ProtocolOpenAIChat, "":
 			requiredPaths = append(requiredPaths, "/v1/chat/completions")
+		case domain.ProtocolGemini:
+			requiredPaths = append(requiredPaths, ":generateContent")
 		}
 		for _, path := range requiredPaths {
 			if !strings.Contains(source, path) {
@@ -215,7 +215,7 @@ func (s *Server) handleProviderScriptABI(w http.ResponseWriter, r *http.Request)
 		"version":       providerScriptABIVersion,
 		"abi":           providerScriptABI,
 		"examplePrompt": providerScriptPrompt(),
-		"protocols":     []domain.Protocol{domain.ProtocolOpenAIChat, domain.ProtocolOpenAIResponses, domain.ProtocolClaude},
+		"protocols":     []domain.Protocol{domain.ProtocolOpenAIChat, domain.ProtocolOpenAIResponses, domain.ProtocolClaude, domain.ProtocolGemini},
 		"requiredEnv": []string{
 			"PROVIDER_SCRIPT_PORT",
 			"PROVIDER_SCRIPT_PROVIDER_ID",

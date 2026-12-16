@@ -566,7 +566,7 @@ func stripCodexConflictingTopLevelKeys(text string) string {
 			inTable = true
 		}
 		if !inTable {
-			if key, value, ok := splitCodexTopLevelKey(raw); ok && codexManagedTopLevelKeys[key] {
+			if key, value, ok := splitCodexTopLevelKey(raw); ok && (codexManagedTopLevelKeys[key] || isCodexManagedProviderKey(key)) {
 				if !codexTomlValueComplete(value) {
 					skipping = true
 					pending = value
@@ -577,6 +577,18 @@ func stripCodexConflictingTopLevelKeys(text string) string {
 		out = append(out, raw)
 	}
 	return compressBlankRuns(out)
+}
+
+// isCodexManagedProviderKey recognizes the inline provider table the gateway
+// writes (model_providers.<id> = { ... }). An older version/manual edit can
+// leave the same dotted key outside our managed block; when the block adds it
+// again TOML reports duplicate key and Codex refuses to load config.toml (its
+// custom model_catalog_json is then ignored, surfacing as "Model metadata for
+// `p1[1m]` not found"). The provider namespace belongs to this tool's managed
+// block, so stale top-level dotted keys are stripped together with the block.
+func isCodexManagedProviderKey(key string) bool {
+	key = strings.TrimSpace(key)
+	return key == "model_providers" || strings.HasPrefix(key, "model_providers.")
 }
 
 // splitCodexTopLevelKey 把一行 `key = value` 拆开；注释、空行和表头都不算。
@@ -1186,7 +1198,7 @@ func syncCodexMemoriesModels(text, targetModel string) (string, bool) {
 const (
 	codexAgentsBlockBegin   = "<!-- LPG-CODEX-AGENTS:BEGIN -->"
 	codexAgentsBlockEnd     = "<!-- LPG-CODEX-AGENTS:END -->"
-	codexAgentsBlockVersion = 1
+	codexAgentsBlockVersion = 2
 )
 
 var (
@@ -1224,17 +1236,19 @@ func normalizeCodexAgentsScheduleMode(mode string) (code string, label string) {
 // 后续若网关升级规则版本或切换调度模式，外层通过逐字节比对即可原地升级该区块。
 func codexAgentsBlock(scheduleMode string) string {
 	modeCode, modeLabel := normalizeCodexAgentsScheduleMode(scheduleMode)
-	var modeDetail string
+	var modeDetail, versionDetail string
 	if modeCode == "provider_index" {
 		modeDetail = fmt.Sprintf(
 			"- 当前 API Key 调度模式为「%s」：显式传 \"default\" 会固定落到第 1 行（`p1[1m]`）而不是主对话模型；仅在用户明确要求跨行指定模型时，从目录选择 `p1[1m]`～`p6[1m]`、`p1[4m]`～`p6[4m]` 或具体模型名。",
 			modeLabel,
 		)
+		versionDetail = "- 当前 provider_index 模式使用 Codex v2 子 agent：派发时必须省略 `model`，让主、子 agent 都停留在同一个 `pN` 行；禁止把子 agent 固定到其他行，否则加密任务可能无法解开。"
 	} else {
 		modeDetail = fmt.Sprintf(
 			"- 当前 API Key 调度模式为「%s」：省略 `model` 会自动继承父对话所选模型；显式传 \"default\" 会退回默认模型配置，仅在用户明确要求子 agent 使用其他模型时从可用模型目录选择。",
 			modeLabel,
 		)
+		versionDetail = "- 当前调度模式使用 Codex v1 经典子 agent：主、子 agent 可能沿 Provider 链故障转移，不要手动开启 `[features] multi_agent_v2 = true`。"
 	}
 	return strings.Join([]string{
 		codexAgentsBlockBegin,
@@ -1242,6 +1256,7 @@ func codexAgentsBlock(scheduleMode string) string {
 		"## 子 agent 模型继承与路由约定（由 LLM Protocol Gateway 自动维护）",
 		"- 调用 `spawn_agent` 派发子 agent 时，除非用户明确指定切换其他模型，否则**禁止填写 `model` 参数（尤其不要填 \"default\"）**，必须省略 `model` 字段以继承主对话当前使用的模型。",
 		modeDetail,
+		versionDetail,
 		codexAgentsBlockEnd,
 	}, "\n") + "\n"
 }

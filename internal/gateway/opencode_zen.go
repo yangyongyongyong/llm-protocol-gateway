@@ -248,23 +248,6 @@ func normalizeOpenCodeGoResponsesToolOutput(body []byte, model string) []byte {
 	return encoded
 }
 
-// openCodeGoNativeResponsesModel 判断模型在 OpenCode Go 上是否原生走 /responses 端点。
-// OpenCode Go 的 deepseek/glm/kimi/hy 等模型仅原生支持 chat-completions，走 /responses 兼容层
-// 在长上下文或 Codex 工具调用下容易异常；SubQ 和 gpt/grok/muse/o-series 走原生 /responses。
-func openCodeGoNativeResponsesModel(model string) bool {
-	lower := strings.ToLower(strings.TrimSpace(model))
-	if lower == "" {
-		return false
-	}
-	return isOpenCodeGoSubQSavantModel(lower) ||
-		strings.HasPrefix(lower, "gpt-") ||
-		strings.HasPrefix(lower, "grok-") ||
-		strings.HasPrefix(lower, "muse-") ||
-		strings.HasPrefix(lower, "o1") ||
-		strings.HasPrefix(lower, "o3") ||
-		strings.HasPrefix(lower, "o4")
-}
-
 // applyOpenCodeGoOpenAISessionHeaders 为 OpenCode Go 的 OpenAI Chat / Responses 请求补齐
 // x-opencode-session 头，避免未配置 RequestAdapter 时上游直接返回 400 MissingSessionID。
 func applyOpenCodeGoOpenAISessionHeaders(request, incoming *http.Request, provider domain.Provider, body []byte) {

@@ -38,7 +38,29 @@ const (
 	attemptReasonClientGone            = "client_gone"
 	attemptReasonNativePassthroughFail = "native_passthrough_failed"
 	attemptReasonContextCompacted      = "context_compacted"
+	attemptReasonProtocolCooling       = "protocol_cooling"
+	attemptReasonProtocolFallback      = "protocol_fallback"
 )
+
+// scheduleTraceSuppressedKey marks an internal sub-call (e.g. the automatic
+// compaction summary request) that shares the client request's context but
+// must not append its provider attempts to that request's scheduling trace.
+type scheduleTraceSuppressedKey struct{}
+
+func withScheduleTraceSuppressed(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, scheduleTraceSuppressedKey{}, true)
+}
+
+func scheduleTraceSuppressed(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	suppressed, _ := ctx.Value(scheduleTraceSuppressedKey{}).(bool)
+	return suppressed
+}
 
 type scheduleTrace struct {
 	mode       string
@@ -93,6 +115,9 @@ func noteScheduleDecision(ctx context.Context, mode string, candidates []string,
 }
 
 func noteScheduleAttempt(ctx context.Context, attempt monitor.RequestAttempt) {
+	if scheduleTraceSuppressed(ctx) {
+		return
+	}
 	if t := requestTimingFrom(ctx); t != nil {
 		t.noteScheduleAttempt(attempt)
 	}

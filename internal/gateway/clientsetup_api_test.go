@@ -181,3 +181,34 @@ func TestSetupClientsCodexSyncsAgentsMDScheduleMode(t *testing.T) {
 		t.Fatalf("AGENTS.md 未按 codexScheduleMode 生成对应规则:\n%s", raw)
 	}
 }
+
+func TestSetupClientsClaudeProviderIndexUsesFirstRowAlias(t *testing.T) {
+	server := newSetupServer(t)
+	home, err := clidesktop.Home()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"baseUrl":"http://127.0.0.1:18093/anthropic","gatewayUrl":"http://127.0.0.1:18093","token":"sk-gw-test","claudeScheduleMode":"provider_index"}`
+	request := asAdmin(server, httptest.NewRequest(http.MethodPost, "/__clients/setup", strings.NewReader(body)))
+	request.RemoteAddr = "127.0.0.1:5555"
+	request.Host = "127.0.0.1:18093"
+	recorder := httptest.NewRecorder()
+	server.handleSetupClients(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	raw, err := os.ReadFile(filepath.Join(home, ".claude", "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var settings struct {
+		Env map[string]string `json:"env"`
+	}
+	if err := json.Unmarshal(raw, &settings); err != nil {
+		t.Fatal(err)
+	}
+	if settings.Env["ANTHROPIC_MODEL"] != "p1[1m]" {
+		t.Fatalf("Claude provider_index ANTHROPIC_MODEL = %q, want p1[1m]", settings.Env["ANTHROPIC_MODEL"])
+	}
+}

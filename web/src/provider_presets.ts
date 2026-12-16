@@ -1,15 +1,16 @@
-import type {CustomProvider, Provider, ProviderConnectKind, ProviderPreset, ProviderPresetSection} from './types';
+import type {CustomProvider, Provider, ProviderConnectKind, ProviderPreset, ProviderPresetSection, Protocol} from './types';
 import {presetMatchesProvider, providerConnectLabel} from './lib';
 
-// 添加 Provider 的可选目录：点一个磁贴即填好连接方式、协议与接入地址，
+// 添加 Provider 的可选目录：点一个磁贴即填好连接方式、协议端点与接入地址，
 // 省掉手抄 URL。端点取自上游厂商公开文档（与参考项目 magpie 的预设表一致），
 // 全部可在表单里改：厂商换域名时应改配置而不是改代码。
 //
 // icon 指向 web/public/icons/<name>.svg，同样取自 magpie 打包的品牌图标（各厂商
 // 自有商标资产）：-color 结尾的是彩色版，其余是 currentColor 单色版。
 //
-// 本项目上游只实现 OpenAI Chat / OpenAI Responses / Claude 三种协议，所以这里
-// 一律给该厂商最常用的一种；同厂商的其它协议端点写在 note 里，需要时改协议即可。
+// 本项目上游支持 OpenAI Chat / OpenAI Responses / Claude / Gemini 四种协议。
+// 已知多协议厂商直接在 protocolEndpoints/protocolSupport 中声明，表单会自动填好；
+// 不确定的入口不猜，交给创建后的后台探测。
 
 export const PROVIDER_PRESETS: ProviderPreset[] = [
   // ---- 订阅登录：无需密钥，浏览器登录后由网关持有账号令牌 ----
@@ -30,7 +31,7 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
   // ---- 厂商：自己的模型与密钥 ----
   { id: 'anthropic', name: 'Anthropic', section: 'vendor', authType: 'api_key', protocol: 'claude', baseUrl: 'https://api.anthropic.com', website: 'https://console.anthropic.com', keysUrl: 'https://console.anthropic.com/settings/keys', icon: 'anthropic' },
   { id: 'openai', name: 'OpenAI', section: 'vendor', authType: 'api_key', protocol: 'openai_chat', baseUrl: 'https://api.openai.com/v1', website: 'https://platform.openai.com', keysUrl: 'https://platform.openai.com/api-keys', note: 'Responses 协议同端点', icon: 'openai' },
-  { id: 'google', name: 'Google Gemini', section: 'vendor', authType: 'api_key', protocol: 'openai_chat', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', website: 'https://aistudio.google.com', keysUrl: 'https://aistudio.google.com/apikey', note: 'Gemini Developer API', icon: 'google-color' },
+  { id: 'google', name: 'Google Gemini', section: 'vendor', authType: 'api_key', protocol: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', website: 'https://aistudio.google.com', keysUrl: 'https://aistudio.google.com/apikey', note: 'Gemini Developer API · 原生 generateContent', icon: 'google-color' },
   { id: 'deepseek', name: 'DeepSeek', section: 'vendor', authType: 'api_key', protocol: 'openai_chat', baseUrl: 'https://api.deepseek.com/v1', website: 'https://platform.deepseek.com', keysUrl: 'https://platform.deepseek.com/api_keys', note: 'Claude 端点：/anthropic', icon: 'deepseek-color' },
   { id: 'xai', name: 'xAI', section: 'vendor', authType: 'api_key', protocol: 'openai_chat', baseUrl: 'https://api.x.ai/v1', website: 'https://console.x.ai', keysUrl: 'https://console.x.ai', icon: 'xai' },
   { id: 'moonshot', name: 'Kimi', section: 'vendor', authType: 'api_key', protocol: 'openai_chat', baseUrl: 'https://api.moonshot.ai/v1', website: 'https://platform.moonshot.ai', keysUrl: 'https://platform.moonshot.ai/console/api-keys', note: 'Claude 端点：/anthropic', icon: 'moonshot' },
@@ -65,9 +66,9 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
   { id: 'modelscope', name: '魔搭 API-Inference', section: 'relay', authType: 'api_key', protocol: 'openai_chat', baseUrl: 'https://api-inference.modelscope.cn/v1', website: 'https://modelscope.cn/docs/model-service/API-Inference/intro', icon: 'modelscope-color' },
   { id: 'cherryin', name: 'CherryIN', section: 'relay', authType: 'api_key', protocol: 'openai_chat', baseUrl: 'https://open.cherryin.ai/v1', website: 'https://open.cherryin.ai', icon: 'cherryin-color' },
   { id: 'yylx', name: '鱼鱼连线', section: 'relay', authType: 'api_key', protocol: 'openai_chat', baseUrl: 'https://app.yylx.io/v1', website: 'https://yylx.io', icon: 'yylx' },
-  { id: 'commandcode', name: 'Command Code', section: 'relay', authType: 'api_key', protocol: 'openai_chat', baseUrl: 'https://api.commandcode.ai/provider/v1', website: 'https://commandcode.ai/docs/provider', icon: 'commandcode' },
+  { id: 'commandcode', name: 'Command Code', section: 'relay', authType: 'api_key', protocol: 'openai_chat', baseUrl: 'https://api.commandcode.ai/provider/v1', protocolEndpoints: {openai_chat: 'https://api.commandcode.ai/provider/v1/chat/completions', openai_responses: 'https://api.commandcode.ai/provider/v1/responses', claude: 'https://api.commandcode.ai/provider/v1/messages'}, protocolSupport: ['openai_chat', 'openai_responses', 'claude'] as Protocol[], website: 'https://commandcode.ai/docs/provider', note: 'Provider 套餐专用（Go/GOAT 套餐会 403）；官方提供 Chat / Responses / Claude 三个入口，无 Gemini。Claude 型号自动走 /messages，其余模型走 Chat/Responses；卡片展示 5 小时 / 周 / 月套餐额度', icon: 'commandcode' },
   { id: 'opencode-zen', name: 'OpenCode Zen', section: 'relay', authType: 'api_key', protocol: 'openai_chat', baseUrl: 'https://opencode.ai/zen/v1', website: 'https://opencode.ai/zen', note: '部分模型无需密钥', icon: 'opencode' },
-  { id: 'opencode-go', name: 'OpenCode Go', section: 'relay', authType: 'api_key', protocol: 'openai_chat', baseUrl: 'https://opencode.ai/zen/go/v1', website: 'https://opencode.ai/docs/go', icon: 'opencode', note: '需填密钥；卡片展示 5 小时 / 周 / 月额度，并自动带上 x-opencode-session 头' },
+  { id: 'opencode-go', name: 'OpenCode Go', section: 'relay', authType: 'api_key', protocol: 'openai_chat', baseUrl: 'https://opencode.ai/zen/go/v1', protocolEndpoints: {openai_chat: 'https://opencode.ai/zen/go/v1', openai_responses: 'https://opencode.ai/inference/go/openai/v1', claude: 'https://opencode.ai/inference/go/anthropic'}, protocolSupport: ['openai_chat', 'openai_responses', 'claude'] as Protocol[], website: 'https://opencode.ai/docs/go', note: '需填密钥；卡片展示 5 小时 / 周 / 月额度，并自动带上 x-opencode-session 头', icon: 'opencode' },
   { id: 'kilo', name: 'Kilo Gateway', section: 'relay', authType: 'api_key', protocol: 'openai_chat', baseUrl: 'https://api.kilo.ai/api/openrouter', note: '部分模型无需密钥', icon: 'kilo' },
   { id: 'clinepass', name: 'ClinePass', section: 'relay', authType: 'api_key', protocol: 'openai_chat', baseUrl: 'https://api.cline.bot/api/v1', website: 'https://docs.cline.bot/getting-started/clinepass', icon: 'cline' },
   { id: 'pipellm', name: 'PipeLLM', section: 'relay', authType: 'api_key', protocol: 'openai_chat', baseUrl: 'https://api.pipellm.ai/openai/v1', website: 'https://www.pipellm.ai', icon: 'pipellm-color' },

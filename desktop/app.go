@@ -63,6 +63,12 @@ func (a *App) buildMenu() *menu.Menu {
 	})
 
 	viewMenu := appMenu.AddSubmenu("显示")
+	viewMenu.AddText("重新载入", keys.CmdOrCtrl("r"), func(_ *menu.CallbackData) {
+		if a.ctx != nil {
+			runtime.WindowReload(a.ctx)
+		}
+	})
+	viewMenu.AddSeparator()
 	viewMenu.AddText("白天", nil, func(_ *menu.CallbackData) {
 		a.SetTheme("light")
 	})
@@ -253,6 +259,9 @@ func (a *App) domReady(ctx context.Context) {
 	case <-time.After(12 * time.Second):
 	}
 	target := a.rt.LocalURL() + "/"
+	// WebView 会缓存上次加载的 index.html；带一个版本/启动时间参数强制重新取，
+	// 否则替换 App 后窗口里仍可能跑着旧 bundle（资源按 hash 命名，不受影响）。
+	target = fmt.Sprintf("%s?v=%s&t=%d", target, appVersion(), time.Now().Unix())
 	runtime.WindowExecJS(ctx, fmt.Sprintf(`
 		(function () {
 			var target = %q;
@@ -566,6 +575,8 @@ type ClientSetupInput struct {
 	Token      string `json:"token"`
 	// Model 固定为 default 或 default[1m]，留空按 default[1m] 处理。
 	Model string `json:"model"`
+	// ScheduleMode 让 provider_index 的 Claude 配置默认选择第一行 p1[1m]。
+	ScheduleMode string `json:"scheduleMode"`
 }
 
 // ClientSetupResult 是写入结果，直接回给界面展示。
@@ -582,10 +593,11 @@ type ClientSetupResult struct {
 // 关心自己在哪个客户端里用。写入前都会备份，且只改各自负责的键。
 func (a *App) SetupClaudeClients(input ClientSetupInput) ClientSetupResult {
 	res, err := clidesktop.Apply(clidesktop.Endpoint{
-		BaseURL:    strings.TrimSpace(input.BaseURL),
-		GatewayURL: strings.TrimSpace(input.GatewayURL),
-		Token:      strings.TrimSpace(input.Token),
-		Model:      strings.TrimSpace(input.Model),
+		BaseURL:      strings.TrimSpace(input.BaseURL),
+		GatewayURL:   strings.TrimSpace(input.GatewayURL),
+		Token:        strings.TrimSpace(input.Token),
+		Model:        strings.TrimSpace(input.Model),
+		ScheduleMode: strings.TrimSpace(input.ScheduleMode),
 	})
 	if err != nil {
 		return ClientSetupResult{OK: false, Error: err.Error(), Result: res}

@@ -12,6 +12,7 @@ import {
     healthTone,
     highlightSegments,
     isQoderConnectKind,
+    isCommandCodeBaseURL,
     isOpenCodeGoBaseURL,
     isTraeConnectKind,
     isZCodeConnectKind,
@@ -20,7 +21,9 @@ import {
     readUIUsageAutoPollEnabled,
     UI_USAGE_AUTO_POLL_EVENT,
     peerProviderCardAuthLabel,
+    protocolLabel,
     providerConnectKind,
+    providerSupportProtocols,
     resetHint,
     retrySecondsLabel,
     useNowTick,
@@ -36,6 +39,7 @@ import {
     ClaudeOAuthUsageLimit,
     ClaudeOAuthUsageReport,
     CursorBridgeRuntime,
+    CommandCodeUsageReport,
     CursorOAuthUsageReport,
     DeepSeekBalanceReport,
     OpenCodeGoUsageReport,
@@ -728,6 +732,53 @@ export function OpenCodeGoUsagePanel({ providerId, accountKey, compact, subtitle
   );
 }
 
+/**
+ * Command Code 套餐额度面板：展示 5 小时、周、月三个百分比窗口。
+ * 接口由后端读取 /alpha 控制面，前端只拿脱敏后的窗口，不接触 Provider Key。
+ */
+export function CommandCodeUsagePanel({ providerId, accountKey, compact, subtitle }: { accountKey?: string; providerId: string; compact?: boolean; subtitle?: string }) {
+  const request = React.useMemo(() => usageAccountRequest(`/__providers/${encodeURIComponent(providerId)}/command-code/usage`), [providerId, accountKey]);
+  const { report, loading, refresh } = useAccountUsageReport<CommandCodeUsageReport>(
+    true,
+    accountUsageKey('command-code', accountKey, providerId),
+    request,
+  );
+
+  // 卡片上拉取失败不占位；编辑弹窗里保留错误，方便排查 Key、套餐或控制面接口。
+  if (compact && !report?.available) return null;
+
+  const buckets = [
+    { key: 'five_hour', label: '5 小时额度', bucket: report?.five_hour },
+    { key: 'weekly', label: '周额度', bucket: report?.weekly },
+    { key: 'monthly', label: '月额度', bucket: report?.monthly },
+  ].filter((item) => item.bucket);
+  const title = report?.plan ? `Command Code 套餐额度 · ${report.plan}` : 'Command Code 套餐额度';
+
+  return (
+    <UsagePanelShell panelClass="command-code-usage-panel" compact={compact} subtitle={subtitle} title={title} loading={loading} fetchedAt={report?.fetchedAt} onRefresh={refresh}>
+      {!report ? (
+        <div className="claude-usage-empty">{loading ? '正在拉取额度…' : '暂无额度数据'}</div>
+      ) : !report.available ? (
+        <div className="claude-usage-empty error">{report.error || '额度不可用'}</div>
+      ) : buckets.length === 0 ? (
+        <div className="claude-usage-empty">未返回额度窗口</div>
+      ) : (
+        <div className="claude-usage-grid">
+          {buckets.map(({ key, label, bucket }) => (
+            <UsageBucketRow
+              key={key}
+              label={label}
+              percent={Math.min(100, Math.max(0, bucket?.utilization ?? 0))}
+              reset={resetHint(bucket?.resets_at)}
+              compact={compact}
+            />
+          ))}
+        </div>
+      )}
+    </UsagePanelShell>
+  );
+}
+
 /** DeepSeek 账户余额面板。与 Zhipu 同为 api_key provider，复用同一套额度面板样式；
  *  但展示的是金额而非百分比进度条，故不渲染 usage-track。 */
 export function DeepSeekBalancePanel({ providerId, accountKey, compact, subtitle }: { accountKey?: string; providerId: string; compact?: boolean; subtitle?: string }) {
@@ -1010,7 +1061,7 @@ function MatchText({ text, query }: { text: string; query?: string }) {
   );
 }
 
-export function ProviderCard({ active, selected, name, providerId, protocol, tone, url, defaultModel, modelCount, usedCount, requestCount, todayTokens, myTodayTokens, healthStatus, nextRetryAt, testing, chatTesting, readOnly, selectable, providerDisabled, onToggleEnabled, onToggleRTK, subtitle, icon, provider, isClaudeOAuth, claudeOAuthConnected, isCursorOAuth, cursorOAuthConnected, isChatGPTOAuth, chatgptOAuthConnected, isQoderPAT, qoderPATConnected, isWorkBuddy, workBuddyConnected, cursorBridge, ownerName, groupName, highlightQuery, onToggleSelect, onClick, onOpen, onTest, onChatTest, onOpenOfficialUsage, onConformance, onEdit, onClone, onDelete, layout = 'card' }: { active?: boolean; selected?: boolean; name: string; providerId: string; protocol: string; tone: BadgeTone; url: string; defaultModel?: string; modelCount?: number; usedCount: number; requestCount?: number; todayTokens?: number; myTodayTokens?: number; healthStatus: string; nextRetryAt?: string; testing: boolean; chatTesting?: boolean; readOnly?: boolean; selectable?: boolean; providerDisabled?: boolean; onToggleEnabled?: () => void; onToggleRTK?: () => void; subtitle?: string; icon?: string; provider?: Provider; isClaudeOAuth?: boolean; claudeOAuthConnected?: boolean; isCursorOAuth?: boolean; cursorOAuthConnected?: boolean; isChatGPTOAuth?: boolean; chatgptOAuthConnected?: boolean; isQoderPAT?: boolean; qoderPATConnected?: boolean; isWorkBuddy?: boolean; workBuddyConnected?: boolean; cursorBridge?: CursorBridgeRuntime; ownerName?: string; groupName?: string; highlightQuery?: string; /** selectable 时单击整卡切换勾选；checkbox 与 Shift 区间共用它。 */ onToggleSelect: (shiftKey?: boolean) => void; /** selectable 时也用于整卡单击；非 selectable 时用于打开详情。 */ onClick: (shiftKey?: boolean) => void; /** 双击或标题按钮打开详情/编辑（不改变勾选）。 */ onOpen?: () => void; onTest?: () => void; onChatTest?: () => void; /** 打开厂商官方用量页；只有能稳定推导出厂商控制台地址时才传入。 */ onOpenOfficialUsage?: () => void; onConformance?: () => void; onEdit?: () => void; onClone?: () => void; onDelete?: () => void; layout?: 'card' | 'list' }) {
+export function ProviderCard({ active, selected, name, providerId, protocol, tone, url, defaultModel, modelCount, usedCount, requestCount, todayTokens, myTodayTokens, healthStatus, nextRetryAt, testing, chatTesting, restarting, readOnly, selectable, providerDisabled, onToggleEnabled, onToggleRTK, subtitle, icon, provider, isClaudeOAuth, claudeOAuthConnected, isCursorOAuth, cursorOAuthConnected, isChatGPTOAuth, chatgptOAuthConnected, isQoderPAT, qoderPATConnected, isWorkBuddy, workBuddyConnected, cursorBridge, ownerName, groupName, highlightQuery, onToggleSelect, onClick, onOpen, onTest, onChatTest, onOpenOfficialUsage, onConformance, onEdit, onClone, onDelete, onRestart, layout = 'card' }: { active?: boolean; selected?: boolean; name: string; providerId: string; protocol: string; tone: BadgeTone; url: string; defaultModel?: string; modelCount?: number; usedCount: number; requestCount?: number; todayTokens?: number; myTodayTokens?: number; healthStatus: string; nextRetryAt?: string; testing: boolean; chatTesting?: boolean; restarting?: boolean; readOnly?: boolean; selectable?: boolean; providerDisabled?: boolean; onToggleEnabled?: () => void; onToggleRTK?: () => void; subtitle?: string; icon?: string; provider?: Provider; isClaudeOAuth?: boolean; claudeOAuthConnected?: boolean; isCursorOAuth?: boolean; cursorOAuthConnected?: boolean; isChatGPTOAuth?: boolean; chatgptOAuthConnected?: boolean; isQoderPAT?: boolean; qoderPATConnected?: boolean; isWorkBuddy?: boolean; workBuddyConnected?: boolean; cursorBridge?: CursorBridgeRuntime; ownerName?: string; groupName?: string; highlightQuery?: string; /** selectable 时单击整卡切换勾选；checkbox 与 Shift 区间共用它。 */ onToggleSelect: (shiftKey?: boolean) => void; /** selectable 时也用于整卡单击；非 selectable 时用于打开详情。 */ onClick: (shiftKey?: boolean) => void; /** 双击或标题按钮打开详情/编辑（不改变勾选）。 */ onOpen?: () => void; onTest?: () => void; onChatTest?: () => void; /** 打开厂商官方用量页；只有能稳定推导出厂商控制台地址时才传入。 */ onOpenOfficialUsage?: () => void; onConformance?: () => void; onEdit?: () => void; onClone?: () => void; onDelete?: () => void; /** 重启该 Provider 的脚本连接器；仅自定义 Provider 传入。 */ onRestart?: () => void; layout?: 'card' | 'list' }) {
   // 订阅类（ZCode / Trae）由后端返回的凭证对象决定卡片显示什么：整张 Provider 传进来
   // 比再加六个布尔参数更省事，也不会漏掉以后新增的连接方式。
   const connectKind = provider ? providerConnectKind(provider) : 'api_key';
@@ -1041,25 +1092,20 @@ export function ProviderCard({ active, selected, name, providerId, protocol, ton
   // Qoder 有两个门：浏览器授权（OAuth 设备码）与粘贴个人访问令牌。徽章跟着
   // 实际走过的那个门走，标成 OAuth 会让用令牌连的人找不到自己的 PT 在哪。
   const oauthBadgeLabel = isQoderPAT ? (provider?.qoderPat?.signInMode === 'pat' ? 'PAT' : 'OAuth') : 'OAuth';
-  // 探测到的、除当前协议之外还支持的那些协议。空清单 = 还没探过（老记录），
-  // 那时什么都不显示，而不是显示"都不支持"。
-  //
-  // 比较只对着 provider.protocol（原始的 "claude" / "openai_chat"），不能对着
-  // protocol 这个 prop —— 那是给人看的显示名（"Claude Messages"），拿它跟原始值
-  // 比永远不相等，于是当前协议也会被当成"额外支持的"重复显示一遍。
-  const currentProtocol = provider?.protocol || '';
-  const extraProtocols = (provider?.protocolSupport || [])
-    .filter((item) => item && item !== currentProtocol)
-    .map((item) => ({
-      value: item,
-      label: item === 'claude' ? 'Claude' : item === 'openai_responses' ? 'Responses' : 'OpenAI Chat',
-    }));
-  // 卡片与列表共用同一组徽章：只在一处渲染会让默认视图看不到这些能力。
-  const extraProtocolBadges = extraProtocols.map((item) => (
-    <span key={item.value} title={`这条上游也支持 ${item.label}：再建一条同 baseUrl、协议为 ${item.label} 的 Provider，就能让该协议的请求直通而不必转换`}>
-      <Badge tone="cyan">+{item.label}</Badge>
-    </span>
-  ));
+  // Provider 不再强调某个“默认协议”：把兜底协议、探测结果和显式端点合并成
+  // 一组平权徽章，Gemini 也走同一套标签，不再被误写成 OpenAI Chat。
+  const supportedProtocols = providerSupportProtocols(provider);
+  const protocolBadges = supportedProtocols.length > 0
+    ? supportedProtocols.map((item, index) => (
+        <Badge
+          key={item}
+          tone={index === 0 ? tone : 'cyan'}
+          title="网关识别或实测支持的上游协议；客户端协议不同时优先按原协议直通，不支持再转换"
+        >
+          {protocolLabel(item)}
+        </Badge>
+      ))
+    : [<Badge key="fallback" tone="slate">{protocol}</Badge>];
   const isUnavailable = healthStatus === 'unavailable';
   const modelRestrictions = provider?.modelAvailability || [];
   const modelRestrictionHint = modelRestrictions.length
@@ -1085,6 +1131,7 @@ export function ProviderCard({ active, selected, name, providerId, protocol, ton
       {!providerDisabled && !isClaudeOAuth && !isCursorOAuth && !isChatGPTOAuth && !isQoderPAT && !isWorkBuddy && !isSubscriptionOAuth && /(?:bigmodel\.cn|z\.ai)/i.test(url) ? <ZhipuUsagePanel providerId={providerId} accountKey={usageAccountKeyFor(providerId)} compact subtitle={subtitle} /> : null}
       {!providerDisabled && !isClaudeOAuth && !isCursorOAuth && !isChatGPTOAuth && !isQoderPAT && !isWorkBuddy && /deepseek\.com/i.test(url) ? <DeepSeekBalancePanel providerId={providerId} accountKey={usageAccountKeyFor(providerId)} compact subtitle={subtitle} /> : null}
       {!providerDisabled && !isClaudeOAuth && !isCursorOAuth && !isChatGPTOAuth && !isQoderPAT && !isWorkBuddy && isOpenCodeGoBaseURL(url) ? <OpenCodeGoUsagePanel providerId={providerId} accountKey={usageAccountKeyFor(providerId)} compact subtitle={subtitle} /> : null}
+      {!providerDisabled && !isClaudeOAuth && !isCursorOAuth && !isChatGPTOAuth && !isQoderPAT && !isWorkBuddy && isCommandCodeBaseURL(url) ? <CommandCodeUsagePanel providerId={providerId} accountKey={usageAccountKeyFor(providerId)} compact subtitle={subtitle} /> : null}
       {connectKind === 'peer' && inheritedCard?.usage ? <PeerInheritedUsagePanel usage={inheritedCard.usage} compact subtitle={subtitle} /> : null}
     </>
   );
@@ -1107,16 +1154,17 @@ export function ProviderCard({ active, selected, name, providerId, protocol, ton
       {onTest ? <button className="icon-btn" disabled={testing} onClick={onTest} title="从 Provider 接口获取可用模型">{testing ? '获取中' : '获取模型'}</button> : null}
       {onChatTest ? <button className="icon-btn" disabled={!!chatTesting} onClick={onChatTest} title="直连上游对话接口测试">{chatTesting ? '测试中' : '对话测试'}</button> : null}
       {onOpenOfficialUsage ? <button className="icon-btn" onClick={onOpenOfficialUsage} title="打开厂商官方额度与用量页">官方额度</button> : null}
-      {!readOnly && (onEdit || onClone || onDelete || onToggleEnabled || onToggleRTK) ? (
+      {!readOnly && onEdit ? <button className="icon-btn" onClick={onEdit} title="编辑 Provider">编辑</button> : null}
+      {(onRestart || (!readOnly && (onClone || onDelete || onToggleEnabled || onToggleRTK))) ? (
         <>
-          {onEdit ? <button className="icon-btn" onClick={onEdit} title="编辑 Provider">编辑</button> : null}
           <MoreMenu
             label="更多操作"
             items={[
-              ...(onClone ? [{ label: '克隆', onClick: onClone }] : []),
-              ...(onToggleEnabled ? [{ label: providerDisabled ? '启用' : '禁用', onClick: onToggleEnabled }] : []),
-              ...(onToggleRTK ? [{ label: provider?.rtkCompress ? '关闭 RTK 压缩' : '开启 RTK 压缩', onClick: onToggleRTK }] : []),
-              ...(onDelete ? [{ label: '删除', danger: true, onClick: onDelete }] : []),
+              ...(onRestart ? [{ label: restarting ? '重启中…' : '重启连接器', disabled: !!restarting, onClick: onRestart }] : []),
+              ...(!readOnly && onClone ? [{ label: '克隆', onClick: onClone }] : []),
+              ...(!readOnly && onToggleEnabled ? [{ label: providerDisabled ? '启用' : '禁用', onClick: onToggleEnabled }] : []),
+              ...(!readOnly && onToggleRTK ? [{ label: provider?.rtkCompress ? '关闭 RTK 压缩' : '开启 RTK 压缩', onClick: onToggleRTK }] : []),
+              ...(!readOnly && onDelete ? [{ label: '删除', danger: true, onClick: onDelete }] : []),
             ]}
           />
         </>
@@ -1160,12 +1208,7 @@ export function ProviderCard({ active, selected, name, providerId, protocol, ton
                 <Badge tone="green">RTK</Badge>
               </span>
             ) : null}
-            <Badge tone="slate">{protocol}</Badge>
-            {/* 这台上游实测还支持的其他协议。
-                新建 provider 之后后台会自动探一次（不需要人点按钮），结论存在
-                provider 上。显示出来的用处：一眼看出「这里其实也能走 OpenAI，
-                再建一条同样 baseUrl 的 provider 就能让下游直通、不经过转换」。 */}
-            {extraProtocolBadges}
+            {protocolBadges}
             {modelRestrictions.length ? <Badge tone="amber" title={modelRestrictionHint}>模型受限 {modelRestrictions.length}</Badge> : null}
             {showOAuthBadge ? (
               <Badge tone={oauthConnected ? 'green' : 'amber'}>{oauthBadgeLabel}{oauthConnected ? ' 已连接' : ' 未连接'}</Badge>
@@ -1239,8 +1282,7 @@ export function ProviderCard({ active, selected, name, providerId, protocol, ton
             <Badge tone="green">RTK</Badge>
           </span>
         ) : null}
-        <Badge tone="slate">{protocol}</Badge>
-        {extraProtocolBadges}
+        {protocolBadges}
         {modelRestrictions.length ? <Badge tone="amber" title={modelRestrictionHint}>模型受限 {modelRestrictions.length}</Badge> : null}
         {showOAuthBadge ? (
           <Badge tone={oauthConnected ? 'green' : 'amber'}>{oauthBadgeLabel}{oauthConnected ? ' 已连接' : ' 未连接'}</Badge>

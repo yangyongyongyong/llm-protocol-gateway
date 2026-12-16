@@ -30,7 +30,7 @@ Body:
   "id": "可选；为空时由服务端生成",
   "name": "用户给连接器起的名字，例如任意厂商名",
   "description": "说明",
-  "protocol": "openai_chat | openai_responses | claude",
+  "protocol": "openai_chat | openai_responses | claude | gemini",
   "authHeader": "Authorization | x-api-key | api-key | 其他上游鉴权头",
   "defaultModel": "可选默认模型",
   "script": {
@@ -87,7 +87,7 @@ POST /__routes
 {
   "name": "临时协议验收",
   "providerId": "刚创建的 Provider 实例 ID",
-  "outputProtocol": "openai_chat | openai_responses | claude",
+  "outputProtocol": "openai_chat | openai_responses | claude | gemini",
   "enabled": true
 }
 
@@ -122,7 +122,7 @@ DELETE /__routes/{id}
 六、至少一种标准协议必须真实验收
 - 自定义脚本可以实现一种或多种标准协议，不限制它提供的协议个数。
 - 但最终验收必须至少有一种协议通过真实网关入口，返回 2xx 且响应体能被对应协议解析。
-- 三种真实入口至少选择一个：
+- 四种真实入口至少选择一个：
   1. OpenAI Chat
      POST /v1/chat/completions
      Body: {"model":"测试模型","stream":false,"messages":[{"role":"user","content":"只回复 OK"}]}
@@ -132,7 +132,11 @@ DELETE /__routes/{id}
   3. Claude Messages
      POST /anthropic/v1/messages
      Body: {"model":"测试模型","max_tokens":16,"stream":false,"messages":[{"role":"user","content":"只回复 OK"}]}
-- 以上请求都带 Authorization: Bearer <临时测试 Key>。
+  4. Gemini generateContent
+     POST /v1beta/models/测试模型:generateContent
+     Body: {"contents":[{"role":"user","parts":[{"text":"只回复 OK"}]}]}
+- OpenAI / Claude 请求带 Authorization: Bearer <临时测试 Key> 或对应原生鉴权头；Gemini 请求带 x-goog-api-key: <临时测试 Key>。
+- 如果脚本声明 protocol=gemini，应至少实现 GET /v1/models 与 POST /v1/models/{model}:generateContent；网关会按 Provider.BaseURL 的 /v1 根拼接该原生路径。
 - 至少一个请求必须返回 2xx；只通过 /script/test 不算完成验收，必须走一次真实客户端入口。
 - 如果实现了多种协议，可以逐个测试，但不要求全部通过；只要至少一种通过即可交付。
 - 验收结束后必须删除临时测试 Key 和临时 Route。

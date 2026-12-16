@@ -206,6 +206,17 @@ func (s *Server) providerQuotaHeadroom(providerID string) (float64, bool) {
 				}
 			}
 			return utilizationHeadroom(values)
+		case CommandCodeUsageReport:
+			if !report.Available {
+				continue
+			}
+			values := make([]float64, 0, 3)
+			for _, bucket := range []*CommandCodeUsageBucket{report.FiveHour, report.Weekly, report.Monthly} {
+				if bucket != nil {
+					values = append(values, bucket.Utilization)
+				}
+			}
+			return utilizationHeadroom(values)
 		case DeepSeekBalanceReport:
 			if !report.Available || report.Unsupported {
 				continue
@@ -221,7 +232,7 @@ func (s *Server) providerQuotaHeadroom(providerID string) (float64, bool) {
 	return 0, false
 }
 
-var quotaReportPrefixes = []string{"claude", "chatgpt", "cursor", "zhipu", "deepseek", "opencode-go"}
+var quotaReportPrefixes = []string{"claude", "chatgpt", "cursor", "zhipu", "deepseek", "opencode-go", "command-code"}
 
 func clauseUtilizations(report ClaudeOAuthUsageReport) []float64 {
 	values := make([]float64, 0, 4)
@@ -266,6 +277,8 @@ func quotaReportIsFresh(cached any) bool {
 	case ZhipuUsageReport:
 		stamp = report.FetchedAt
 	case OpenCodeGoUsageReport:
+		stamp = report.FetchedAt
+	case CommandCodeUsageReport:
 		stamp = report.FetchedAt
 	case DeepSeekBalanceReport:
 		stamp = report.FetchedAt

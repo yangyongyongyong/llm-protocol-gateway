@@ -11,11 +11,13 @@ func TestProtocolConversionMatrixImplemented(t *testing.T) {
 		domain.ProtocolOpenAIChat,
 		domain.ProtocolOpenAIResponses,
 		domain.ProtocolClaude,
+		domain.ProtocolGemini,
 	}
 	providerProtocols := []domain.Protocol{
 		domain.ProtocolOpenAIChat,
 		domain.ProtocolOpenAIResponses,
 		domain.ProtocolClaude,
+		domain.ProtocolGemini,
 	}
 
 	for _, client := range clientProtocols {
@@ -38,19 +40,24 @@ func TestProtocolConversionMatrixImplemented(t *testing.T) {
 
 func protocolConversionImplemented(clientProtocol domain.Protocol, decision domain.RouteDecision) bool {
 	switch clientProtocol {
+	case domain.ProtocolGemini:
+		switch decision.InputProtocol {
+		case domain.ProtocolOpenAIChat, domain.ProtocolOpenAIResponses, domain.ProtocolClaude:
+			return true
+		}
 	case domain.ProtocolOpenAIChat:
 		switch decision.InputProtocol {
-		case domain.ProtocolClaude, domain.ProtocolOpenAIResponses:
+		case domain.ProtocolClaude, domain.ProtocolOpenAIResponses, domain.ProtocolGemini:
 			return true
 		}
 	case domain.ProtocolClaude:
 		switch decision.InputProtocol {
-		case domain.ProtocolOpenAIChat, domain.ProtocolOpenAIResponses:
+		case domain.ProtocolOpenAIChat, domain.ProtocolOpenAIResponses, domain.ProtocolGemini:
 			return true
 		}
 	case domain.ProtocolOpenAIResponses:
 		switch decision.InputProtocol {
-		case domain.ProtocolOpenAIChat, domain.ProtocolClaude:
+		case domain.ProtocolOpenAIChat, domain.ProtocolClaude, domain.ProtocolGemini:
 			return true
 		}
 	}

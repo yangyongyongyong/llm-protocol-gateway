@@ -7,9 +7,15 @@ Provider 页面支持两层自定义连接器：
 2. **Provider 实例**：在“添加输入 Provider”目录里选择 `ocean`，只填写该实例的
    上游 URL 和 Key。
 
-脚本负责把厂商私有协议转换成网关已有的三种标准协议之一，实例仍按
-`openai_chat` / `openai_responses` / `claude` 工作。这样 Ocean、WorkBuddy 或
+脚本负责把厂商私有协议转换成网关已有的四种标准协议之一，实例仍按
+`openai_chat` / `openai_responses` / `claude` / `gemini` 工作。这样 Ocean、WorkBuddy 或
 其他私有协议不会持续污染主协议转换流程。
+
+一个连接器有多个原生入口时，在实例的 `protocolSupport` / `protocolEndpoints` 声明，
+并在 `/v1/models` 中为每个模型返回 `protocol`（或 `nativeProtocol`）。模型级声明会落成
+硬绑定：例如非 `gemini-*` 名称的模型返回 `"protocol":"gemini"` 后，客户端无论走
+Responses、Chat 还是 Claude，网关都只调用 `:generateContent` / `:streamGenerateContent`，
+失败时也不会在同一 Provider 内偷偷降级到 Responses/Chat。
 
 边界必须保持清晰：主 Go 代码只负责通用协议转换、Provider 调度和脚本进程
 生命周期，不识别任何厂商域名，也不实现某一家私有参数。以下逻辑都属于
@@ -23,7 +29,7 @@ Provider 页面支持两层自定义连接器：
 
 新增私有协议时不应修改 `internal/gateway` 的协议转换主流程。主流程只需要
 通过自定义连接器调用脚本，脚本对外返回 OpenAI Chat / OpenAI
-Responses / Claude 之一。
+Responses / Claude / Gemini 之一。
 
 ## 使用流程
 
@@ -34,6 +40,9 @@ Responses / Claude 之一。
 5. 连接器创建完成后，目录会自动出现对应磁贴；选择磁贴只填写该实例的上游 URL 和 Key。
 6. 连接器磁贴右侧三点菜单提供“导出连接器”和“删除连接器”；编辑连接器统一交给 AI/API。桌面 App 导出时会弹系统原生“另存为”对话框，浏览器模式才回退到浏览器下载目录。
 7. 保存实例后网关会启动脚本、做健康检查，并自动请求 `/v1/models` 回填模型目录。
+8. 已保存的自定义 Provider 卡片可在“更多操作”里选择“重启连接器”（需要
+   `providers.test` 权限）。重启只影响该实例的脚本进程，正在处理的请求会短暂
+   中断，进程内的缓存、连接和 pod 健康状态也会清空；完成后自动重新预热并发现模型。
 
 Provider 实例对客户端暴露的 Base URL 自动设为：
 
@@ -82,7 +91,7 @@ GET  /__providers/{id}/script/logs
 |---|---|
 | `PROVIDER_SCRIPT_PORT` | 必须监听的 loopback 端口；脚本不得自行改端口 |
 | `PROVIDER_SCRIPT_PROVIDER_ID` | Provider ID |
-| `PROVIDER_SCRIPT_PROTOCOL` | `openai_chat` / `openai_responses` / `claude` |
+| `PROVIDER_SCRIPT_PROTOCOL` | `openai_chat` / `openai_responses` / `claude` / `gemini` |
 | `PROVIDER_SCRIPT_HEALTH_PATH` | 健康检查路径，默认 `/health` |
 | `PROVIDER_SCRIPT_MAX_CONCURRENCY` | 网关并发上限，`0` 表示未配置 |
 | `PROVIDER_SCRIPT_REQUEST_TIMEOUT_SEC` | 单次请求超时，`0` 表示未配置 |
@@ -111,23 +120,33 @@ GET  /v1/models
 POST /v1/chat/completions     Provider.Protocol=openai_chat
 POST /v1/responses            Provider.Protocol=openai_responses
 POST /v1/messages             Provider.Protocol=claude
+POST /v1/models/{model}:generateContent                 Provider.Protocol=gemini
+POST /v1/models/{model}:streamGenerateContent?alt=sse  Provider.Protocol=gemini
 ```
 
 至少实现与 Provider 选定协议对应的一个推理入口。最省事的选择是
 `openai_chat`：网关会让现有转换器承接 Responses / Claude 客户端到 Chat 的转换。
 
 一个脚本也可以同时实现多个入口（例如 CloudBase 成长计划连接器同时提供
-`/v1/chat/completions`、`/v1/responses`、`/v1/messages`）。网关保存脚本后会后台探测
-这些路径：非 404/405 的响应会写入 Provider 的 `protocolSupport`，后续 Route 的输出协议
-与其中一项匹配时优先走同协议直通；声明的 `Protocol` 仍用于默认模型发现和健康测试。
+`/v1/chat/completions`、`/v1/responses`、`/v1/messages`）。声明 Gemini 时，
+网关会通过 `Provider.BaseURL` 的 `/v1` 根拼接上面的原生路径。网关保存脚本后会后台探测
+这些路径：非 404/405 的响应会写入 Provider 的 `protocolSupport`，后续普通模型会优先按
+Route 输出协议直通；Gemini 与 GPT/o 型号则先走各自原生 Gemini / Responses 协议，失败后可在
+同一 Provider 内有限换协议。网关会记住成功接口并在同会话复用。声明的 `Protocol` 仍用于默认
+模型发现和健康测试。
 
-`GET /v1/models` 返回 OpenAI 风格目录：
+`GET /v1/models` 返回 OpenAI 风格目录，可选 `protocol` 为模型注册原生入口：
 
 ```json
-{"data":[{"id":"model-id","context_length":200000}]}
+{"data":[{"id":"model-id","protocol":"gemini","context_length":200000}]}
 ```
 
 脚本必须只监听 `127.0.0.1:PROVIDER_SCRIPT_PORT`，不得监听公网。
+
+协议转换边界归网关：原生 Gemini 入口只做 Gemini 标准形状与厂商私有协议之间的映射，
+不要在脚本里再实现 Responses/Chat/Claude→Gemini。工具历史不得删除 `thoughtSignature`、
+重写真实 `functionCall.id` 或展平成普通文本。需要签名/缓存后端粘滞时，读取
+`X-Gateway-Session-Id`，把同一会话固定到同一后端；后端不可用就返回真实错误。
 
 ## 并发、超时与取消
 
@@ -217,7 +236,7 @@ DELETE /__custom-providers/{id}
 - “添加自定义连接器”弹窗只展示 AI Prompt；连接器的新增和编辑通过 API 完成。
 - AI Prompt 包含临时测试密钥和至少一种标准协议真实验收要求：
   - 创建临时 Provider、Route、API Key；
-  - 通过 Chat / Responses / Claude 中至少一种真实入口返回 2xx 有效响应；
+  - 通过 Chat / Responses / Claude / Gemini 中至少一种真实入口返回 2xx 有效响应；
   - 不要求脚本声明的所有协议都通过；
   - 验收后删除临时 Key、Route 和 Provider。
 
@@ -244,6 +263,7 @@ POST /__providers/{id}/script/stop
 GET  /__providers/{id}/script/status
 GET  /__providers/{id}/script/logs
 POST /__providers/{id}/script/test
+POST /__providers/{id}/model-protocol
 ```
 
 Provider 增删改查继续复用普通接口：
@@ -350,6 +370,22 @@ curl -sS -X PATCH http://127.0.0.1:18093/__providers/<id> \
   -H 'Content-Type: application/json' \
   -d '{"baseUrl":"https://api.example.com/v1","providerScript":null}'
 ```
+
+## 公司月度 API 连接器
+
+`connectors/company-monthly-api/` 同时提供 Responses / Claude 入口；Responses 针对公司月度 API `/v1/responses` 大流截断
+的上游适配示例。该上游原生 SSE 在长工具调用时可能不返回 `response.completed`；
+connector 改为向上游发送 `stream:false`，收到完整 JSON 后再在本地合成 Responses
+SSE，并保持终态事件紧凑。它只修改连接器，不修改网关通用流式处理。
+
+导入 bundle：
+
+```text
+connectors/company-monthly-api/company-monthly-api.custom-connector.json
+```
+
+实例的上游地址填公司月度 API 的 `/v1` 根地址，API Key 仍只由 ProviderScript
+环境变量注入。完整部署、验证和边界见 [connectors/company-monthly-api/README.md](../connectors/company-monthly-api/README.md)。
 
 ## 安全边界
 

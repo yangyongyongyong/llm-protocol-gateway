@@ -287,12 +287,24 @@ func nativeProtocolForProvider(provider domain.Provider, clientProtocol domain.P
 // nativeProtocolForProviderForModel 在 nativeProtocolForProvider 基础上结合目标模型
 // 判定是否适合直通，避免仅推荐 Chat Completions 的模型走 OpenCode Go 的 /responses 转接层。
 func nativeProtocolForProviderForModel(provider domain.Provider, clientProtocol domain.Protocol, model string) (domain.Protocol, bool) {
-	if clientProtocol == "" || provider.Protocol == clientProtocol {
+	if clientProtocol == "" {
 		return "", false
 	}
 	// 对端网关同样适用：上游把多协议能力透传下来后，下游也应该优先按客户端
 	// 协议把请求送进父网关，由父网关挑它自己那台同协议的真实上游。
 	if provider.AuthType != domain.AuthTypeAPIKey && provider.AuthType != domain.AuthTypePeer {
+		return "", false
+	}
+	// 某个型号已经声明了原生协议（例如 Gemini 型号走 Gemini、GPT 型号走 Responses）
+	// 时，不能用客户端协议直通绕过它；否则会把 Gemini 请求发到 /responses，反过来
+	// 让客户端或自定义 Provider 再补一层转换。
+	if required := modelRequiredProtocol(provider, model); required != "" {
+		if required != clientProtocol || provider.Protocol == clientProtocol {
+			return "", false
+		}
+		return clientProtocol, true
+	}
+	if provider.Protocol == clientProtocol {
 		return "", false
 	}
 	if providerSupportsProtocolForModel(provider, clientProtocol, model) {
@@ -307,19 +319,106 @@ func providerSupportsProtocol(provider domain.Provider, protocol domain.Protocol
 	return providerSupportsProtocolForModel(provider, protocol, "")
 }
 
-// providerSupportsProtocolForModel 按具体模型判断能否直通指定协议：对于 OpenCode Go 的
-// 非 Responses 原生模型（如 deepseek-v4.1-flash 等），不直通 /responses 而回落到网关转换器。
-func providerSupportsProtocolForModel(provider domain.Provider, protocol domain.Protocol, model string) bool {
+// modelRequiredProtocol 汇总各上游对个别型号的协议硬约束：目录只声明了一种
+// 线协议、发到别的路径会被上游 400 的型号（OpenCode Go 的 SubQ、Command Code
+// 的 Claude 型号）统一从这里返回，调用方据此改写本次请求的上游协议。
+func modelRequiredProtocol(provider domain.Provider, model string) domain.Protocol {
+	// 模型级注册是最高优先级：即使模型名不是 gemini-*，或 Provider 默认协议
+	// 是 Responses/Chat，也必须按注册的原生接口发送。
+	if explicit, ok := explicitModelNativeProtocol(provider, model); ok {
+		return explicit
+	}
 	if required := openCodeGoModelProtocol(provider, model); required != "" {
+		return required
+	}
+	if required := commandCodeModelProtocol(provider, model); required != "" {
+		return required
+	}
+	return preferredNativeModelProtocol(provider, model)
+}
+
+// providerDeclaresProtocol 判断 Provider 是否明确声明支持某条协议。
+// 这里只读取 Provider 自身与探测清单，不反向调用 modelRequiredProtocol，避免递归。
+func providerDeclaresProtocol(provider domain.Provider, protocol domain.Protocol) bool {
+	if strings.TrimSpace(string(provider.Protocol)) == string(protocol) {
+		return true
+	}
+	for _, supported := range provider.ProtocolSupport {
+		if strings.TrimSpace(supported) == string(protocol) {
+			return true
+		}
+	}
+	if _, ok := provider.ProtocolEndpoints[string(protocol)]; ok {
+		return true
+	}
+	return false
+}
+
+// modelKeyLastSegment 取模型名最后一段并小写，兼容 google/gemini-*、models/gemini-*。
+func modelKeyLastSegment(model string) string {
+	key := strings.ToLower(strings.TrimSpace(model))
+	key = strings.TrimPrefix(key, "models/")
+	if index := strings.LastIndex(key, "/"); index >= 0 {
+		key = key[index+1:]
+	}
+	return key
+}
+
+// isGeminiFamilyModel 判断模型是否属于 Gemini 家族。
+func isGeminiFamilyModel(model string) bool {
+	key := modelKeyLastSegment(model)
+	return key == "gemini" || strings.HasPrefix(key, "gemini-") ||
+		strings.HasPrefix(key, "gemini_") || strings.HasPrefix(key, "gemini.")
+}
+
+// isOpenAIResponsesFamilyModel 判断模型是否属于 GPT / o 系列 Responses 家族。
+func isOpenAIResponsesFamilyModel(model string) bool {
+	key := modelKeyLastSegment(model)
+	if key == "" {
+		return false
+	}
+	if key == "gpt" || strings.HasPrefix(key, "gpt-") || strings.HasPrefix(key, "gpt_") || strings.HasPrefix(key, "gpt.") {
+		return true
+	}
+	if strings.Contains(key, ".gpt-") || strings.Contains(key, ".gpt_") || strings.Contains(key, ".gpt.") {
+		return true
+	}
+	for _, prefix := range []string{"o1", "o3", "o4"} {
+		if key == prefix || strings.HasPrefix(key, prefix+"-") || strings.HasPrefix(key, prefix+"_") {
+			return true
+		}
+	}
+	return false
+}
+
+// preferredNativeModelProtocol 在 Provider 明确支持对应原生协议时，为 Gemini 与
+// GPT/o 系列型号选择其原生协议。未声明支持时返回空值，继续沿用原有调度逻辑。
+func preferredNativeModelProtocol(provider domain.Provider, model string) domain.Protocol {
+	if provider.AuthType != "" && provider.AuthType != domain.AuthTypeAPIKey && provider.AuthType != domain.AuthTypePeer {
+		return ""
+	}
+	if strings.TrimSpace(model) == "" {
+		model = provider.DefaultModel
+	}
+	if isGeminiFamilyModel(model) && providerDeclaresProtocol(provider, domain.ProtocolGemini) {
+		return domain.ProtocolGemini
+	}
+	if isOpenAIResponsesFamilyModel(model) && providerDeclaresProtocol(provider, domain.ProtocolOpenAIResponses) {
+		return domain.ProtocolOpenAIResponses
+	}
+	return ""
+}
+
+// providerSupportsProtocolForModel 按具体模型判断能否直通指定协议。除了少数由模型
+// 目录强制指定协议的型号（见 modelRequiredProtocol），其余都以上游实测支持清单为准：
+// OpenCode Go 的 deepseek 等模型同样接受原生 /responses（实测返回完整 Responses 形状
+// 与缓存明细），不再因为模型名落到 Chat 转换层。
+func providerSupportsProtocolForModel(provider domain.Provider, protocol domain.Protocol, model string) bool {
+	if required := modelRequiredProtocol(provider, model); required != "" {
 		return protocol == "" || protocol == required
 	}
 	if protocol == "" || provider.Protocol == protocol {
 		return true
-	}
-	if isOpenCodeGoProvider(provider) && protocol == domain.ProtocolOpenAIResponses && strings.TrimSpace(model) != "" {
-		if !openCodeGoNativeResponsesModel(model) {
-			return false
-		}
 	}
 	for _, supported := range provider.ProtocolSupport {
 		if domain.Protocol(strings.TrimSpace(supported)) == protocol {
@@ -329,17 +428,54 @@ func providerSupportsProtocolForModel(provider domain.Provider, protocol domain.
 	return false
 }
 
+// decisionForUpstreamProtocol 把本次路由决定改写成指定上游协议；客户端协议
+// 与目标协议一致时直通，否则转换。
+func decisionForUpstreamProtocol(decision domain.RouteDecision, clientProtocol, upstreamProtocol domain.Protocol) domain.RouteDecision {
+	decision.InputProtocol = upstreamProtocol
+	decision.Action = "convert"
+	if upstreamProtocol == clientProtocol {
+		decision.Action = "pass_through"
+	}
+	decision.ConversionLabel = conversionLabel(clientProtocol, upstreamProtocol)
+	return decision
+}
+
 // routeDecisionForModel 按模型的独立协议修正本次调度决定；不修改存储中的 Provider。
 func routeDecisionForModel(decision domain.RouteDecision, provider domain.Provider, clientProtocol domain.Protocol, model string) domain.RouteDecision {
-	if required := openCodeGoModelProtocol(provider, model); required != "" {
-		decision.InputProtocol = required
-		decision.Action = "convert"
-		if required == clientProtocol {
-			decision.Action = "pass_through"
-		}
-		decision.ConversionLabel = conversionLabel(clientProtocol, required)
+	if required := modelRequiredProtocol(provider, model); required != "" {
+		return decisionForUpstreamProtocol(decision, clientProtocol, required)
 	}
 	return decision
+}
+
+// handleSetProviderResponsesToolSchema is the admin-only provider capability
+// switch for the Responses tool-schema repair (POST /__providers/{id}/responses-tool-schema).
+func (s *Server) handleSetProviderResponsesToolSchema(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	var payload struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload.Enabled == nil {
+		writeOpenAIError(w, http.StatusBadRequest, `body must be {"enabled": true|false}`)
+		return
+	}
+	updated, err := s.router.SetProviderResponsesToolSchemaPatch(r.PathValue("id"), *payload.Enabled)
+	if err != nil {
+		writeOpenAIError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	if err := s.saveState(); err != nil {
+		writeOpenAIError(w, http.StatusInternalServerError, "failed to save configuration: "+err.Error())
+		return
+	}
+	if *payload.Enabled {
+		s.logs.AddApp("info", "provider responses tool schema patch enabled", updated.ID)
+	} else {
+		s.logs.AddApp("info", "provider responses tool schema patch disabled", updated.ID)
+	}
+	writeJSON(w, http.StatusOK, redactProviderForClient(updated))
 }
 
 // handleSetProviderFirstPacketTimeout is the admin-only per-provider knob for

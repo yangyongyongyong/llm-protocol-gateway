@@ -31,11 +31,11 @@ func protocolConversionSupported(from, to domain.Protocol) bool {
 	case domain.ProtocolGemini:
 		return to == domain.ProtocolOpenAIChat || to == domain.ProtocolClaude || to == domain.ProtocolOpenAIResponses
 	case domain.ProtocolOpenAIChat:
-		return to == domain.ProtocolClaude || to == domain.ProtocolOpenAIResponses
+		return to == domain.ProtocolClaude || to == domain.ProtocolOpenAIResponses || to == domain.ProtocolGemini
 	case domain.ProtocolClaude:
-		return to == domain.ProtocolOpenAIChat || to == domain.ProtocolOpenAIResponses
+		return to == domain.ProtocolOpenAIChat || to == domain.ProtocolOpenAIResponses || to == domain.ProtocolGemini
 	case domain.ProtocolOpenAIResponses:
-		return to == domain.ProtocolOpenAIChat || to == domain.ProtocolClaude
+		return to == domain.ProtocolOpenAIChat || to == domain.ProtocolClaude || to == domain.ProtocolGemini
 	}
 	return false
 }

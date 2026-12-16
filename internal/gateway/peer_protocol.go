@@ -91,15 +91,22 @@ func (s *Server) servePeerProtocolWithLogModel(w http.ResponseWriter, r *http.Re
 	if callErr != nil {
 		// 直通函数自己已经写了响应体时不要重复写；它只在连不上上游时才返回
 		// 一个尚未动过响应的错误。
-		if !isClientCanceled(r, callErr) {
+		clientCanceled := isClientCanceled(r, callErr)
+		if !clientCanceled {
 			if committed := timing.recordCommittedStreamError(callErr); committed != 0 {
 				s.recordPeerRequestLog(r, started, account, provider, logModel, committed, usage, payload, nil)
 				return
 			}
 		}
-		s.recordPeerRequestLog(r, started, account, provider, logModel, upstreamErrorStatus(callErr), usage, payload, []byte(callErr.Error()))
-		if status == 0 {
-			writeOpenAIError(w, upstreamErrorStatus(callErr), "upstream request failed: "+callErr.Error())
+		// 下游主动取消不是上游故障：记 499 并只保留摘要，否则日志/统计会把
+		// 客户端关闭连接误报成 502，掩盖真正的上游失败。
+		statusCode := upstreamErrorStatus(callErr)
+		if clientCanceled {
+			statusCode = statusClientClosedRequest
+		}
+		s.recordPeerRequestLog(r, started, account, provider, logModel, statusCode, usage, payload, []byte(callErr.Error()))
+		if status == 0 && !clientCanceled {
+			writeOpenAIError(w, statusCode, "upstream request failed: "+callErr.Error())
 		}
 		return
 	}
@@ -144,9 +151,13 @@ func (s *Server) servePeerConverted(
 				return
 			}
 		}
+		clientCanceled := isClientCanceled(r, callErr)
 		errStatus := upstreamErrorStatus(callErr)
+		if clientCanceled {
+			errStatus = statusClientClosedRequest
+		}
 		s.recordPeerRequestLog(r, started, account, provider, logModel, errStatus, usage, payload, []byte(callErr.Error()))
-		if status == 0 {
+		if status == 0 && !clientCanceled {
 			if clientProtocol == domain.ProtocolClaude {
 				writeClaudeError(w, errStatus, "upstream request failed: "+callErr.Error())
 			} else {

@@ -1529,6 +1529,12 @@ func (s *Server) executeProtocolFlowWithFailover(
 	// One request, one ledger of failures on probation: a Qoder failure is only
 	// charged once some account answers this turn (see provider_cooldown_qoder.go).
 	r = r.WithContext(withQoderBlame(r.Context()))
+	// 协议健康画像和能力画像跟随整个请求；同一会话跨调用复用稳定接口。
+	protocolCapability := modelProtocolCapabilityForRequest(req)
+	protocolSessionID := ""
+	if sessionID := requestSessionID(r, req); sessionID != "" {
+		protocolSessionID = strings.TrimSpace(matchedKey.ID) + string(rune(0)) + sessionID
+	}
 	// The key's own quota is decided before any provider is touched: switching
 	// accounts would not help, since every provider on the chain is refused by the
 	// same key, and a refusal that reaches an upstream spends that account's
@@ -1795,6 +1801,24 @@ func (s *Server) executeProtocolFlowWithFailover(
 		}
 		attemptDecision = routeDecisionForModel(attemptDecision, attemptProvider, clientProtocol, attemptModel)
 		lastDecision = attemptDecision
+		protocolPlan, protocolCooling := s.modelProtocols.protocolPlanForAttempt(
+			attemptProvider, attemptModel, clientProtocol, protocolCapability, protocolSessionID,
+		)
+		if protocolCooling {
+			lastStatus = http.StatusServiceUnavailable
+			lastErr = fmt.Errorf("all supported protocols are cooling down for provider %s model %s", providerID, attemptModel)
+			s.logs.AddApp("info", "model protocol cooling, next account tried", fmt.Sprintf(
+				"key=%s provider=%s model=%s capability=%s", matchedKey.ID, providerID, attemptModel, protocolCapability))
+			noteScheduleAttempt(r.Context(), monitor.RequestAttempt{
+				ProviderID: providerID, Model: attemptModel, Status: lastStatus,
+				Reason: attemptReasonProtocolCooling, Skipped: true, Error: truncateReason(lastErr.Error()),
+			})
+			continue
+		}
+		if len(protocolPlan) > 0 {
+			attemptDecision = decisionForUpstreamProtocol(attemptDecision, clientProtocol, protocolPlan[0].protocol)
+			lastDecision = attemptDecision
+		}
 		if nextRetry, blocked := s.modelUnavailableForRequest(providerID, attemptModel, time.Now()); blocked {
 			lastStatus = http.StatusTooManyRequests
 			lastErr = &modelUnavailableError{providerID: providerID, model: attemptModel, retryAt: nextRetry}
@@ -1811,99 +1835,180 @@ func (s *Server) executeProtocolFlowWithFailover(
 		attemptReq := cloneRequestMap(req)
 		attemptReq["model"] = attemptModel
 
-		// 这台上游实测支持客户端协议时，先按客户端协议直通一次：直通只搬字节，
-		// 不经过转换器，长尾字段与流式事件最不容易被改写。失败且尚未向客户端
-		// 提交任何字节时，再退回它声明的协议做转换重试——转换是保底，不是首选。
-		if nativeProtocol, ok := nativeProtocolForProviderForModel(attemptProvider, clientProtocol, attemptModel); ok && nativeProtocol != attemptDecision.InputProtocol {
-			nativeDecision := attemptDecision
-			nativeDecision.Action = "pass_through"
-			nativeDecision.InputProtocol = nativeProtocol
-			nativeDecision.ConversionLabel = conversionLabel(nativeProtocol, nativeProtocol)
-			nativeReq := cloneRequestMap(attemptReq)
-			nativeReq["model"] = attemptModel
-			nativeWriter := newFailoverResponseWriter(w, true)
-			nativeTimer := startAttempt()
-			nativeR := r.WithContext(withUpstreamProtocolOverride(r.Context(), nativeProtocol))
-			status, usage, body, nativeErr := s.executeProtocolFlow(nativeWriter, nativeR, route, nativeDecision, attemptModel, nativeReq, clientProtocol, skipIncomingAuth)
-			elapsed := nativeTimer.millis()
-			if nativeErr == nil && status >= 200 && status < 300 {
-				// The native pass-through bypasses the normal attempt outcome
-				// below. Clear the exact model here; do not touch any other
-				// model's ledger entry.
-				s.applyProviderFailoverOutcomeForModelCtx(r.Context(), providerID, attemptModel, status, body, nativeWriter.UpstreamHeader("Retry-After"), nil)
-				if !nativeWriter.passthrough {
+		// 有模型协议候选计划时，候选顺序本身就是“先原生、后回退”的完整策略；
+		// 不再额外插入客户端协议直通，避免绕过模型级健康记忆。
+		if len(protocolPlan) == 0 {
+			// 这台上游实测支持客户端协议时，先按客户端协议直通一次：直通只搬字节，
+			// 不经过转换器，长尾字段与流式事件最不容易被改写。失败且尚未向客户端
+			// 提交任何字节时，再退回它声明的协议做转换重试——转换是保底，不是首选。
+			if nativeProtocol, ok := nativeProtocolForProviderForModel(attemptProvider, clientProtocol, attemptModel); ok && nativeProtocol != attemptDecision.InputProtocol {
+				nativeDecision := attemptDecision
+				nativeDecision.Action = "pass_through"
+				nativeDecision.InputProtocol = nativeProtocol
+				nativeDecision.ConversionLabel = conversionLabel(nativeProtocol, nativeProtocol)
+				nativeReq := cloneRequestMap(attemptReq)
+				nativeReq["model"] = attemptModel
+				nativeWriter := newFailoverResponseWriter(w, true)
+				nativeTimer := startAttempt()
+				nativeR := r.WithContext(withUpstreamProtocolOverride(r.Context(), nativeProtocol))
+				status, usage, body, nativeErr := s.executeProtocolFlow(nativeWriter, nativeR, route, nativeDecision, attemptModel, nativeReq, clientProtocol, skipIncomingAuth)
+				elapsed := nativeTimer.millis()
+				if nativeErr == nil && status >= 200 && status < 300 {
+					// The native pass-through bypasses the normal attempt outcome
+					// below. Clear the exact model here; do not touch any other
+					// model's ledger entry.
+					s.applyProviderFailoverOutcomeForModelCtx(r.Context(), providerID, attemptModel, status, body, nativeWriter.UpstreamHeader("Retry-After"), nil)
+					if !nativeWriter.passthrough {
+						nativeWriter.FlushError()
+					}
+					respBody := body
+					if len(respBody) == 0 {
+						respBody = nativeWriter.BufferedBody()
+					}
+					s.noteKeyServingProvider(matchedKey.ID, providerID)
+					if !providerIndexMode {
+						s.setSessionPinFor(sessionKey, providerID, s.sessionPinTTL(matchedKey.ScheduleMode))
+					}
+					served = true
+					qoderBlameBucketFrom(r.Context()).flush(s)
+					s.noteProviderUsage(providerID, usage)
+					noteScheduleAttempt(r.Context(), monitor.RequestAttempt{ProviderID: providerID, Model: attemptModel, Status: status, Ms: elapsed, Reason: attemptReasonServed})
+					return status, usage, respBody, nativeDecision, attemptModel, nil
+				}
+				// Client gone mid-stream is not a provider failure: the upstream may
+				// have been streaming fine, and the interruption error merely wraps
+				// context.Canceled. Record client_gone, do not cool the account down.
+				if isRequestContextCanceled(nativeErr) || (r.Context() != nil && r.Context().Err() != nil) {
+					if nativeWriter.deferring() {
+						nativeWriter.Discard()
+					} else {
+						nativeWriter.FlushError()
+						nativeWriter.abandon()
+					}
+					noteScheduleAttempt(r.Context(), monitor.RequestAttempt{ProviderID: providerID, Model: attemptModel, Status: status, Ms: elapsed, Reason: attemptReasonClientGone, Error: truncateReason(nativeErr.Error())})
+					return status, usage, body, nativeDecision, attemptModel, nativeErr
+				}
+				if nativeWriter.deferring() {
+					nativeWriter.Discard()
+					detail := fmt.Sprintf("status=%d", status)
+					if nativeErr != nil {
+						detail += " err=" + truncateReason(nativeErr.Error())
+					} else if len(body) > 0 {
+						detail += " body=" + truncateReason(string(body))
+					}
+					s.logs.AddApp("warn", "native protocol pass-through failed, retrying conversion", fmt.Sprintf(
+						"key=%s provider=%s client=%s %s", matchedKey.ID, providerID, clientProtocol, detail))
+					errText := ""
+					if nativeErr != nil {
+						errText = nativeErr.Error()
+					}
+					noteScheduleAttempt(r.Context(), monitor.RequestAttempt{
+						ProviderID: providerID, Model: attemptModel, Status: status, Ms: elapsed,
+						Reason:   attemptReasonNativePassthroughFail,
+						Error:    truncateReason(firstNonEmpty(errText, string(body))),
+						Deferred: true,
+					})
+					markTimingFlag(r.Context(), timingFlagFailoverRetry)
+					if t := requestTimingFrom(r.Context()); t != nil {
+						t.resetUpstreamMarks()
+					}
+					// 落到下面的转换尝试：同一个 provider，按它声明的协议再发一次。
+				} else {
+					// 已经开始向客户端写（流已提交），不能再换请求形状重放。
 					nativeWriter.FlushError()
+					if nativeErr == nil {
+						nativeErr = fmt.Errorf("native pass-through ended with HTTP %d", status)
+					}
+					s.applyProviderFailoverOutcomeForModelCtx(r.Context(), providerID, attemptModel, status, body, nativeWriter.UpstreamHeader("Retry-After"), nativeErr)
+					noteScheduleAttempt(r.Context(), monitor.RequestAttempt{
+						ProviderID: providerID, Model: attemptModel, Status: status, Ms: elapsed,
+						Reason: attemptReasonNativePassthroughFail, Error: truncateReason(nativeErr.Error()),
+					})
+					return status, usage, body, nativeDecision, attemptModel, nativeErr
 				}
-				respBody := body
-				if len(respBody) == 0 {
-					respBody = nativeWriter.BufferedBody()
-				}
-				s.noteKeyServingProvider(matchedKey.ID, providerID)
-				if !providerIndexMode {
-					s.setSessionPinFor(sessionKey, providerID, s.sessionPinTTL(matchedKey.ScheduleMode))
-				}
-				served = true
-				qoderBlameBucketFrom(r.Context()).flush(s)
-				s.noteProviderUsage(providerID, usage)
-				noteScheduleAttempt(r.Context(), monitor.RequestAttempt{ProviderID: providerID, Model: attemptModel, Status: status, Ms: elapsed, Reason: attemptReasonServed})
-				return status, usage, respBody, nativeDecision, attemptModel, nil
-			}
-			if nativeWriter.deferring() {
-				nativeWriter.Discard()
-				detail := fmt.Sprintf("status=%d", status)
-				if nativeErr != nil {
-					detail += " err=" + truncateReason(nativeErr.Error())
-				} else if len(body) > 0 {
-					detail += " body=" + truncateReason(string(body))
-				}
-				s.logs.AddApp("warn", "native protocol pass-through failed, retrying conversion", fmt.Sprintf(
-					"key=%s provider=%s client=%s %s", matchedKey.ID, providerID, clientProtocol, detail))
-				errText := ""
-				if nativeErr != nil {
-					errText = nativeErr.Error()
-				}
-				noteScheduleAttempt(r.Context(), monitor.RequestAttempt{
-					ProviderID: providerID, Model: attemptModel, Status: status, Ms: elapsed,
-					Reason:   attemptReasonNativePassthroughFail,
-					Error:    truncateReason(firstNonEmpty(errText, string(body))),
-					Deferred: true,
-				})
-				markTimingFlag(r.Context(), timingFlagFailoverRetry)
-				if t := requestTimingFrom(r.Context()); t != nil {
-					t.resetUpstreamMarks()
-				}
-				// 落到下面的转换尝试：同一个 provider，按它声明的协议再发一次。
-			} else {
-				// 已经开始向客户端写（流已提交），不能再换请求形状重放。
-				nativeWriter.FlushError()
-				if nativeErr == nil {
-					nativeErr = fmt.Errorf("native pass-through ended with HTTP %d", status)
-				}
-				s.applyProviderFailoverOutcomeForModelCtx(r.Context(), providerID, attemptModel, status, body, nativeWriter.UpstreamHeader("Retry-After"), nativeErr)
-				noteScheduleAttempt(r.Context(), monitor.RequestAttempt{
-					ProviderID: providerID, Model: attemptModel, Status: status, Ms: elapsed,
-					Reason: attemptReasonNativePassthroughFail, Error: truncateReason(nativeErr.Error()),
-				})
-				return status, usage, body, nativeDecision, attemptModel, nativeErr
 			}
 		}
 
+		// Context compaction is reaction-only: send the client's history as it
+		// came, and compact once only if the upstream rejects it as too large
+		// (see the 400 branch below). Proactively summarizing a history that
+		// fits throws away prompt-cache hits and adds a whole extra upstream
+		// call per turn; the cheap estimator cannot tell the difference.
 		autoCompactAvailable := canAutoCompactResponses(r, req, clientProtocol)
-		if autoCompactAvailable {
-			if compacted, ok := s.preflightContextCompactIfNeeded(r, req, clientProtocol, route, decision, matchedKey, gatewayKeyMatched, attemptModel, attemptProvider); ok {
-				req = compacted
-				r = r.WithContext(withContextCompactRetry(r.Context()))
-				requestModel, _ = req["model"].(string)
-				i = -1
-				sameNodeRetries = 0
-				continue
+		hasProtocolFallback := len(protocolPlan) > 1
+		canDefer := i < len(attempts)-1 || autoCompactAvailable || hasProtocolFallback
+		writer := newFailoverResponseWriter(w, canDefer)
+		activeProtocol := domain.Protocol("")
+		if len(protocolPlan) > 0 {
+			activeProtocol = protocolPlan[0].protocol
+		}
+		executeR := r
+		if activeProtocol != "" {
+			executeR = r.WithContext(withForcedUpstreamProtocol(r.Context(), activeProtocol))
+		}
+		timer := startAttempt()
+		status, usage, body, execErr := s.executeProtocolFlow(writer, executeR, route, attemptDecision, attemptModel, attemptReq, clientProtocol, skipIncomingAuth)
+		elapsed := timer.millis()
+		firstProtocol := activeProtocol
+		firstStatus := status
+		firstElapsed := elapsed
+		protocolFallbackUsed := false
+		if len(protocolPlan) > 0 && (execErr != nil || status >= http.StatusBadRequest) {
+			failureClass := classifyProtocolAttemptResult(status, body, execErr)
+			if protocolFailureSwitchable(failureClass) {
+				nextRetry, streak := s.modelProtocols.recordProtocolFailure(attemptProvider, attemptModel, clientProtocol, activeProtocol, protocolCapability, failureClass)
+				s.logs.AddApp("warn", "model protocol marked unhealthy", fmt.Sprintf(
+					"key=%s provider=%s model=%s protocol=%s class=%s streak=%d next_probe=%s",
+					matchedKey.ID, providerID, attemptModel, activeProtocol, failureClass, streak, nextRetry.Format(time.RFC3339)))
+				if len(protocolPlan) > 1 && writer.deferring() && canDefer && !isRequestContextCanceled(execErr) {
+					nextProtocol := protocolPlan[1].protocol
+					writer.Discard()
+					altCanDefer := i < len(attempts)-1 || autoCompactAvailable
+					altWriter := newFailoverResponseWriter(w, altCanDefer)
+					altDecision := decisionForUpstreamProtocol(attemptDecision, clientProtocol, nextProtocol)
+					altReq := cloneRequestMap(attemptReq)
+					altR := r.WithContext(withForcedUpstreamProtocol(r.Context(), nextProtocol))
+					altTimer := startAttempt()
+					altStatus, altUsage, altBody, altErr := s.executeProtocolFlow(altWriter, altR, route, altDecision, attemptModel, altReq, clientProtocol, skipIncomingAuth)
+					altElapsed := altTimer.millis()
+					if altErr != nil || altStatus >= http.StatusBadRequest {
+						altClass := classifyProtocolAttemptResult(altStatus, altBody, altErr)
+						if protocolFailureSwitchable(altClass) {
+							altNextRetry, altStreak := s.modelProtocols.recordProtocolFailure(attemptProvider, attemptModel, clientProtocol, nextProtocol, protocolCapability, altClass)
+							s.logs.AddApp("warn", "model protocol marked unhealthy", fmt.Sprintf(
+								"key=%s provider=%s model=%s protocol=%s class=%s streak=%d next_probe=%s",
+								matchedKey.ID, providerID, attemptModel, nextProtocol, altClass, altStreak, altNextRetry.Format(time.RFC3339)))
+						}
+					}
+					writer = altWriter
+					attemptDecision = altDecision
+					status, usage, body, execErr = altStatus, altUsage, altBody, altErr
+					elapsed = altElapsed
+					activeProtocol = nextProtocol
+					canDefer = altCanDefer
+					protocolFallbackUsed = true
+					// 这里不能把 altR 赋给 r：forcedUpstreamProtocol 只应作用于本次回退尝试，
+					// 否则同一条链继续切到下一个 Provider 时会误带上一家的协议。
+					markTimingFlag(r.Context(), timingFlagFailoverRetry)
+					if t := requestTimingFrom(r.Context()); t != nil {
+						t.resetUpstreamMarks()
+					}
+					s.logs.AddApp("info", "model protocol fallback", fmt.Sprintf(
+						"key=%s provider=%s model=%s from=%s to=%s class=%s", matchedKey.ID, providerID, attemptModel, firstProtocol, nextProtocol, failureClass))
+					// 轨迹记录的是被丢弃的第一次协议尝试；第二次尝试若成功会在本循环末尾
+					// 记为 served，若失败则由常规失效转移逻辑继续记录。
+					noteScheduleAttempt(r.Context(), monitor.RequestAttempt{
+						ProviderID: providerID, Model: attemptModel, Status: firstStatus, Ms: firstElapsed,
+						Reason: attemptReasonProtocolFallback, Deferred: true,
+						Error: truncateReason(fmt.Sprintf("switched %s -> %s after %s", firstProtocol, nextProtocol, failureClass)),
+					})
+				}
 			}
 		}
-		canDefer := i < len(attempts)-1 || autoCompactAvailable
-		writer := newFailoverResponseWriter(w, canDefer)
-		timer := startAttempt()
-		status, usage, body, execErr := s.executeProtocolFlow(writer, r, route, attemptDecision, attemptModel, attemptReq, clientProtocol, skipIncomingAuth)
-		elapsed := timer.millis()
+		if !protocolFallbackUsed && (execErr != nil || status >= http.StatusBadRequest) && i >= len(attempts)-1 && !autoCompactAvailable {
+			canDefer = false
+			writer.canDefer = false
+		}
 		if execErr != nil {
 			// Keep the attempt's body: a refusal that was held back (nothing
 			// written yet) is what the last attempt answers with.
@@ -1913,7 +2018,7 @@ func (s *Server) executeProtocolFlowWithFailover(
 			// and replay the same turn before burning the rest of the chain.
 			refusalText := strings.ToLower(strings.TrimSpace(string(body) + " " + errText(execErr)))
 			if contextWindowRefusalText(refusalText) && writer.deferring() && autoCompactAvailable {
-				if compacted, ok := s.compactResponsesRequestForRetry(r, req, clientProtocol, route, decision, matchedKey, gatewayKeyMatched, model); ok {
+				if compacted, ok := s.compactResponsesRequestForRetry(r, req, clientProtocol, route, attemptDecision, matchedKey, gatewayKeyMatched, model); ok {
 					writer.Discard()
 					// The compact sub-call used the same timing carrier; clear
 					// its upstream marks before replaying the real turn.
@@ -2080,7 +2185,7 @@ func (s *Server) executeProtocolFlowWithFailover(
 		// the same turn before the generic failover/refusal handling.
 		if canDefer && status >= http.StatusBadRequest && autoCompactAvailable &&
 			contextWindowRefusalText(strings.ToLower(summarizeUpstreamHTTPError(status, respBody))) {
-			if compacted, ok := s.compactResponsesRequestForRetry(r, req, clientProtocol, route, decision, matchedKey, gatewayKeyMatched, model); ok {
+			if compacted, ok := s.compactResponsesRequestForRetry(r, req, clientProtocol, route, attemptDecision, matchedKey, gatewayKeyMatched, model); ok {
 				writer.Discard()
 				markTimingFlag(r.Context(), timingFlagContextCompactRetry)
 				if t := requestTimingFrom(r.Context()); t != nil {
@@ -2159,6 +2264,13 @@ func (s *Server) executeProtocolFlowWithFailover(
 		// not an answer: pinning the conversation to it would keep sending the
 		// next turns to an account that just refused this one.
 		if !attemptFailoverWorthy {
+			if len(protocolPlan) > 0 && activeProtocol != "" && status >= http.StatusOK && status < http.StatusMultipleChoices {
+				changed := s.modelProtocols.recordProtocolSuccess(attemptProvider, attemptModel, clientProtocol, activeProtocol, protocolCapability, protocolSessionID)
+				if changed {
+					s.logs.AddApp("info", "model protocol stabilized", fmt.Sprintf(
+						"key=%s provider=%s model=%s protocol=%s capability=%s", matchedKey.ID, providerID, attemptModel, activeProtocol, protocolCapability))
+				}
+			}
 			if !providerIndexMode {
 				s.setSessionPinFor(sessionKey, providerID, s.sessionPinTTL(matchedKey.ScheduleMode))
 			}

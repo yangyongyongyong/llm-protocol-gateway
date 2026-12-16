@@ -200,3 +200,28 @@ theme = "dark"
 		t.Fatalf("desktop 段丢了：\n%s", got)
 	}
 }
+
+// A stale dotted model_providers.<id> assignment outside the managed block
+// used to cause duplicate key, making Codex reject config.toml and ignore the
+// custom model catalog (reporting "Model metadata for p1[1m] not found").
+func TestApplyCodexRemovesStaleDottedProviderOutsideBlock(t *testing.T) {
+	home := withHome(t)
+	path := codexPath(t, home)
+	writeFile(t, path, `model_providers.key1 = { name = "key1", base_url = "http://127.0.0.1:18093/openai/v1", wire_api = "responses" }
+
+personality = "pragmatic"
+`)
+	if _, err := ApplyCodex(codexEndpoint()); err != nil {
+		t.Fatalf("ApplyCodex: %v", err)
+	}
+	text := readFile(t, path)
+	if strings.Contains(text, "model_providers.key1") {
+		t.Fatalf("stale dotted provider survived:\n%s", text)
+	}
+	if got := strings.Count(text, "model_providers."); got != 1 {
+		t.Fatalf("should keep only the managed provider block (%d occurrences):\n%s", got, text)
+	}
+	if !strings.Contains(text, `personality = "pragmatic"`) {
+		t.Fatalf("unrelated top-level key was removed:\n%s", text)
+	}
+}

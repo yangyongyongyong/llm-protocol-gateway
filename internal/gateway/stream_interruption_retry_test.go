@@ -3,6 +3,7 @@ package gateway
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -356,12 +357,20 @@ func TestUpstreamStreamInterruptedResponse(t *testing.T) {
 			t.Fatalf("partial body taken for complete: %q", body)
 		}
 	}
-	// A body that is not a stream has no closing frame to wait for; a heartbeat
-	// alone is a live stream that stops before its first event.
-	for _, body := range []string{": ping\n\n", `{"choices":[]}`} {
+	// A non-SSE JSON body has no closing frame to wait for. A heartbeat alone is
+	// different: it opens an SSE stream and then stops before its first event,
+	// which is exactly the proxy "created → ping → EOF" failure and must be
+	// reported as interrupted, not as a successful empty response.
+	for _, body := range []string{`{"choices":[]}`} {
 		if !closesUpstreamStream([]byte(body)) {
 			t.Fatalf("a body that never spoke SSE has nothing to close: %q", body)
 		}
+	}
+	if closesUpstreamStream([]byte(": ping\n\n")) {
+		t.Fatal("a heartbeat-only SSE body must not look complete")
+	}
+	if !closesUpstreamStream([]byte(": ping\n\ndata: {\"type\":\"response.completed\"}\n\n")) {
+		t.Fatal("a heartbeat followed by a terminal event must look complete")
 	}
 }
 
@@ -502,5 +511,22 @@ func TestClaudeReplayClosesOnlyBlocksLeftOpen(t *testing.T) {
 	}
 	if !strings.Contains(out, "event: error") || !strings.Contains(out, "event: message_stop") {
 		t.Fatalf("turn not ended: %q", out)
+	}
+}
+
+// A stream cut by the client's own cancellation is not a provider failure.
+// The interruption error must keep the coarse interruption match while still
+// exposing context.Canceled to failover classification.
+func TestUpstreamStreamInterruptionKeepsCanceledCause(t *testing.T) {
+	t.Parallel()
+	err := newUpstreamStreamInterruption(context.Canceled, 16620)
+	if !isUpstreamStreamInterruption(err) {
+		t.Fatalf("still an interruption expected: %v", err)
+	}
+	if !isRequestContextCanceled(err) {
+		t.Fatalf("canceled cause lost through interruption wrapper: %v", err)
+	}
+	if class, reason := classifyProviderFailover(0, nil, err, nil); class != failoverNone || reason != "client_canceled" {
+		t.Fatalf("client cancel classified as %v/%s, want none/client_canceled", class, reason)
 	}
 }

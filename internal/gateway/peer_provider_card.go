@@ -223,6 +223,27 @@ func (s *Server) peerProviderUsageFor(provider domain.Provider) *domain.PeerProv
 		}
 		return usage("OpenCode Go 套餐额度", report.FetchedAt, buckets)
 
+	case isCommandCodeProvider(provider):
+		value, ok := cached("command-code")
+		report, typeOK := value.(CommandCodeUsageReport)
+		if !ok || !typeOK || !report.Available {
+			return nil
+		}
+		var buckets []domain.PeerProviderUsageBucket
+		for _, item := range []struct {
+			label  string
+			bucket *CommandCodeUsageBucket
+		}{{"5 小时额度", report.FiveHour}, {"周额度", report.Weekly}, {"月额度", report.Monthly}} {
+			if item.bucket != nil {
+				buckets = append(buckets, domain.PeerProviderUsageBucket{Label: item.label, Utilization: item.bucket.Utilization, ResetsAt: item.bucket.ResetsAt})
+			}
+		}
+		result := usage("Command Code 套餐额度", report.FetchedAt, buckets)
+		if result != nil {
+			result.Plan = report.Plan
+		}
+		return result
+
 	case provider.ClaudeOAuth != nil:
 		value, ok := cached("claude")
 		report, typeOK := value.(ClaudeOAuthUsageReport)

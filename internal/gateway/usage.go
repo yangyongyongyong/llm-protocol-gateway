@@ -141,6 +141,15 @@ func openAIUsageFromMap(usage map[string]any) TokenUsage {
 	promptTokens := int64FromAny(usage["prompt_tokens"])
 	cacheRead := int64(cacheHitTokenCount(usage))
 	cacheCreation := int64FromAny(usage["cache_creation_input_tokens"])
+	// OpenCode Go 把缓存明细放在 usage.opencode.tokens 里：标准字段缺失或为 0 时
+	// 从这里补齐，缓存写（cache_write_5m/1h）也才有数可记。
+	openCodeRead, openCodeWrite := openCodeUsageTokenCache(usage)
+	if cacheRead == 0 && openCodeRead > 0 {
+		cacheRead = openCodeRead
+	}
+	if cacheCreation == 0 && openCodeWrite > 0 {
+		cacheCreation = openCodeWrite
+	}
 	cacheMiss := int64FromAny(usage["prompt_cache_miss_tokens"])
 	return (TokenUsage{
 		InputTokens:      normalizeInclusiveInputTokens(promptTokens, cacheRead, cacheCreation, cacheMiss),
@@ -148,6 +157,27 @@ func openAIUsageFromMap(usage map[string]any) TokenUsage {
 		CacheTokens:      cacheRead,
 		CacheWriteTokens: cacheCreation,
 	}).withReportedZero(usage, "prompt_tokens", "completion_tokens")
+}
+
+// openCodeUsageTokenCache reads OpenCode Go's vendor-specific cache breakdown:
+// usage.opencode.tokens.cache_read is the cache-read portion, while
+// cache_write_5m / cache_write_1h are the cache-creation portions (already
+// included in the reported input count, like Anthropic's cache_creation_input_tokens).
+func openCodeUsageTokenCache(usage map[string]any) (cacheRead, cacheWrite int64) {
+	if usage == nil {
+		return 0, 0
+	}
+	openCode, ok := usage["opencode"].(map[string]any)
+	if !ok {
+		return 0, 0
+	}
+	tokens, ok := openCode["tokens"].(map[string]any)
+	if !ok {
+		return 0, 0
+	}
+	cacheRead = int64FromAny(tokens["cache_read"])
+	cacheWrite = int64FromAny(tokens["cache_write_5m"]) + int64FromAny(tokens["cache_write_1h"])
+	return cacheRead, cacheWrite
 }
 
 // usageEvent decodes only what the fold needs out of one streamed event: its
@@ -420,7 +450,7 @@ func parseResponsesUsageJSON(body []byte) TokenUsage {
 func responsesUsageFromPayload(payload map[string]any) TokenUsage {
 	usageValue, ok := payload["usage"].(map[string]any)
 	if !ok {
-		if response, ok := payload["response"].(map[string]any); ok {
+		if response, hasResponse := payload["response"].(map[string]any); hasResponse {
 			usageValue, ok = response["usage"].(map[string]any)
 		}
 	}
@@ -443,10 +473,19 @@ func responsesUsageFromUsageMap(usageValue map[string]any) TokenUsage {
 	if details, ok := usageValue["input_tokens_details"].(map[string]any); ok {
 		cacheTokens = int64FromAny(details["cached_tokens"])
 	}
+	cacheCreation := int64(0)
+	openCodeRead, openCodeWrite := openCodeUsageTokenCache(usageValue)
+	if cacheTokens == 0 && openCodeRead > 0 {
+		cacheTokens = openCodeRead
+	}
+	if openCodeWrite > 0 {
+		cacheCreation = openCodeWrite
+	}
 	return (TokenUsage{
-		InputTokens:  normalizeInclusiveInputTokens(inputTokens, cacheTokens, 0, 0),
-		OutputTokens: int64FromAny(usageValue["output_tokens"]),
-		CacheTokens:  cacheTokens,
+		InputTokens:      normalizeInclusiveInputTokens(inputTokens, cacheTokens, cacheCreation, 0),
+		OutputTokens:     int64FromAny(usageValue["output_tokens"]),
+		CacheTokens:      cacheTokens,
+		CacheWriteTokens: cacheCreation,
 	}).withReportedZero(usageValue, "input_tokens", "output_tokens")
 }
 

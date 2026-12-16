@@ -116,6 +116,16 @@ func (e *upstreamStreamInterruptionError) Error() string {
 // question "was this an interruption?".
 func (e *upstreamStreamInterruptionError) Unwrap() error { return errUpstreamStreamInterrupted }
 
+// Is keeps the coarse interruption match while still letting errors.Is see a
+// canceled/deadline cause. A client that disconnects mid-stream is not a
+// provider failure, and the wrapped cause is exactly what tells them apart.
+func (e *upstreamStreamInterruptionError) Is(target error) bool {
+	if target == errUpstreamStreamInterrupted {
+		return true
+	}
+	return e.cause != nil && errors.Is(e.cause, target)
+}
+
 // countingReader remembers how much of the upstream body a converter consumed,
 // so an interruption can say whether anything at all arrived (a drop before the
 // first frame is an empty stream, retryable on the same provider).

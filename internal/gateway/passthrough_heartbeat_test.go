@@ -135,3 +135,53 @@ func TestClientGoneReleasesTheProviderSlotQuickly(t *testing.T) {
 		t.Fatalf("the maxConcurrentRequests=1 account refused the next request with 429: the slot is still held by a handler parked in the silent upstream read")
 	}
 }
+
+// TestPassthroughOpeningWriterSkipsHeartbeatMidFrame 验证透传链在半帧期间
+// （未结束完整 JSON / 刚写完 event: 行）跳过 : ping，只在流开始前或完整 SSE
+// 帧边界处发出心跳，避免把 : ping 插进 JSON 导致客户端报 malformed stream。
+func TestPassthroughOpeningWriterSkipsHeartbeatMidFrame(t *testing.T) {
+	recorder := newSyncRecorder()
+	opening := &passThroughOpeningWriter{
+		w:     recorder,
+		limit: passThroughLogBufferMax,
+		tee:   &streamTee{limitedBuffer: &limitedBuffer{max: passThroughLogBufferMax}},
+	}
+	opening.end = &streamEndReader{}
+	hw := newSSEHeartbeatResponseWriter(opening)
+
+	// 1) 首字节未到之前允许发心跳（保活等待首包）。
+	if err := hw.WriteSSEHeartbeat(); err != nil {
+		t.Fatalf("pre-stream heartbeat: %v", err)
+	}
+
+	// 2) 写到半行 JSON（类似固定 16KB 读块截断），此时心跳必须跳过。
+	half := "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"thinking\":\"abc"
+	if _, err := hw.Write([]byte(half)); err != nil {
+		t.Fatalf("write half: %v", err)
+	}
+	if err := hw.WriteSSEHeartbeat(); err != nil {
+		t.Fatalf("mid-json heartbeat: %v", err)
+	}
+
+	// 3) 补全当前帧并跨写回一个完整的 CRLF 结尾，只差半个 event: 行时仍不能插心跳。
+	if _, err := hw.Write([]byte("\"}}\r\n\r\nevent: message_delta\r\n")); err != nil {
+		t.Fatalf("write event line only: %v", err)
+	}
+	if err := hw.WriteSSEHeartbeat(); err != nil {
+		t.Fatalf("between event and data heartbeat: %v", err)
+	}
+
+	// 4) 完成整帧（以 \r\n\r\n 结束）后，下一次心跳可以正常发出。
+	if _, err := hw.Write([]byte("data: {\"type\":\"message_delta\"}\r\n\r\n")); err != nil {
+		t.Fatalf("write complete frame: %v", err)
+	}
+	if err := hw.WriteSSEHeartbeat(); err != nil {
+		t.Fatalf("post-frame heartbeat: %v", err)
+	}
+
+	_, body := recorder.snapshot()
+	want := ": ping\n\n" + half + "\"}}\r\n\r\nevent: message_delta\r\ndata: {\"type\":\"message_delta\"}\r\n\r\n: ping\n\n"
+	if body != want {
+		t.Fatalf("heartbeat placement mismatch:\ngot:  %q\nwant: %q", body, want)
+	}
+}

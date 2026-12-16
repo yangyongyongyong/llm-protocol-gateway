@@ -217,6 +217,10 @@ func (s *Store) migrate() error {
 		// rtk_compress: provider-level switch for gateway-side tool-result
 		// compression (see domain.Provider.RTKCompress).
 		{"rtk_compress", "INTEGER NOT NULL DEFAULT 0"},
+		// responses_tool_schema_patch: opt-in repair of Responses tool schemas
+		// (see domain.Provider.ResponsesToolSchemaPatch). Off by default so
+		// pass-through leaves tool schemas alone.
+		{"responses_tool_schema_patch", "INTEGER NOT NULL DEFAULT 0"},
 		// checkin_enabled: the per-subscription daily check-in switch (see
 		// domain.Provider.CheckinEnabled). Off by default, so no existing
 		// install starts pressing 签到 on its accounts.
@@ -241,6 +245,7 @@ func (s *Store) migrate() error {
 		// （见 domain.Provider.ProtocolSupport）。由创建/改 baseUrl 之后的后台
 		// 探测写下；'' 表示还没探过。
 		{"protocol_support", "TEXT NOT NULL DEFAULT ''"},
+		{"protocol_endpoints", "TEXT NOT NULL DEFAULT ''"},
 		{"protocol_probed_at", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, column := range oauthColumns {
@@ -865,6 +870,11 @@ func (s *Store) Save(state domain.GatewayState) error {
 		if provider.RTKCompress {
 			rtkCompress = 1
 		}
+		responsesToolSchemaPatch := 0
+		if provider.ResponsesToolSchemaPatch {
+			responsesToolSchemaPatch = 1
+		}
+		protocolEndpointsJSON := encodeProviderProtocolEndpoints(provider.ProtocolEndpoints)
 		checkinEnabled := 0
 		if provider.CheckinEnabled {
 			checkinEnabled = 1
@@ -883,17 +893,17 @@ func (s *Store) Save(state domain.GatewayState) error {
 		if _, err := tx.Exec(`INSERT INTO providers
 			(id, name, protocol, base_url, api_key_source, default_model, default_thinking_depth, health_status, auth_header, extra_endpoint, position,
 			 auth_type, oauth_access_token, oauth_refresh_token, oauth_expires_at, oauth_scope, oauth_account_label, owner_user_id, disabled, rtk_compress,
-			 checkin_enabled, first_packet_timeout_sec, max_concurrent_requests, queue_wait_seconds, requests_per_minute, lane_group,
-			 protocol_support, protocol_probed_at,
+			 responses_tool_schema_patch, checkin_enabled, first_packet_timeout_sec, max_concurrent_requests, queue_wait_seconds, requests_per_minute, lane_group,
+			 protocol_support, protocol_endpoints, protocol_probed_at,
 			 self_reg_token_hash, self_reg_token_preview, self_reg_created_at, self_reg_last_seen_at, deleted, deleted_at,
 			 coding_plan_provider, team_organization_id, team_project_id, oauth_user_id, oauth_domain, oauth_json)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			provider.ID, provider.Name, string(provider.Protocol), provider.BaseURL, provider.APIKeySource,
 			provider.DefaultModel, provider.DefaultThinkingDepth, provider.HealthStatus, provider.AuthHeader,
 			provider.ExtraEndpoint, pIndex,
 			provider.AuthType, accessToken, refreshToken, expiresAt, scope, accountLabel, provider.OwnerUserID, disabled, rtkCompress,
-			checkinEnabled, provider.FirstPacketTimeoutSec, provider.MaxConcurrentRequests, provider.QueueWaitSeconds, provider.RequestsPerMinute,
-			provider.LaneGroup, encodeProviderIDList(provider.ProtocolSupport), strings.TrimSpace(provider.ProtocolProbedAt),
+			responsesToolSchemaPatch, checkinEnabled, provider.FirstPacketTimeoutSec, provider.MaxConcurrentRequests, provider.QueueWaitSeconds, provider.RequestsPerMinute,
+			provider.LaneGroup, encodeProviderIDList(provider.ProtocolSupport), protocolEndpointsJSON, strings.TrimSpace(provider.ProtocolProbedAt),
 			selfRegTokenHash, selfRegTokenPreview, selfRegCreatedAt, selfRegLastSeenAt, deleted, provider.DeletedAt,
 			provider.CodingPlanProvider, provider.TeamOrganizationID, provider.TeamProjectID, userID, authDomain, authJSON); err != nil {
 			return err
@@ -1096,8 +1106,8 @@ func (s *Store) Save(state domain.GatewayState) error {
 func (s *Store) loadProviders() ([]domain.Provider, error) {
 	rows, err := s.reader().Query(`SELECT id, name, protocol, base_url, api_key_source, default_model, default_thinking_depth, health_status, auth_header, extra_endpoint,
 		auth_type, oauth_access_token, oauth_refresh_token, oauth_expires_at, oauth_scope, oauth_account_label, owner_user_id, disabled, rtk_compress,
-		checkin_enabled, first_packet_timeout_sec, max_concurrent_requests, queue_wait_seconds, requests_per_minute, lane_group,
-		protocol_support, protocol_probed_at,
+		responses_tool_schema_patch, checkin_enabled, first_packet_timeout_sec, max_concurrent_requests, queue_wait_seconds, requests_per_minute, lane_group,
+		protocol_support, protocol_endpoints, protocol_probed_at,
 		self_reg_token_hash, self_reg_token_preview, self_reg_created_at, self_reg_last_seen_at, deleted, deleted_at,
 		coding_plan_provider, team_organization_id, team_project_id, oauth_user_id, oauth_domain, oauth_json
 		FROM providers ORDER BY position, id`)
@@ -1110,17 +1120,17 @@ func (s *Store) loadProviders() ([]domain.Provider, error) {
 		var protocol string
 		var accessToken, refreshToken, expiresAt, scope, accountLabel string
 		var userID, authDomain string
-		var disabled, rtkCompress, checkinEnabled int
+		var disabled, rtkCompress, responsesToolSchemaPatch, checkinEnabled int
 		var selfRegTokenHash, selfRegTokenPreview, selfRegCreatedAt, selfRegLastSeenAt string
 		var deleted int
 		var deletedAt string
 		var codingPlanProvider, teamOrganizationID, teamProjectID string
 		var authJSON string
-		var protocolSupport, protocolProbedAt string
+		var protocolSupport, protocolEndpoints, protocolProbedAt string
 		if err := rows.Scan(&p.ID, &p.Name, &protocol, &p.BaseURL, &p.APIKeySource, &p.DefaultModel, &p.DefaultThinkingDepth, &p.HealthStatus, &p.AuthHeader, &p.ExtraEndpoint,
 			&p.AuthType, &accessToken, &refreshToken, &expiresAt, &scope, &accountLabel, &p.OwnerUserID, &disabled, &rtkCompress,
-			&checkinEnabled, &p.FirstPacketTimeoutSec, &p.MaxConcurrentRequests, &p.QueueWaitSeconds, &p.RequestsPerMinute, &p.LaneGroup,
-			&protocolSupport, &protocolProbedAt,
+			&responsesToolSchemaPatch, &checkinEnabled, &p.FirstPacketTimeoutSec, &p.MaxConcurrentRequests, &p.QueueWaitSeconds, &p.RequestsPerMinute, &p.LaneGroup,
+			&protocolSupport, &protocolEndpoints, &protocolProbedAt,
 			&selfRegTokenHash, &selfRegTokenPreview, &selfRegCreatedAt, &selfRegLastSeenAt, &deleted, &deletedAt,
 			&codingPlanProvider, &teamOrganizationID, &teamProjectID, &userID, &authDomain, &authJSON); err != nil {
 			_ = rows.Close()
@@ -1128,9 +1138,11 @@ func (s *Store) loadProviders() ([]domain.Provider, error) {
 		}
 		p.Protocol = domain.Protocol(protocol)
 		p.ProtocolSupport = decodeProviderIDList(protocolSupport)
+		p.ProtocolEndpoints = decodeProviderProtocolEndpoints(protocolEndpoints)
 		p.ProtocolProbedAt = strings.TrimSpace(protocolProbedAt)
 		p.Disabled = disabled != 0
 		p.RTKCompress = rtkCompress != 0
+		p.ResponsesToolSchemaPatch = responsesToolSchemaPatch != 0
 		p.CheckinEnabled = checkinEnabled != 0
 		p.Deleted = deleted != 0
 		p.DeletedAt = deletedAt
@@ -1557,6 +1569,49 @@ func (s *Store) TouchAPIKey(id string, lastUsedAt string) error {
 // oauth_json column. A credential that cannot be encoded is stored as nothing
 // rather than as a half-written row: the sign-in then simply has to be done
 // again, instead of the gateway silently trusting a truncated session.
+func encodeProviderProtocolEndpoints(endpoints map[string]string) string {
+	clean := make(map[string]string, len(endpoints))
+	for protocol, raw := range endpoints {
+		if protocol = strings.TrimSpace(protocol); protocol == "" {
+			continue
+		}
+		if raw = strings.TrimSpace(raw); raw != "" {
+			clean[protocol] = raw
+		}
+	}
+	if len(clean) == 0 {
+		return ""
+	}
+	raw, err := json.Marshal(clean)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+func decodeProviderProtocolEndpoints(raw string) map[string]string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var endpoints map[string]string
+	if err := json.Unmarshal([]byte(raw), &endpoints); err != nil || len(endpoints) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(endpoints))
+	for protocol, value := range endpoints {
+		if protocol = strings.TrimSpace(protocol); protocol != "" {
+			if value = strings.TrimSpace(value); value != "" {
+				out[protocol] = value
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func marshalProviderCredential(credential any) string {
 	raw, err := json.Marshal(credential)
 	if err != nil {

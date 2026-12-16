@@ -322,6 +322,9 @@ func extractCacheUsage(responseBody []byte) map[string]any {
 	if detailsValue, exists := usage["input_tokens_details"]; exists {
 		result["input_tokens_details"] = detailsValue
 	}
+	if openCodeValue, exists := usage["opencode"]; exists {
+		result["opencode"] = openCodeValue
+	}
 	return result
 }
 
@@ -415,7 +418,7 @@ func (s *Server) testProviderChat(r *http.Request, providerID string, req provid
 	}
 
 	model := providerTestModel(provider, req.Model)
-	if protocol := openCodeGoModelProtocol(provider, model); protocol != "" {
+	if protocol := modelRequiredProtocol(provider, model); protocol != "" {
 		provider.Protocol = protocol
 	}
 

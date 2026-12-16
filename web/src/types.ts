@@ -565,6 +565,22 @@ export type OpenCodeGoUsageReport = {
   monthly?: OpenCodeGoUsageBucket;
 };
 
+export type CommandCodeUsageBucket = {
+  utilization: number;
+  resets_at?: string;
+};
+
+/** Command Code 套餐额度：5 小时、周、月三个窗口，窗口缺失时不补 0。 */
+export type CommandCodeUsageReport = {
+  available: boolean;
+  error?: string;
+  fetchedAt?: string;
+  plan?: string;
+  five_hour?: CommandCodeUsageBucket;
+  weekly?: CommandCodeUsageBucket;
+  monthly?: CommandCodeUsageBucket;
+};
+
 /** DeepSeek 余额：金额为十进制字符串，保持原样不转 number 以免丢精度。 */
 export type DeepSeekBalanceInfo = {
   currency: string;
@@ -711,6 +727,9 @@ export type Provider = {
   // RTK 工具输出压缩开关（管理员，通过 POST /__providers/{id}/rtk 单独切换）：
   // 开启后网关转发前用 rtk pipe 过滤 tool_result 里的命令输出。
   rtkCompress?: boolean;
+  // Responses 工具 schema 补齐开关（通过 POST /__providers/{id}/responses-tool-schema 单独切换）：
+  // 默认关闭；只有上游明确拒绝非 strict 工具时才开启，避免透传路径改写请求体。
+  responsesToolSchemaPatch?: boolean;
   // 首包超时（秒，管理员，通过 POST /__providers/{id}/first-packet-timeout 单独保存）：
   // 网关等这台上游返回响应头的最长时间，超时即换下一个 Provider。0/缺省 = 使用网关默认 600 秒，
   // 且只约束开流前的等待，不会切断已经在输出的回答。
@@ -718,6 +737,9 @@ export type Provider = {
   // 实测这台上游支持哪些线协议（新建/改 baseUrl 后由后台自动探测写下）。
   // 空数组 = 还没探过，不代表"什么都不支持"。
   protocolSupport?: string[];
+  // 按协议覆盖的上游根地址（例如 OpenCode Go 的 Claude 在 /inference/go/anthropic）。
+  // 留空沿用 baseUrl；探测成功后会自动回填实际命中的根地址。
+  protocolEndpoints?: Record<string, string>;
   /** 上次探测时间（RFC3339）；从未探过时为空。 */
   protocolProbedAt?: string;
   // 并发上限与排队等待（管理员，通过 POST /__providers/{id}/concurrency 单独保存）：
@@ -865,6 +887,8 @@ export type Model = {
   /** 上游给用户看的名字；请求仍然只认 id。空表示上游没有别名。 */
   name?: string;
   protocol: Protocol;
+  /** 运维/自定义 Provider 目录为该模型注册的原生上游协议；空表示自动推断。 */
+  nativeProtocol?: Protocol;
   contextLength: number;
   /** 运维给这个模型单独定的上下文窗口；0/缺省 = 按厂商已知值或上游声明值算。
    *  和 contextLength 分开存：后者记录「上游怎么说」，每次目录同步都会重写它。 */
@@ -1635,6 +1659,10 @@ export type ProviderPreset = {
   authType: ProviderConnectKind;
   protocol?: Protocol;
   baseUrl?: string;
+  /** 预设已知的多协议端点；值可填协议根或完整方法 URL，提交时由后端收回根。 */
+  protocolEndpoints?: Partial<Record<Protocol, string>>;
+  /** 预设已知的上游协议能力，用于创建后立即展示和优先原生直通。 */
+  protocolSupport?: Protocol[];
   /** 多租户厂商的可变主机后缀；匹配已有 Provider 时用它认品牌，不写死某个环境域名。 */
   hostSuffix?: string;
   /** 厂商控制台/取密钥入口，sheet 里作为次级信息展示。 */

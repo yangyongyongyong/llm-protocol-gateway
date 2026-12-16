@@ -32,9 +32,11 @@ func TestProviderScriptABIValidation(t *testing.T) {
 	if badLanguage.Valid {
 		t.Fatalf("unsupported language accepted: %+v", badLanguage)
 	}
-	gemini := validateProviderScript(domain.ProviderScript{Source: "print('ok')"}, domain.ProtocolGemini)
-	if gemini.Valid {
-		t.Fatalf("gemini script provider accepted: %+v", gemini)
+	gemini := validateProviderScript(domain.ProviderScript{
+		Source: "PORT = os.environ['PROVIDER_SCRIPT_PORT']; routes = '/v1/models/gemini-x:generateContent'",
+	}, domain.ProtocolGemini)
+	if !gemini.Valid {
+		t.Fatalf("gemini script provider rejected: %+v", gemini)
 	}
 }
 
@@ -70,11 +72,18 @@ func TestProviderScriptPromptCoversOperationalContract(t *testing.T) {
 		"tool_calls",
 		"Retry-After",
 		"/v1/models",
+		"nativeProtocol",
+		"X-Gateway-Session-Id",
+		"禁止删除签名",
+		"/v1/models/{model}:generateContent",
 		"SIGTERM",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("provider script prompt missing %q", want)
 		}
+	}
+	if providerScriptABIVersion != "2" || !strings.Contains(providerScriptABI, "Provider Script ABI v2") {
+		t.Fatalf("native model protocol contract must be ABI v2, got %q", providerScriptABIVersion)
 	}
 }
 

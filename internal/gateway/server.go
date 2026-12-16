@@ -282,6 +282,10 @@ type Server struct {
 	// healthy account. Runtime-only, like providerAvailability.
 	modelAvailability map[modelAvailabilityKey]modelUnavailableState
 
+	// modelProtocols 记录 Provider×模型×客户端协议×能力的短期协议健康状态，
+	// 用于模型原生协议失败后在同 Provider 内做有限回退，并沉淀稳定接口。
+	modelProtocols *modelProtocolRegistry
+
 	// Session affinity (see provider_affinity.go): which provider each
 	// conversation is sticky to. Runtime-only like the availability tracker —
 	// a restart drops the pins and each key's sticky provider takes over.
@@ -366,6 +370,7 @@ func NewServer(router *Router, logs *monitor.Store, stateSaver ...StateSaver) *S
 		providerLoads:           newProviderLoadTracker(),
 		providerLanes:           newProviderLanes(),
 		keyQuota:                newQuotaReservations(),
+		modelProtocols:          newModelProtocolRegistry(),
 		prices:                  &priceTable{rows: map[string]domain.ModelPrice{}},
 		rtk:                     newRTKCompressor(),
 		requestLogRetentionDays: 7,
@@ -432,6 +437,9 @@ func NewServer(router *Router, logs *monitor.Store, stateSaver ...StateSaver) *S
 		}
 		if hs, ok := stateSaver[0].(hostMetricsStore); ok {
 			server.hostMetricStore = hs
+		}
+		if ps, ok := stateSaver[0].(modelProtocolStateStore); ok {
+			server.modelProtocols.attachStore(ps)
 		}
 	}
 	return server
@@ -656,9 +664,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /__providers/{id}/detect-protocols", s.handleDetectProviderProtocols)
 	mux.HandleFunc("POST /__providers/{id}/enabled", s.handleSetProviderEnabled)
 	mux.HandleFunc("POST /__providers/{id}/rtk", s.handleSetProviderRTK)
+	mux.HandleFunc("POST /__providers/{id}/responses-tool-schema", s.handleSetProviderResponsesToolSchema)
 	mux.HandleFunc("POST /__providers/{id}/first-packet-timeout", s.handleSetProviderFirstPacketTimeout)
 	mux.HandleFunc("POST /__providers/{id}/concurrency", s.handleSetProviderConcurrency)
 	mux.HandleFunc("POST /__providers/{id}/model-context", s.handleSetProviderModelContext)
+	mux.HandleFunc("POST /__providers/{id}/model-protocol", s.handleSetProviderModelProtocol)
 	mux.HandleFunc("GET /__prices", s.handleListPrices)
 	mux.HandleFunc("POST /__prices", s.handleSavePrice)
 	mux.HandleFunc("DELETE /__prices/{providerID}/{modelID}", s.handleDeletePrice)
@@ -738,6 +748,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /__providers/{id}/zhipu/usage", s.handleZhipuUsage)
 	mux.HandleFunc("GET /__providers/{id}/deepseek/usage", s.handleDeepSeekBalance)
 	mux.HandleFunc("GET /__providers/{id}/opencode-go/usage", s.handleOpenCodeGoUsage)
+	mux.HandleFunc("GET /__providers/{id}/command-code/usage", s.handleCommandCodeUsage)
 	mux.HandleFunc("DELETE /__providers/{id}", s.handleDeleteProvider)
 	mux.HandleFunc("GET /__providers/deleted", s.handleListDeletedProviders)
 	mux.HandleFunc("POST /__providers/{id}/restore", s.handleRestoreProvider)
@@ -4089,6 +4100,66 @@ func (s *Server) handleOpenCodeGoUsage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, report)
 }
 
+// handleCommandCodeUsage 返回 Command Code 套餐的 5 小时、周和月额度。
+// 它复用统一缓存和串行取数，避免多个标签页同时打 /alpha 控制面。
+func (s *Server) handleCommandCodeUsage(w http.ResponseWriter, r *http.Request) {
+	providerID := r.PathValue("id")
+	if !s.requireProviderAccessForUser(w, r, providerID) {
+		return
+	}
+	provider, err := s.router.ProviderByID(providerID)
+	if err != nil {
+		writeOpenAIError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	if !isCommandCodeProvider(provider) {
+		writeJSON(w, http.StatusOK, CommandCodeUsageReport{Available: false, Error: "provider is not a Command Code provider"})
+		return
+	}
+	if provider.Disabled {
+		writeJSON(w, http.StatusOK, CommandCodeUsageReport{Available: false, Error: "provider disabled"})
+		return
+	}
+	apiKey := resolveProviderAuth(provider)
+	if strings.TrimSpace(apiKey) == "" {
+		writeJSON(w, http.StatusOK, CommandCodeUsageReport{Available: false, Error: "Command Code 未配置 API Key"})
+		return
+	}
+
+	cacheKey := s.oauthUsageCacheKeyFor("command-code", providerID)
+	forceRefresh := strings.EqualFold(r.URL.Query().Get("refresh"), "1") || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
+	if forceRefresh {
+		s.oauthUsageCache.invalidate(cacheKey)
+	} else if cached, ok := s.oauthUsageCache.getAllowStale(cacheKey); ok {
+		if report, ok := cached.(CommandCodeUsageReport); ok {
+			s.maybeRefreshCommandCodeUsageAsync(providerID)
+			writeJSON(w, http.StatusOK, report)
+			return
+		}
+	}
+
+	unlock := s.lockOAuthUsageFetch(cacheKey)
+	defer unlock()
+	if !forceRefresh {
+		if cached, ok := s.oauthUsageCache.get(cacheKey); ok {
+			if report, ok := cached.(CommandCodeUsageReport); ok {
+				writeJSON(w, http.StatusOK, report)
+				return
+			}
+		}
+	}
+
+	report, err := fetchCommandCodeUsage(r.Context(), apiKey)
+	if err != nil {
+		writeJSON(w, http.StatusOK, CommandCodeUsageReport{Available: false, Error: err.Error()})
+		return
+	}
+	if report.Available {
+		s.oauthUsageCache.setForAccount(cacheKey, oauthUsageAccountID(provider), report)
+	}
+	writeJSON(w, http.StatusOK, report)
+}
+
 func (s *Server) handleDeepSeekBalance(w http.ResponseWriter, r *http.Request) {
 	providerID := r.PathValue("id")
 	if !s.requireProviderAccessForUser(w, r, providerID) {
@@ -4271,6 +4342,9 @@ func resolveProviderChatURL(provider domain.Provider, model string) string {
 			return upstreamURL
 		}
 	}
+	if provider.Protocol == domain.ProtocolClaude {
+		return resolveProviderClaudeMessagesURL(provider)
+	}
 	resolvedModel := strings.TrimSpace(model)
 	if resolvedModel == "" {
 		resolvedModel = strings.TrimSpace(provider.DefaultModel)
@@ -4278,21 +4352,34 @@ func resolveProviderChatURL(provider domain.Provider, model string) string {
 	if resolvedModel == "" {
 		resolvedModel = "request-model-not-set"
 	}
-	upstreamURL := strings.ReplaceAll(strings.TrimSpace(provider.BaseURL), "{model}", resolvedModel)
-	lowerURL := strings.ToLower(upstreamURL)
-	if provider.Protocol == domain.ProtocolOpenAIChat && !strings.Contains(lowerURL, "/chat/completions") && !strings.Contains(provider.BaseURL, "{model}") {
-		upstreamURL = strings.TrimRight(upstreamURL, "/") + "/chat/completions"
+	baseURL := strings.TrimSpace(provider.BaseURL)
+	explicitChatRoot := providerProtocolEndpointRoot(provider, domain.ProtocolOpenAIChat)
+	// The protocol endpoint that matches the provider's own Protocol wins. A
+	// Responses provider that also has an explicit openai_chat root (common
+	// after a probe persisted both, or on an aggregator that serves both paths
+	// from one root) must still hit /responses; taking the chat root first used
+	// to append /chat/completions and then /responses, yielding a 404 path like
+	// /provider/v1/chat/completions/responses.
+	if provider.Protocol == domain.ProtocolOpenAIResponses {
+		if root := providerProtocolEndpointRoot(provider, domain.ProtocolOpenAIResponses); root != "" {
+			baseURL = root
+		}
+		explicitChatRoot = ""
+	} else if explicitChatRoot != "" {
+		baseURL = explicitChatRoot
 	}
+	upstreamURL := strings.ReplaceAll(baseURL, "{model}", resolvedModel)
+	lowerURL := strings.ToLower(upstreamURL)
 	// Responses providers need the same path completion as the forwarding path
 	// (resolveProviderResponsesURL); without it a bare base URL 404s.
-	if provider.Protocol == domain.ProtocolOpenAIResponses && !strings.Contains(lowerURL, "/responses") && !strings.Contains(provider.BaseURL, "{model}") {
-		upstreamURL = strings.TrimRight(upstreamURL, "/") + "/responses"
+	if provider.Protocol == domain.ProtocolOpenAIResponses {
+		if !strings.Contains(lowerURL, "/responses") && !strings.Contains(baseURL, "{model}") {
+			upstreamURL = strings.TrimRight(upstreamURL, "/") + "/responses"
+		}
+		return upstreamURL
 	}
-	// Claude 也要补，理由与上面两条一样：真实转发路径（sendClaudeMessagesUpstream /
-	// executeClaudeMessagesHTTP）都补 /messages，只有这里漏了，于是「对话测试」
-	// 打到一个裸 base URL 上换回 404 —— 测出来的是路径不存在，不是 provider 有病。
-	if provider.Protocol == domain.ProtocolClaude && !strings.Contains(lowerURL, "/messages") && !strings.Contains(provider.BaseURL, "{model}") {
-		upstreamURL = strings.TrimRight(upstreamURL, "/") + "/messages"
+	if (provider.Protocol == domain.ProtocolOpenAIChat || explicitChatRoot != "") && !strings.Contains(lowerURL, "/chat/completions") && !strings.Contains(baseURL, "{model}") {
+		upstreamURL = strings.TrimRight(upstreamURL, "/") + "/chat/completions"
 	}
 	return upstreamURL
 }
@@ -6210,17 +6297,7 @@ func (s *Server) proxyClaudeCountTokens(r *http.Request, provider domain.Provide
 			return 0, nil, err
 		}
 	} else {
-		upstreamURL := strings.TrimSpace(provider.BaseURL)
-		if upstreamURL == "" {
-			upstreamURL = claudeCountTokensURL
-		} else if !strings.Contains(strings.ToLower(upstreamURL), "count_tokens") {
-			upstreamURL = strings.TrimRight(upstreamURL, "/")
-			if strings.HasSuffix(strings.ToLower(upstreamURL), "/messages") {
-				upstreamURL += "/count_tokens"
-			} else {
-				upstreamURL += "/v1/messages/count_tokens"
-			}
-		}
+		upstreamURL := resolveProviderClaudeCountTokensURL(provider)
 		request, err = http.NewRequestWithContext(r.Context(), http.MethodPost, upstreamURL, bytes.NewReader(body))
 		if err != nil {
 			return 0, nil, err
@@ -6656,11 +6733,14 @@ func parseModelsResponse(body []byte, provider domain.Provider) ([]domain.Model,
 	// 就只剩默认值。都读到，取最大的那个当声明值。
 	var payload struct {
 		Data []struct {
-			ID             string `json:"id"`
-			ContextLength  int    `json:"context_length"`
-			ContextWindow  int    `json:"context_window"`
-			MaxInputTokens int    `json:"max_input_tokens"`
-			Limit          struct {
+			ID                  string `json:"id"`
+			Protocol            string `json:"protocol"`
+			NativeProtocol      string `json:"nativeProtocol"`
+			NativeProtocolSnake string `json:"native_protocol"`
+			ContextLength       int    `json:"context_length"`
+			ContextWindow       int    `json:"context_window"`
+			MaxInputTokens      int    `json:"max_input_tokens"`
+			Limit               struct {
 				Context int `json:"context"`
 				Input   int `json:"input"`
 				Output  int `json:"output"`
@@ -6681,7 +6761,22 @@ func parseModelsResponse(body []byte, provider domain.Provider) ([]domain.Model,
 		limitCtx := max(item.Limit.Input, item.Limit.Context)
 		reported := max(item.ContextLength, max(item.ContextWindow, max(item.MaxInputTokens, limitCtx)))
 		contextLength := resolveModelContextLength(id, reported)
-		models = append(models, domain.Model{ID: id, ProviderID: provider.ID, Protocol: provider.Protocol, ContextLength: contextLength, InMenu: true})
+		nativeProtocol := domain.Protocol("")
+		rawProtocol := firstNonEmpty(item.Protocol, item.NativeProtocol, item.NativeProtocolSnake)
+		if strings.TrimSpace(rawProtocol) != "" {
+			parsed, enabled, err := parseExplicitModelProtocol(rawProtocol)
+			if err != nil {
+				if provider.ProviderScript != nil {
+					return nil, fmt.Errorf("model %q: %w", id, err)
+				}
+			} else if enabled {
+				nativeProtocol = parsed
+			}
+		}
+		models = append(models, domain.Model{
+			ID: id, ProviderID: provider.ID, Protocol: provider.Protocol,
+			NativeProtocol: nativeProtocol, ContextLength: contextLength, InMenu: true,
+		})
 	}
 	if len(models) == 0 {
 		return nil, fmt.Errorf("models endpoint returned no usable model ids")
@@ -6790,8 +6885,11 @@ func responseHeaderMap(headers http.Header) map[string]string {
 func buildRouteTestReproduceCurl(gatewayURL string, protocol domain.Protocol, requestBody string) string {
 	escapedBody := strings.ReplaceAll(requestBody, "'", `'\''`)
 	authHeader := "Authorization: Bearer <bound-api-key>"
-	if protocol == domain.ProtocolClaude {
+	switch protocol {
+	case domain.ProtocolClaude:
 		authHeader = "x-api-key: <bound-api-key>"
+	case domain.ProtocolGemini:
+		authHeader = "x-goog-api-key: <bound-api-key>"
 	}
 	return fmt.Sprintf(
 		"# The console test uses a short-lived server signature; replay with an API key bound to this route.\ncurl -sv '%s' \\\n  -H 'Content-Type: application/json' \\\n  -H '%s' \\\n  -d '%s'",
@@ -6864,6 +6962,8 @@ func (s *Server) testRoute(r *http.Request, routeID string, requestModel string,
 	upstreamURL := ""
 	if provider.Protocol == domain.ProtocolOpenAIChat {
 		upstreamURL = resolveProviderChatURL(provider, model)
+	} else if provider.Protocol == domain.ProtocolGemini {
+		upstreamURL = resolveProviderGeminiURL(provider, model, false)
 	} else if strings.TrimSpace(provider.BaseURL) != "" {
 		upstreamURL = strings.TrimSpace(provider.BaseURL)
 	}
@@ -6894,6 +6994,11 @@ func (s *Server) testRoute(r *http.Request, routeID string, requestModel string,
 			"model":  model,
 			"stream": false,
 			"input":  message,
+		}
+	case domain.ProtocolGemini:
+		gatewayURL = strings.ReplaceAll(gatewayURL, "{model}", url.PathEscape(model))
+		payload = map[string]any{
+			"contents": []map[string]any{{"role": "user", "parts": []map[string]any{{"text": message}}}},
 		}
 	}
 	body, err := json.Marshal(payload)
@@ -7010,6 +7115,9 @@ func (s *Server) gatewayOutputURL(protocol domain.Protocol) (string, error) {
 		case domain.ProtocolClaude:
 			// Endpoint BasePath is /anthropic; the real route is /anthropic/v1/messages.
 			return base + "/v1/messages", nil
+		case domain.ProtocolGemini:
+			// The model rides in the path; Connector Lab substitutes {model}.
+			return base + "/models/{model}:generateContent", nil
 		}
 	}
 	return "", fmt.Errorf("no output endpoint configured for protocol %s", protocol)
@@ -7469,9 +7577,19 @@ func (s *Server) proxyOpenAIImagesUpstream(w http.ResponseWriter, ctx context.Co
 // unchanged. For claude_oauth providers this refreshes the access token if
 // needed, injects the billing marker, and forces the anthropic-beta header.
 func (s *Server) proxyClaudeMessages(w http.ResponseWriter, r *http.Request, provider domain.Provider, body []byte) (int, TokenUsage, []byte, error) {
-	// Claude Code 会自带 max_tokens，但网关可能已做模型覆盖；预算必须按实际上游模型。
+	// API-key 的 Claude 兼容上游是真正的透传：只保留模型覆盖（handler 里已完成）
+	// 和显式的 Key 输出上限，不改 max_tokens、thinking 写法或 stop_sequences。
+	// 这些兼容改写曾让普通中转收到一份并非客户端发来的请求，排障时很难对上。
+	// OAuth 上游仍需 Cloaking/整流，走原来的路径。
 	clientBody := body
-	body = rewriteClaudeUpstreamMaxTokens(body, provider, maxOutputTokensOverrideFrom(r.Context()))
+	if minimalClaudeUpstreamPassthrough(provider) {
+		if override := maxOutputTokensOverrideFrom(r.Context()); override > 0 {
+			body = applyClaudeMaxTokensOverride(body, override)
+		}
+	} else {
+		// Claude Code 会自带 max_tokens，但网关可能已做模型覆盖；预算必须按实际上游模型。
+		body = rewriteClaudeUpstreamMaxTokens(body, provider, maxOutputTokensOverrideFrom(r.Context()))
+	}
 	response, err := s.sendClaudeMessagesUpstream(r, provider, body)
 	if !claudeBodyRewritten(clientBody, body) {
 		// 整流没有实质改动：日志留客户端原文，别记一份键序被打乱的副本。
@@ -7550,14 +7668,20 @@ func (s *Server) sendClaudeMessagesUpstream(r *http.Request, provider domain.Pro
 		return s.sendPeerDoor(r.Context(), r, provider, stringValue(claudeBodyField(body, "model")), body, r.Header.Get("Accept"))
 	}
 	isOAuth := provider.AuthType == domain.AuthTypeClaudeOAuth
+	minimal := minimalClaudeUpstreamPassthrough(provider)
 	// 这个上游拒过的 thinking 签名先剥掉：一次拒签之后，对话的后续每一轮都不必
 	// 再花一次 400 去重新学同一件事（对标 magpie thinking_bound.go 的记忆）。
-	body = stripRefusedClaudeThinkingBody(body, provider)
+	// API-key Claude 兼容上游保持原样：只有上游真的拒绝时，才由下面的 400 整流
+	// 重试一次地质询，不在发送前猜测它的校验习惯。
+	if !minimal {
+		body = stripRefusedClaudeThinkingBody(body, provider)
+	}
 	// 直通 Claude 兼容上游（智谱 GLM 等）的校验与 Anthropic 不同：stop_sequences
 	// 非字符串项直接 400、空串会让流在第一个 token 前就停止、超过 4 条被拒；
 	// 关闭 thinking 的写法也随模型族而变（见 normalizeClaudeThinkingOff）。
-	// Claude 自家的 OAuth 路径已在 buildClaudeOAuthRequest 里整流过。
-	if !isOAuth {
+	// Claude 自家的 OAuth 路径已在 buildClaudeOAuthRequest 里整流过。API-key
+	// 上游不猜这些，原样交给它，失败时再由客户端看到真实错误。
+	if !isOAuth && !minimal {
 		body = sanitizeClaudeStopSequencesBody(body)
 		body = normalizeClaudeEndpointThinkingOffBody(body, applyProviderModelMapping(provider, stringValue(claudeBodyField(body, "model"))))
 	}
@@ -7596,16 +7720,10 @@ func (s *Server) sendClaudeMessagesUpstream(r *http.Request, provider domain.Pro
 		client := workBuddyChatClient(provider)
 		return client.Do(workBuddyRequestExit(request))
 	} else {
-		upstreamURL := strings.TrimSpace(provider.BaseURL)
-		if upstreamURL == "" {
-			upstreamURL = claudeMessagesURL
-		} else if !strings.Contains(strings.ToLower(upstreamURL), "/messages") {
-			// A Claude API-key provider's BaseURL is usually a base (…/v1), not
-			// the full endpoint. Mirrors executeClaudeMessagesHTTP: without this
-			// the pass-through POSTs to the bare base and new-api style relays
-			// answer 404 "Invalid URL (POST /v1)".
-			upstreamURL = strings.TrimRight(upstreamURL, "/") + "/messages"
-		}
+		// Per-protocol root first (Provider.ProtocolEndpoints["claude"]), then
+		// BaseURL. A Claude API-key provider's base is usually …/v1, not the
+		// full endpoint; OpenCode Go defaults to its official Claude root.
+		upstreamURL := resolveProviderClaudeMessagesURL(provider)
 		request, err = http.NewRequestWithContext(r.Context(), http.MethodPost, upstreamURL, bytes.NewReader(body))
 		if err != nil {
 			return nil, err
@@ -7617,12 +7735,11 @@ func (s *Server) sendClaudeMessagesUpstream(r *http.Request, provider domain.Pro
 		// 路径以前漏了这一步：OpenCode Go 这类上游要求额外的路由头
 		// （x-opencode-session），配了也发不出去，只会换来一句 400 MissingSessionID。
 		applyRequestAdapterHeaders(request, provider, stringValue(claudeBodyField(body, "model")))
-		// Pass the client's anthropic-beta through (some relays require specific
-		// flags), and auto-enable the 1M-context beta for 1M-capable models:
-		// new-api style relays otherwise reject with 400
-		// "1m 上下文已经全量可用，请启用 1m 上下文后重试".
+		// Pass the client's anthropic-beta through. Only the non-minimal paths
+		// auto-enable the 1M-context beta: an API-key Claude relay gets exactly
+		// the headers its client sent, not a guessed capability.
 		beta := strings.TrimSpace(r.Header.Get("anthropic-beta"))
-		if isClaude1MContextModel(stringFromRequestBody(body)) {
+		if !minimal && isClaude1MContextModel(stringFromRequestBody(body)) {
 			beta = mergeAnthropicBetaFlags(beta, claudeContext1MBeta)
 		}
 		if beta != "" {
@@ -7728,12 +7845,7 @@ func (s *Server) doClaudeProviderRequest(ctx context.Context, r *http.Request, p
 			return nil, err
 		}
 	} else {
-		upstreamURL := strings.TrimSpace(provider.BaseURL)
-		if upstreamURL == "" || strings.Contains(strings.ToLower(upstreamURL), "anthropic.com") {
-			upstreamURL = claudeMessagesURL
-		} else if !strings.Contains(strings.ToLower(upstreamURL), "/messages") {
-			upstreamURL = strings.TrimRight(upstreamURL, "/") + "/messages"
-		}
+		upstreamURL := resolveProviderClaudeMessagesURL(provider)
 		request, err = http.NewRequestWithContext(ctx, http.MethodPost, upstreamURL, bytes.NewReader(body))
 		if err != nil {
 			return nil, err

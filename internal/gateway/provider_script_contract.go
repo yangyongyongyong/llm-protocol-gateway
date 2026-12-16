@@ -2,25 +2,33 @@ package gateway
 
 // Provider 脚本 ABI 的版本号。以后如果环境变量或端点语义发生不兼容变化，
 // 在这里递增；前端和外部自动化可以据此决定是否重新生成 adapter。
-const providerScriptABIVersion = "1"
+const providerScriptABIVersion = "2"
 
 // providerScriptABI 是自定义协议 Provider 的稳定契约。这里的文本同时用于
 // 控制台展示和给 AI 的提示词，必须写清楚“必要参数 + 运行语义”，不能只列
-// 三个 URL。网关只负责进程生命周期与标准协议入口，脚本负责私有协议转换。
-const providerScriptABI = `LLM Protocol Gateway · Provider Script ABI v1
+// 四个 URL。网关只负责进程生命周期与标准协议入口，脚本负责私有协议转换。
+const providerScriptABI = `LLM Protocol Gateway · Provider Script ABI v2
 
 一、边界
-- 脚本是一个独立进程，负责把厂商私有协议转换成网关支持的三种标准协议之一：
-  openai_chat / openai_responses / claude。
+- 脚本是一个独立进程，负责把厂商私有协议转换成网关支持的四种标准协议之一：
+  openai_chat / openai_responses / claude / gemini。
 - 脚本不进入网关 Go 进程；网关不解析私有协议，也不为单个厂商修改主转换流程。
 - Provider.Protocol 决定网关对脚本调用哪一种标准协议。最简单的实现是选择
-  openai_chat，只实现 OpenAI Chat，网关会承接其他客户端协议到 Chat 的转换。
+  openai_chat，只实现 OpenAI Chat，网关会承接其他客户端协议到 Chat 的转换；
+  如果选 gemini，则实现 Gemini 原生入口，网关会承接 Chat / Responses / Claude
+  客户端到 Gemini 的转换。
+- Provider.Protocol 是实例默认协议。一个连接器/实例支持多个原生协议时，必须在
+  Provider 的 protocolSupport / protocolEndpoints 里声明；/v1/models 还可以为每个
+  模型返回 protocol（或 nativeProtocol），网关会把它持久化为模型级硬绑定。
+- 模型级 protocol 是最终路由依据：客户端无论使用 Chat / Responses / Claude / Gemini，
+  网关都会按该模型绑定的原生协议转换后调用脚本；显式绑定后不会在同一 Provider 内
+  因健康回退换到另一种协议。
 
 二、运行环境
 网关启动脚本时注入以下环境变量：
   PROVIDER_SCRIPT_PORT                 必须监听的 loopback 端口（整数）
   PROVIDER_SCRIPT_PROVIDER_ID          Provider ID
-  PROVIDER_SCRIPT_PROTOCOL             openai_chat / openai_responses / claude
+  PROVIDER_SCRIPT_PROTOCOL             openai_chat / openai_responses / claude / gemini
   PROVIDER_SCRIPT_HEALTH_PATH          健康检查路径，默认 /health
   PROVIDER_SCRIPT_MAX_CONCURRENCY      网关并发上限，0 表示未配置
   PROVIDER_SCRIPT_REQUEST_TIMEOUT_SEC  单次请求超时秒数，0 表示未配置
@@ -41,14 +49,27 @@ const providerScriptABI = `LLM Protocol Gateway · Provider Script ABI v1
   - openai_chat:       POST /v1/chat/completions
   - openai_responses:  POST /v1/responses
   - claude:            POST /v1/messages
+  - gemini:            POST /v1/models/{model}:generateContent
+                       POST /v1/models/{model}:streamGenerateContent?alt=sse
 
 接口要求：
 - 只监听 127.0.0.1:PROVIDER_SCRIPT_PORT，禁止监听公网，禁止自行改端口。
 - /health 返回 2xx 表示进程、配置和必要依赖已就绪；不要在校验中消耗推理额度。
-- /v1/models 返回 {"data":[{"id":"model-id","context_length":200000}]}；每个模型
-  必须稳定可寻址，不能返回空 id。
+- /v1/models 返回 {"data":[{"id":"model-id","protocol":"gemini","context_length":200000}]}；
+  每个模型必须稳定可寻址，不能返回空 id。protocol 可选，合法值为 openai_chat /
+  openai_responses / claude / gemini；省略表示由网关按 Provider 默认和模型家族推断。
+  返回 protocol 就等于声明该模型使用对应原生入口，脚本必须真正实现该入口。
 - /v1/chat/completions 非流式必须返回标准 OpenAI Chat completion JSON。
 - /v1/responses 和 /v1/messages 必须返回对应标准的完整 JSON 形状。
+- Gemini 入口必须返回 candidates/usageMetadata；流式必须按 alt=sse 的 data 帧输出，
+  最后一帧包含候选的 finishReason。
+- 网关已经统一负责 Responses / Chat / Claude 与 Gemini 之间的协议转换。原生 Gemini
+  入口只接收 Gemini 请求、调用私有上游、返回 Gemini 响应；脚本不得再实现一套
+  Responses→Gemini 转换来争抢转换职责。
+- 工具历史必须保持协议结构：不得删除/替换 thoughtSignature，不得重写真实
+  functionCall.id，不得把 functionCall / functionResponse 展平成普通文本，也不得
+  静默删除未完成工具调用。模型签名、缓存或流状态绑定上游实例时，脚本应依据
+  X-Gateway-Session-Id 做会话粘滞；原实例不可用时返回真实错误，不能改写历史“自愈”。
 
 四、并发、超时与取消
 - 使用线程安全 HTTP 服务（Python 推荐 ThreadingHTTPServer 或成熟 ASGI server）。
@@ -120,7 +141,7 @@ const providerScriptABI = `LLM Protocol Gateway · Provider Script ABI v1
 // providerScriptPrompt 是控制台“复制 AI Prompt”按钮使用的完整任务描述。
 // 用户只需粘贴私有协议文档/curl，再让 AI 按此契约生成脚本。
 func providerScriptPrompt() string {
-	return `你是私有协议适配器工程师。请为 LLM Protocol Gateway 生成一个可直接运行的 Python 3 Provider Script ABI v1 适配器。
+	return `你是私有协议适配器工程师。请为 LLM Protocol Gateway 生成一个可直接运行的 Python 3 Provider Script ABI v2 适配器。
 
 【我的私有厂商资料】
 - 上游 Base URL：<填写>
@@ -135,6 +156,9 @@ func providerScriptPrompt() string {
    GET /health
    GET /v1/models
    POST /v1/chat/completions（至少这一种；如选择 Responses/Claude，则提供对应入口）
+   Gemini 原生入口：POST /v1/models/{model}:generateContent 和
+   POST /v1/models/{model}:streamGenerateContent?alt=sse（当 provider protocol 或任一模型
+   protocol 为 gemini 时必须实现）。
 3. 从环境变量读取并正确使用：
    PROVIDER_SCRIPT_PORT、PROVIDER_SCRIPT_PROVIDER_ID、PROVIDER_SCRIPT_PROTOCOL、
    PROVIDER_SCRIPT_HEALTH_PATH、PROVIDER_SCRIPT_MAX_CONCURRENCY、
@@ -148,15 +172,25 @@ func providerScriptPrompt() string {
    - Chat 使用 data: {...}，文本增量在 choices[0].delta.content；
    - tool_calls 使用稳定 index 和增量 function.arguments；
    - 最后带 finish_reason，并以 data: [DONE] 结束。
-8. 正确映射 tool role、tool_choice、并行 tool_calls、reasoning/thinking、usage 和
+8. /v1/models 的每个模型可返回 protocol（也接受 nativeProtocol；值：openai_chat / openai_responses / claude / gemini）。
+   只声明真正实现的协议；网关会按模型 protocol 硬绑定上游入口。不要靠模型名让网关猜。
+9. 正确映射 tool role、tool_choice、并行 tool_calls、reasoning/thinking、usage 和
    缓存命中字段（cached_tokens / cache_read_input_tokens 等）。
-9. 上游 400/401/403/404/429/5xx 保留状态码、JSON 错误和 Retry-After；超时映射 504，
+10. 协议转换边界：网关负责客户端协议到脚本原生协议的转换。若脚本原生入口是 Gemini，
+    不得在脚本里再实现 Responses→Gemini、Chat→Gemini 或 Claude→Gemini 转换；只处理
+    厂商私有协议与 Gemini 标准形状之间的映射。
+11. 工具与状态保真：原样保留 thoughtSignature、真实 functionCall.id/name/args、
+    functionResponse 配对和并行工具调用。禁止删除签名、重写 id、展平工具历史、
+    静默丢弃调用或伪造工具结果；不要在脚本里按工具调用次数/时长强制收敛。
+12. 需要后端粘滞的签名或缓存：读取网关传入的 X-Gateway-Session-Id，把同一会话固定到
+    同一后端/账号；粘滞后端不可用时返回真实错误，不能用跨后端重放和改写历史掩盖。
+13. 上游 400/401/403/404/429/5xx 保留状态码、JSON 错误和 Retry-After；超时映射 504，
    连接失败映射 502。禁止静默改成 200。
-10. 不把 API Key、Authorization、完整 prompt 或隐私写入日志/响应。日志只写 stderr。
-11. 不修改网关代码、不新增第四种 Protocol；所有私有协议细节只存在于脚本内。
-12. 优先 Python 标准库；若必须第三方依赖，明确列出 requirements.txt，并说明安装方式。
-13. 处理 SIGTERM/SIGINT，停止接收新请求并优雅退出。
-14. 代码中不要硬编码 URL、Key、模型名或端口；必须从环境变量或集中常量读取。
+14. 不把 API Key、Authorization、完整 prompt 或隐私写入日志/响应。日志只写 stderr。
+15. 不修改网关代码、不新增第五种 Protocol；所有私有协议细节只存在于脚本内。
+16. 优先 Python 标准库；若必须第三方依赖，明确列出 requirements.txt，并说明安装方式。
+17. 处理 SIGTERM/SIGINT，停止接收新请求并优雅退出。
+18. 代码中不要硬编码 URL、Key、模型名或端口；必须从环境变量或集中常量读取。
 
 【交付物】
 1. adapter.py 完整代码。

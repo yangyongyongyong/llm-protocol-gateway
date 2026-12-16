@@ -272,6 +272,12 @@ type Provider struct {
 	// POST /__providers/{id}/rtk endpoint so partial provider patches cannot
 	// reset it. Requires the rtk CLI on the gateway host.
 	RTKCompress bool `json:"rtkCompress,omitempty"`
+	// ResponsesToolSchemaPatch opts this provider into the gateway's
+	// Responses tool-schema repair (recursively adding
+	// additionalProperties=false). Off by default: pass-through must not
+	// rewrite tool schemas unless the upstream is known to reject them.
+	// Toggled through POST /__providers/{id}/responses-tool-schema.
+	ResponsesToolSchemaPatch bool `json:"responsesToolSchemaPatch,omitempty"`
 	// CheckinEnabled asks this subscription's daily check-in on the loop, once
 	// a Beijing day. Off by default: pressing 签到 spends an account's daily
 	// grant, so it is never enabled behind the user's back, and it is toggled
@@ -334,7 +340,7 @@ type Provider struct {
 	TeamProjectID      string `json:"teamProjectId,omitempty"`
 	// ProviderScript 是该 Provider 自带的自定义协议转换脚本。非空表示这条
 	// Provider 是由“自定义协议”创建：网关启动脚本后，仍按 Provider.Protocol
-	// 的三大标准协议之一转发，脚本负责把标准请求转成厂商私有协议。
+	// 的四大标准协议之一转发，脚本负责把标准请求转成厂商私有协议。
 	ProviderScript *ProviderScript `json:"providerScript,omitempty"`
 	// CustomProviderID 指向管理员预定义的自定义 Provider 类型模板。实例仍然
 	// 保存一份解析后的 ProviderScript 快照供运行时使用，但用户在编辑实例时
@@ -371,6 +377,11 @@ type Provider struct {
 	//
 	// 空 = 还没探过（老记录、或探测失败）。绝不把「没探过」当成「什么都不支持」。
 	ProtocolSupport []string `json:"protocolSupport,omitempty"`
+	// ProtocolEndpoints 按线协议记录各自的根地址。同一台上游的多种协议不一定
+	// 共享同一个 baseUrl（OpenCode Go 的 Claude 在 /inference/go/anthropic/v1，
+	// OpenAI 在 /zen/go/v1）。空值回退到 BaseURL + 标准后缀；探测成功会把实际
+	// 命中的根地址回填到这里，运行时按协议取用。
+	ProtocolEndpoints map[string]string `json:"protocolEndpoints,omitempty"`
 	// ProtocolProbedAt 是上次探测的时间（RFC3339），空 = 从未探过。
 	ProtocolProbedAt string `json:"protocolProbedAt,omitempty"`
 	// MaxConcurrentRequests caps how many upstream requests this provider serves
@@ -873,6 +884,10 @@ type Model struct {
 	// which is the case for every API-Key vendor whose model id is its label.
 	Name          string   `json:"name,omitempty"`
 	Protocol      Protocol `json:"protocol"`
+	// NativeProtocol 是运维/目录为这一个模型显式绑定的上游线协议；空值表示
+	// 沿用 Provider 默认协议并按模型家族自动判断。它压过模型名启发式和协议健康
+	// 回退，确保例如非 gemini-* 名称的模型也能固定走 /models/{model}:generateContent。
+	NativeProtocol Protocol `json:"nativeProtocol,omitempty"`
 	ContextLength int      `json:"contextLength"`
 	// ContextOverride 是运维给这个模型单独定的上下文窗口；0 = 没定，按厂商
 	// 已知值或上游声明值算。定过之后对外的窗口由它说了算（见

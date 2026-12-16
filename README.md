@@ -23,7 +23,7 @@
 
 ## 它解决什么问题
 
-- **协议对不上**：客户端只会说 OpenAI Chat，上游只给 Claude / Gemini / Responses —— 网关做点对点直转，不经过有损中间层。
+- **协议对不上**：客户端只会说 OpenAI Chat，上游只给 Claude / Gemini / Responses —— 网关按协议矩阵做直转或两跳转换，转换逻辑统一沉淀在网关。
 - **账号很分散**：官方 API Key、Claude/ChatGPT/Cursor 订阅、Qoder/Trae/ZCode/WorkBuddy 等账号，统一成同一套 Provider 与密钥体系。
 - **总要手工切**：一个上游限流、封号、掉线，整条链路就断 —— 网关带备选链、冷却、回切探测与会话粘性。
 - **花了多少说不清**：按模型配置价格表，逐请求记账到微美元，配合每密钥额度与用量分析，把成本和配额都摊在明面上。
@@ -46,7 +46,7 @@
 
 同一个密钥可保存多套完整方案（首选 Provider、备选链、模型映射、思考深度），点选即时生效；右侧四个页签分别管理转发方案与容灾链路、绑定关系与模型覆写、客户端配置与调用示例、额度与用量治理。
 
-Claude Code 与非序号绑定的 Codex 一键配置默认使用 `default[1m]`。使用「Provider 序号绑定」时，Codex 默认选 `p1[1m]`，选择器只显示 `p1[1m]`～`p6[1m]`、`p1[4m]`～`p6[4m]` 两组，按 1M 在前、4M 在后排列。两个窗口的同一序号都固定命中 Key 链路第 N 行，实际可用窗口仍取决于该行模型；同一 Provider 可重复占多行并分别锁定模型。旧版客户端仍可请求裸 `pN`，不再注入菜单。网关的 `/v1/models`、`/openai/v1/models`、`/anthropic/v1/models` 也会公布相关保留名、Key 固定模型、模型别名两端和各行固定模型。普通 `gpt-*` 模型未声明更大窗口时按 272K 处理。
+Claude Code 与非序号绑定的 Codex 一键配置默认使用 `default[1m]`。使用「Provider 序号绑定」时，Codex 和 Claude Code 的一键配置都默认选 `p1[1m]`；Claude Code 可在其模型选择器中使用 `p1[1m]`～`p6[1m]` 固定命中 Key 链路第 1～6 行。Codex 模型选择器还额外提供 `p1[4m]`～`p6[4m]`。`[1m]` / `[4m]` 是客户端上下文窗口标记，同一序号的窗口变体固定命中同一行，实际可用窗口仍取决于该行模型；同一 Provider 可重复占多行并分别锁定模型。旧版客户端仍可请求裸 `pN`，不再注入菜单。网关的 `/v1/models`、`/openai/v1/models`、`/anthropic/v1/models` 也会公布相关保留名、Key 固定模型、模型别名两端和各行固定模型。普通 `gpt-*` 模型未声明更大窗口时按 272K 处理。Codex 模型目录还会给 `provider_index` 的 `pN` / `default` 行声明 v2 子 agent；其他可能跨上游故障转移的目录项保持 v1。
 
 ![API 密钥](docs/images/api-keys.png)
 
@@ -92,16 +92,21 @@ OpenAI Chat、OpenAI Responses、Claude、Gemini 四个端点集中展示，附�
 
 ## ⚙️ 核心能力
 
-### 1. 四协议互转，12 条直转路径
+### 1. 四协议互转，12 条转换路径
 
 | 入站 \ 出站 | OpenAI Chat | OpenAI Responses | Claude | Gemini |
 | --- | --- | --- | --- | --- |
-| **OpenAI Chat** | 透传 | 直转 | 直转 | 直转 |
-| **OpenAI Responses** | 直转 | 透传 | 直转 | 直转 |
-| **Claude** | 直转 | 直转 | 透传 | 直转 |
-| **Gemini** | 直转 | 直转 | 直转 | 透传 |
+| **OpenAI Chat** | 透传 | 转换 | 转换 | 转换 |
+| **OpenAI Responses** | 转换 | 透传 | 转换 | 转换 |
+| **Claude** | 转换 | 转换 | 透传 | 转换 |
+| **Gemini** | 转换 | 转换 | 转换 | 透传 |
 
-- 协议相同直接透传，不同则点对点转换，**不经过有损中间层**；工具调用、图像输入、thinking 块与 prompt cache 断点在各条路径上都有测试覆盖。
+- 协议相同直接透传，不同则按协议矩阵转换；Gemini 出站复用 Chat 中间表示，但工具调用、thinking signature、图像与流式终止帧都有回归测试覆盖。Responses→Gemini 的签名/工具元数据按 Provider + Session 保存，真实 Gemini `functionCall.id` 会逐字保留；`previous_response_id` 只带工具结果时会从 shadow 整组补回对应的并行 function call，避免跨会话签名复用、孤儿 tool result 和并行调用被拆散。
+- 自定义/本机 Gemini Provider 会收到网关的 `X-Gateway-Session-Id`，用于把同一运行时会话粘滞到签发签名的原后端的 pod 与 api-key；该内部标识不会发往公网 Gemini。Provider 只负责 Ocean 传输兼容，不删除签名、不展平工具历史。
+- 原签名后端不可用时，网关只对已经登记为旧签名后端的 `functionCall` / `functionResponse` 做一次“已完成”文本化并重试一次；恢复边界按会话保存，新产生的工具调用仍以结构化、真实 id 和签名继续回放，避免全历史永久展平导致工具循环。
+- 模型目录支持 `nativeProtocol` 硬绑定（`POST /__providers/{id}/model-protocol`，模型设置里也可选）。例如非 `gemini-*` 名称的模型显式绑定 `gemini` 后，无论客户端发 Responses/Chat/Claude/Gemini，网关都只走 Gemini 原生入口；协议失败时不会在同一 Provider 内回退到 Responses/Chat。
+- 型号级原生协议优先：同一 Provider 声明同时支持 Responses 与 Gemini 时，Gemini 型号固定走 Gemini 原生接口，GPT/o 系列固定走 Responses；客户端协议不同由网关转换，不会把 Gemini 型号直通到 `/responses`。
+- 模型级协议健康记忆：网关按 `Provider × Model × 客户端协议 × 上游协议 × 能力`（stream/tools/thinking）记住合同错误、短期冷却和已学稳定接口。Gemini/GPT 型号在原生接口失败后可在同一 Provider 内最多换一次协议；同一 Provider 单请求最多两次协议尝试，成功即沉淀稳定接口并固定同会话协议。鉴权、限流、超时、上下文超限和客户端断开不会触发换协议，配置变更会自动使旧记忆失效。
 - Responses → Chat 转换会兼容严格 OpenAI/Azure 校验：`gpt-5.5` 等不认 `max` 的模型自动降到 `xhigh`，函数工具顶层 `oneOf/anyOf/allOf` 会归并为普通 object schema，避免 Codex 的 MCP 工具导致整条会话 400。
 - 超长 Codex 工具调用 id 会稳定缩短到 64 字符内；namespace 展开超过 Azure 的 128 个工具上限时按声明顺序裁剪，避免整条 Responses 会话被 400 拒绝。
 - 流式响应支持**心跳保活**（长思考静默时不至于被客户端判定超时）、空响应重试、仅思考无正文时重试/切换。
@@ -126,6 +131,8 @@ OpenAI Chat、OpenAI Responses、Claude、Gemini 四个端点集中展示，附�
 | OpenCode Go | API Key 套餐，卡片展示 5 小时 / 周 / 月三档额度；`subq-savant-1.4-free` 按 `4,194,304` token 登记并走 Go 原生 Responses |
 
 添加 Provider 时提供 60 个预设（24 个厂商、16 个中转、12 个订阅、4 个本地），也可选「自定义」手填 Base URL。**密钥与 OAuth 令牌只留在网关进程里，任何页面都不会下发。**
+
+API Key Provider 不再要求手选「默认协议」：预设会带出已知的多协议端点，网关按 Base URL、端点和保存后的真实探测自动维护兜底协议与 `protocolSupport`。客户端使用哪种协议仍由 API Key/路由的「输出协议」决定。Command Code 预设会直接填入官方 `/provider/v1/chat/completions`、`/provider/v1/responses`、`/provider/v1/messages` 三条入口；官方没有 Gemini 端点，Claude 型号会自动约束到 Messages。 Provider 卡片还会从 Command Code `/alpha` 控制面读取并展示 5 小时、周、月套餐额度。
 
 Base URL 支持 `{model}` 占位符（例如 Azure OpenAI 的
 `/openai/deployments/{model}/chat/completions?api-version=...`）。deployment 路径本身

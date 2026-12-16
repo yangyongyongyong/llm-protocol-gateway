@@ -10,6 +10,7 @@ import {
     providerGroupLabel,
     providerOptionLabel,
     providerSelectionGroup,
+    providerSupportProtocols,
     reportIfLooksLikeAutofill,
     shortenAccountLabel,
 } from '../lib';
@@ -137,6 +138,15 @@ export function groupProvidersByBrand(providers: Provider[], providerGroups: Pro
   });
 }
 
+// providerProtocolOptionMeta 不再把自动推导出来的兜底协议当成唯一属性展示；
+// 多协议上游统一显示「多协议（N）」，单协议才显示具体协议名。
+function providerProtocolOptionMeta(provider: Provider): string {
+  const protocols = providerSupportProtocols(provider);
+  if (protocols.length === 0) return protocolLabel(provider.protocol);
+  if (protocols.length === 1) return protocolLabel(protocols[0]);
+  return `多协议（${protocols.length}）`;
+}
+
 export function providerSelectOptions(providers: Provider[], options: { withProtocol?: boolean; groups?: ProviderGroup[] } = {}): IconSelectOption[] {
   const withProtocol = options.withProtocol ?? true;
   return groupProvidersByBrand(providers, options.groups || []).flatMap((group) => {
@@ -156,7 +166,7 @@ export function providerSelectOptions(providers: Provider[], options: { withProt
         label,
         icon: group.icon,
         description: account ? undefined : provider.id,
-        meta: withProtocol ? protocolLabel(provider.protocol) : undefined,
+        meta: withProtocol ? providerProtocolOptionMeta(provider) : undefined,
         keywords: `${providerOptionLabel(provider)} ${provider.name} ${account} ${provider.id}`,
         group: group.title,
         groupKey: group.key,
@@ -189,7 +199,7 @@ export function providerKeySelectOptions(providers: Provider[], groups: Provider
         label: provider.name.trim(),
         icon: group.icon,
         description: detail || undefined,
-        meta: withProtocol ? protocolLabel(provider.protocol) : undefined,
+        meta: withProtocol ? providerProtocolOptionMeta(provider) : undefined,
         keywords: `${providerOptionLabel(provider)} ${provider.name} ${account} ${providerAccountDetail(provider)} ${provider.id} ${group.title}`,
         group: group.title,
         groupKey: group.key,

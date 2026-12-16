@@ -108,6 +108,8 @@ const SCHEDULE_REASONS: Record<string, { text: string; tone: 'green' | 'amber' |
   client_gone: { text: '客户端已断开', tone: 'slate' },
   native_passthrough_failed: { text: '直通失败 → 转换', tone: 'amber' },
   context_compacted: { text: '上下文超限 → 已压缩重试', tone: 'cyan' },
+  protocol_cooling: { text: '协议全部冷却', tone: 'slate' },
+  protocol_fallback: { text: '接口不兼容 → 换协议', tone: 'amber' },
 };
 
 export function ScheduleTracePanel({ log, providers }: { log: LogEntry; providers: Provider[] }) {
@@ -306,14 +308,18 @@ export function TrafficLogTable({ logs, providers, routes, apiKeys, columns, onO
                 const serving = trafficLogServing(log, providers, routes || [], apiKeys || []);
                 const failedAttempts = trafficLogFailedAttempts(log);
                 const failedTitle = trafficLogFailedAttemptsTitle(log, providers);
-                const failoverTitle = [
-                  serving
-                    ? `首选「${providerDisplayLabel(serving.primary, '未绑定')}」未承接，本条由${serving.rank ? `备选 ${serving.rank}` : '其他 Provider'}「${providerDisplayLabel(provider, log.providerId || '未知')}」服务`
-                    : '',
-                  failedTitle || '',
-                ].filter(Boolean).join('\n\n') || undefined;
+                const servingNote = !serving
+                  ? ''
+                  : serving.providerIndex
+                    ? `Provider 序号绑定：固定由第 ${serving.providerIndex} 行「${providerDisplayLabel(provider, log.providerId || '未知')}」承接（不参与备选/故障转移）`
+                    : `首选「${providerDisplayLabel(serving.primary, '未绑定')}」未承接，本条由${serving.rank ? `备选 ${serving.rank}` : '其他 Provider'}「${providerDisplayLabel(provider, log.providerId || '未知')}」服务`;
+                const failoverTitle = [servingNote, failedTitle || ''].filter(Boolean).join('\n\n') || undefined;
                 return <span className="tlog-provider" title={failoverTitle}>
-                  {serving ? <i className={`tlog-served${serving.rank ? '' : ' unknown'}`}>{serving.rank ? `备${serving.rank}` : '切换'}</i> : null}
+                  {serving ? (
+                    <i className={`tlog-served${serving.providerIndex ? ' binding' : serving.rank ? '' : ' unknown'}`}>
+                      {serving.providerIndex ? `p${serving.providerIndex}` : serving.rank ? `备${serving.rank}` : '切换'}
+                    </i>
+                  ) : null}
                   {failedAttempts.length > 0 ? <i className="tlog-attempt-failed">失败 {failedAttempts.length}</i> : null}
                   {provider ? <ProviderLabel provider={provider} size={14} stack /> : trafficLogProviderLabel(log, providers)}
                 </span>;
@@ -336,9 +342,9 @@ export function TrafficLogTable({ logs, providers, routes, apiKeys, columns, onO
               case 'output':
                 return <span className="num" title={unknownUsage}>{tokens.output == null ? '未知' : fmtNum(tokens.output)}</span>;
               case 'cacheWrite':
-                return <span className="num" title={unknownUsage || '写入提示缓存的 token（已计入输入）'}>{tokens.cacheWrite == null ? '未知' : fmtNum(log.cacheWriteTokens)}</span>;
+                return <span className="num" title={unknownUsage || '写入提示缓存的 token（已计入输入）'}>{tokens.cacheWrite == null ? '未知' : fmtNum(tokens.cacheWrite)}</span>;
               case 'cacheRead':
-                return <span className="num" title={unknownUsage || '命中缓存读取的 token（已计入输入）'}>{tokens.cache == null ? '未知' : fmtNum(log.cacheTokens)}</span>;
+                return <span className="num" title={unknownUsage || '命中缓存读取的 token（已计入输入）'}>{tokens.cache == null ? '未知' : fmtNum(tokens.cache)}</span>;
               case 'latency': {
                 const latency = latencyCell(log.latencyMs);
                 return <span className={`num tlog-latency ${latency.tone}`} title={log.ttftMs != null ? `首字 ${log.ttftMs}ms` : undefined}>

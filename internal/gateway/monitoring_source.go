@@ -303,6 +303,19 @@ func (m *monitoringSource) quotaForProvider(ctx context.Context, p domain.Provid
 			return nil, errors.New(firstNonEmpty(report.Error, "OpenCode Go 额度不可用"))
 		}
 		return openCodeGoQuotaSnapshot(report, now), nil
+	case isCommandCodeProvider(p):
+		apiKey := resolveProviderAuth(p)
+		if strings.TrimSpace(apiKey) == "" {
+			return nil, errors.New("Command Code 未配置 API Key")
+		}
+		report, err := fetchCommandCodeUsage(ctx, apiKey)
+		if err != nil {
+			return nil, err
+		}
+		if !report.Available {
+			return nil, errors.New(firstNonEmpty(report.Error, "Command Code 额度不可用"))
+		}
+		return commandCodeQuotaSnapshot(report, now), nil
 	default:
 		return nil, nil
 	}
@@ -445,6 +458,45 @@ func openCodeGoQuotaSnapshot(report OpenCodeGoUsageReport, now time.Time) *monit
 	}
 
 	snapshot := &monitoring.QuotaSnapshot{Source: "opencode-go", Ratio: -1, ObservedAt: now}
+	worst := -1.0
+	var worstReset time.Time
+	for _, window := range windows {
+		if window.bucket == nil {
+			continue
+		}
+		used := math.Min(100, math.Max(0, window.bucket.Utilization))
+		reset := parseClaudeResetsAt(window.bucket.ResetsAt)
+		snapshot.Windows = append(snapshot.Windows, monitoring.QuotaWindow{
+			Key: window.key, UsedPercent: used, ResetsAt: reset,
+		})
+		if used > worst {
+			worst = used
+			worstReset = reset
+		}
+	}
+	if worst < 0 {
+		return snapshot
+	}
+	ratio := 1 - worst/100
+	snapshot.Remaining = ratio * 100
+	snapshot.Limit = 100
+	snapshot.Ratio = ratio
+	snapshot.ExpiresAt = worstReset
+	return snapshot
+}
+
+// commandCodeQuotaSnapshot 取 Command Code 已用比例最高的窗口作为账号余量，
+// 同时保留 5 小时、周、月三个窗口明细。
+func commandCodeQuotaSnapshot(report CommandCodeUsageReport, now time.Time) *monitoring.QuotaSnapshot {
+	windows := []struct {
+		key    string
+		bucket *CommandCodeUsageBucket
+	}{
+		{key: "five_hour", bucket: report.FiveHour},
+		{key: "weekly", bucket: report.Weekly},
+		{key: "monthly", bucket: report.Monthly},
+	}
+	snapshot := &monitoring.QuotaSnapshot{Source: "command-code", Ratio: -1, ObservedAt: now}
 	worst := -1.0
 	var worstReset time.Time
 	for _, window := range windows {
@@ -621,7 +673,8 @@ func providerCredentialExpiry(p domain.Provider) time.Time {
 func providerHasQuotaHandler(p domain.Provider) bool {
 	return p.ClaudeOAuth != nil || p.ChatGPTOAuth != nil || p.CursorOAuth != nil ||
 		p.QoderPAT != nil || p.WorkBuddy != nil ||
-		(isOpenCodeGoProvider(p) && strings.TrimSpace(resolveProviderAuth(p)) != "")
+		(isOpenCodeGoProvider(p) && strings.TrimSpace(resolveProviderAuth(p)) != "") ||
+		(isCommandCodeProvider(p) && strings.TrimSpace(resolveProviderAuth(p)) != "")
 }
 
 func providerHasModelSync(p domain.Provider) bool {
@@ -643,6 +696,9 @@ func providerHasCheckin(p domain.Provider) bool {
 // brand icons and grouping. It mirrors the frontend preset table: a subscription
 // is its auth type, an API key is recognized by the vendor's host.
 func providerVendorKey(p domain.Provider) string {
+	if isCommandCodeProvider(p) {
+		return "commandcode"
+	}
 	switch p.AuthType {
 	case domain.AuthTypeClaudeOAuth:
 		return "claude"
@@ -674,6 +730,7 @@ var vendorHostKeys = []struct{ suffix, key string }{
 	{"chatgpt.com", "chatgpt"},
 	{"googleapis.com", "google"},
 	{"api.deepseek.com", "deepseek"},
+	{"api.commandcode.ai", "commandcode"},
 	{"api.x.ai", "xai"},
 	{"api.moonshot.", "moonshot"},
 	{"api.kimi.", "moonshot"},

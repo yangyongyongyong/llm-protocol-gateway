@@ -255,3 +255,19 @@ func TestResponsesEmptyTurnGuardParsesMixedLineEndings(t *testing.T) {
 		t.Fatalf("混合换行符导致有效文本被吞: visible=%v %s", guard.visible, out)
 	}
 }
+
+// 只有 SSE 注释心跳、没有任何 Responses 终态事件的流，不能被当成正常结束。
+func TestResponsesHeartbeatOnlyStreamIsInterrupted(t *testing.T) {
+	body := ": ping\n\n: ping\n\n"
+	response := &http.Response{
+		StatusCode:    http.StatusOK,
+		ContentLength: -1,
+		Header:        http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:          io.NopCloser(strings.NewReader(body)),
+	}
+	recorder := httptest.NewRecorder()
+	status, _, _, err := writePassThroughResponse(recorder, response, true, usageStreamResponses, ParseResponsesUsage, responsesStreamInterrupter{})
+	if err == nil || !isUpstreamStreamInterruption(err) {
+		t.Fatalf("heartbeat-only stream must be interrupted, status=%d err=%v body=%q", status, err, recorder.Body.String())
+	}
+}

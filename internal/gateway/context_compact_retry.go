@@ -58,12 +58,19 @@ func (s *Server) compactResponsesRequestForRetry(
 		"instructions": compactionSystemInstructions,
 		"stream":       false,
 	}
-	// The compact call runs the same provider chain through the normal
-	// conversion/failover path, but it must never trigger another compaction.
-	compactR := r.WithContext(withContextCompactRetry(r.Context()))
+	// The compact call runs against the provider chosen for this attempt, but
+	// it must never trigger another compaction and must not appear as a second
+	// scheduling attempt in the caller's log/trace. It also asks for JSON
+	// explicitly: reusing the streaming client's Accept: text/event-stream made
+	// some upstreams (pod/gemini) answer the stream:false summary with SSE,
+	// which could not be parsed as a JSON response and silently fell back to
+	// replaying the unbounded history on every turn.
+	compactR := r.WithContext(withScheduleTraceSuppressed(withContextCompactRetry(r.Context())))
+	compactR.Header = r.Header.Clone()
+	compactR.Header.Set("Accept", "application/json")
 	bufWriter := newBufferedResponseWriter()
 	status, usage, upstreamBody, compactDecision, compactModel, err := s.executeProtocolFlowWithFailover(
-		bufWriter, compactR, route, decision, model, summaryReq, domain.ProtocolOpenAIResponses, gatewayKeyMatched, matchedKey, gatewayKeyMatched,
+		bufWriter, compactR, route, decision, model, summaryReq, domain.ProtocolOpenAIResponses, gatewayKeyMatched, matchedKey, false,
 	)
 	if err != nil || status >= http.StatusBadRequest {
 		if s.logs != nil {

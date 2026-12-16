@@ -1,11 +1,12 @@
 import React from 'react';
-import type {Model, ModelUSDPrice, Provider} from '../types';
+import type {Model, ModelUSDPrice, Provider, Protocol} from '../types';
 import {
   API_BASE,
   CODEX_CONTEXT_WINDOW_4M,
   type EffectivePriceSource,
   formatUSDPerMTok,
   modelContextLabel,
+  protocolLabel,
   resolveEffectiveModelPrice,
   upstreamModelForPricing,
 } from '../lib';
@@ -67,6 +68,7 @@ export function ModelContextDialog({
   mergedCount = 1,
   busy,
   onSave,
+  onSaveNativeProtocol,
   onPriceSaved,
   onClose,
 }: {
@@ -79,12 +81,16 @@ export function ModelContextDialog({
   busy: boolean;
   /** 保存上下文窗口覆盖值；返回 true 表示保存成功。 */
   onSave: (contextLength: number) => Promise<boolean> | boolean;
+  /** 保存模型级原生上游协议；空串 = 退回自动。 */
+  onSaveNativeProtocol: (nativeProtocol: Protocol | '') => Promise<boolean> | boolean;
   /** 价格保存或删除成功后触发刷新统计或提示。 */
   onPriceSaved?: (message: string) => void;
   onClose: () => void;
 }) {
   const current = model.contextOverride || 0;
   const [value, setValue] = React.useState(current > 0 ? String(current) : '');
+  const currentNativeProtocol = model.nativeProtocol || '';
+  const [nativeProtocol, setNativeProtocol] = React.useState<Protocol | ''>(currentNativeProtocol);
   const inputRef = React.useRef<HTMLInputElement | null>(null);
 
   const normalizedModel = React.useMemo(() => upstreamModelForPricing(model.id), [model.id]);
@@ -182,6 +188,20 @@ export function ModelContextDialog({
   const contextValid = Number.isFinite(parsed) && Number.isInteger(parsed) && parsed >= 0 && parsed <= 10_000_000;
   const nextContext = trimmed === '' ? 0 : parsed;
   const contextDirty = contextValid && nextContext !== current;
+  const nativeProtocolDirty = nativeProtocol !== currentNativeProtocol;
+  const supportedNativeProtocols = React.useMemo(() => {
+    const seen = new Set<Protocol>();
+    const add = (raw?: string) => {
+      if (raw && ['openai_chat', 'openai_responses', 'claude', 'gemini'].includes(raw)) {
+        seen.add(raw as Protocol);
+      }
+    };
+    add(provider?.protocol);
+    for (const item of provider?.protocolSupport || []) add(item);
+    for (const item of Object.keys(provider?.protocolEndpoints || {})) add(item);
+    if (currentNativeProtocol) seen.add(currentNativeProtocol);
+    return [...seen];
+  }, [provider?.protocol, provider?.protocolSupport, provider?.protocolEndpoints, currentNativeProtocol]);
 
   // 价格输入校验
   const parsedRates = React.useMemo(() => {
@@ -217,8 +237,9 @@ export function ModelContextDialog({
   const clearingByEmpty = Boolean(scopedExistingRow) && priceDirty && !priceHasInput;
   const submitting = busy || priceBusy;
   const canSubmit = !submitting
-    && (contextDirty || priceDirty)
+    && (contextDirty || nativeProtocolDirty || priceDirty)
     && (!contextDirty || contextValid)
+    && (!nativeProtocolDirty || nativeProtocol === '' || supportedNativeProtocols.includes(nativeProtocol))
     && (!priceDirty || (parsedRates.valid && !globalZeroInvalid));
 
   /** 删除当前选中作用域的显式单价行。 */
@@ -254,6 +275,11 @@ export function ModelContextDialog({
 
     if (contextDirty) {
       const ok = await onSave(nextContext);
+      if (!ok) return;
+    }
+
+    if (nativeProtocolDirty) {
+      const ok = await onSaveNativeProtocol(nativeProtocol);
       if (!ok) return;
     }
 
@@ -314,6 +340,22 @@ export function ModelContextDialog({
         }}
       >
         <div className="form-grid modal-form">
+          <div className="field field-full">
+            <label>原生上游协议</label>
+            <select
+              value={nativeProtocol}
+              disabled={submitting}
+              onChange={(event) => setNativeProtocol(event.target.value as Protocol | '')}
+            >
+              <option value="">自动（按 Provider 支持与模型名推断）</option>
+              {supportedNativeProtocols.map((protocol) => (
+                <option key={protocol} value={protocol}>{protocolLabel(protocol)}（硬绑定）</option>
+              ))}
+            </select>
+            <div className="hint-line">
+              显式绑定后，客户端无论用 Responses、Chat、Claude 还是 Gemini，网关都只走该模型的这个上游接口；协议失败时不会在同一 Provider 内降级到另一种协议。
+            </div>
+          </div>
           <div className="field field-full">
             <label>上下文窗口（token 数）</label>
             <input

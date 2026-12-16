@@ -10,7 +10,7 @@ type CustomProvider struct {
 	ID          string `json:"id"`
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
-	// Protocol 是脚本对网关暴露的标准协议：openai_chat / openai_responses / claude。
+	// Protocol 是脚本对网关暴露的标准协议：openai_chat / openai_responses / claude / gemini。
 	Protocol Protocol `json:"protocol"`
 	// AuthHeader 是脚本访问私有上游时使用的鉴权头名，默认 Authorization。
 	// 实例的 API Key 会通过 UPSTREAM_API_KEY 注入脚本。

@@ -35,14 +35,9 @@ ditto -x -k "$TMP/app.zip" "$TMP/out"
 APP="$(find "$TMP/out" -maxdepth 3 -name 'LLM Protocol Gateway.app' -print -quit)"
 [ -n "$APP" ] || { echo "压缩包里没有 LLM Protocol Gateway.app" >&2; exit 1; }
 
-# 先退出正在运行的旧版本，否则替换后旧进程仍占着数据目录
-osascript -e 'quit app "LLM Protocol Gateway"' >/dev/null 2>&1 || true
-
-rm -rf "/Applications/LLM Protocol Gateway.app"
-ditto "$APP" "/Applications/LLM Protocol Gateway.app"
-xattr -dr com.apple.quarantine "/Applications/LLM Protocol Gateway.app" 2>/dev/null || true
+# 不在调用方原地替换：交给事务脚本完成校验、备份、原子切换、健康检查和失败回滚。
+bash "$(cd "$(dirname "$0")" && pwd)/install-macos-app-bundle.sh" "$APP"
 
 echo
-echo "已安装到 /Applications/LLM Protocol Gateway.app"
+echo "已事务化安装到 /Applications/LLM Protocol Gateway.app"
 echo "数据保留在 ~/Library/Application Support/llm-protocol-gateway/"
-echo "打开：open -a \"LLM Protocol Gateway\""

@@ -120,6 +120,22 @@ JSON 正文也被判成截断，客户端拿到 502。
   usage；心跳不插入半帧，混合 LF/CRLF 按最早帧边界解析，避免把已有正文误判为空。
 - 回归测试覆盖文本与工具同时输出、真实签名回传、空签名尾帧、重试记账、过滤和长度终态；
   附隔离的真实 Codex CLI → 网关 → 模拟 Gemini 工具调用 → 工具结果 → 下一轮测试。
+- Responses→Gemini 转换参考 CC Switch 的 Codex chat history / Gemini shadow 思路：按
+  Provider + Session 保存真实 `functionCall.id`、参数、工具名和 `thoughtSignature`；
+  `previous_response_id` 续跑只带工具结果时按原顺序整组补回缺失的并行 function call，
+  且真实 call id 在响应、functionResponse 与签名回放中逐字一致。旧版全局 call-id
+  签名表会跨会话碰撞，且容易在重启后丢掉签名，这是本次修正的重点。
+- 不再给自定义 Provider 设置“单轮最多多少个工具调用”的硬阈值。收敛依赖结构化历史和
+  真实签名保真；Provider 只保留完全相同工具调用的循环检测。自定义 Provider 不再删除
+  `thoughtSignature`、不再展平 Gemini 工具历史，也不把会话永久标记为降级模式。
+- 网关把同一个运行时会话的 `X-Gateway-Session-Id` 只传给自定义/本机 Gemini Provider；
+  Provider 用它把会话粘滞到签发签名的原 Ocean pod 和 api-key。原后端不可用时返回真实
+  上游错误，不能在 Provider 内改写工具历史。网关收到明确的签名不可回放错误后，只把
+  已登记为旧签名后端的 call id 转成“已经执行完成”的稳定文本底线并重试一次；新产生的
+  工具调用继续保留结构化、签名和真实 id，不会像 Provider 旧实现那样把之后每轮永久展平。
+- 模型目录支持 `nativeProtocol` 模型级硬绑定，并在模型设置弹窗提供选择。显式绑定优先于
+  模型名启发式、会话协议记忆和协议健康回退：非 `gemini-*` 名称的模型被注册为 Gemini 后，
+  客户端请求无论来自 Responses/Chat/Claude/Gemini，都只访问 Gemini 原生入口。
 
 **部署状态**：源码修复需重新构建并替换系统 App，代理改动需在不影响当前会话时重启
 PyCharm 管理的进程后生效；不要把磁盘代码与正在运行的版本混为一谈。

@@ -312,11 +312,17 @@ func TestOpenCodeGoSessionHeadersAndModelProtocolSupport(t *testing.T) {
 	if got := req.Header.Get("x-opencode-session"); !openCodeZenRealSession(got) {
 		t.Fatalf("expected derived x-opencode-session, got %q", got)
 	}
-	// Chat-only 模型不应把 OpenAI Responses 直通给 /zen/go/v1/responses 兼容层
-	if providerSupportsProtocolForModel(provider, domain.ProtocolOpenAIResponses, "deepseek-v4.1-flash") {
-		t.Fatal("deepseek-v4.1-flash on OpenCode Go must convert to openai_chat instead of native /responses")
+	// OpenCode Go 的 /responses 对 deepseek 等模型也能正常返回原生 Responses 形状，
+	// 实测支持清单里有 openai_responses 时就应优先直通，不需要再落到 Chat 转换层。
+	if !providerSupportsProtocolForModel(provider, domain.ProtocolOpenAIResponses, "deepseek-v4.1-flash") {
+		t.Fatal("deepseek-v4.1-flash on OpenCode Go should stay eligible for native /responses")
 	}
 	if !providerSupportsProtocolForModel(provider, domain.ProtocolOpenAIResponses, "gpt-6-luna") {
 		t.Fatal("gpt-6-luna on OpenCode Go should stay eligible for native /responses")
+	}
+	responsesProvider := provider
+	responsesProvider.Protocol = domain.ProtocolOpenAIResponses
+	if got := resolveProviderResponsesURL(responsesProvider, "deepseek-v4.1-flash"); got != "https://opencode.ai/zen/go/v1/responses" {
+		t.Fatalf("deepseek responses URL = %q", got)
 	}
 }

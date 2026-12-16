@@ -58,6 +58,9 @@ export const CODEX_STANDARD_CONTEXT_WINDOW = 272_000;
 /** 网关的 4M 入口给客户端留 400 万 token 名义窗口，真实模型的声明值独立。 */
 export const CODEX_CONTEXT_WINDOW_4M = 4_000_000;
 
+/** Codex 子 agent 工具版本：v2 支持加密委派和新版编排，但要求主、子 agent 命中同一上游。 */
+type CodexMultiAgentVersion = 'v1' | 'v2';
+
 /**
  * 「一键写入本机」时模型目录的位置，相对主目录。
  *
@@ -533,7 +536,116 @@ export function navIDFromPath(pathname: string): NavItemID {
   return match?.id ?? 'input-providers';
 }
 
-export const fixedOutputLabels = ['OpenAI Chat', 'OpenAI Responses', 'Claude'];
+export const fixedOutputLabels = ['OpenAI Chat', 'OpenAI Responses', 'Claude', 'Gemini'];
+
+/**
+ * protocolEndpointDraft 把已保存的协议端点评成编辑弹窗的草稿。
+ * 与 Base URL 相同的值一律回显为空：请求时留空本来就会沿用 Base URL，
+ * 把它们显示出来只会让用户以为表单自己长出了 URL（旧版探测曾这样回填）。
+ */
+export function protocolEndpointDraft(provider: Provider): Record<string, string> {
+  const base = (provider.baseUrl || '').trim().replace(/\/+$/, '').toLowerCase();
+  const draft: Record<string, string> = {openai_chat: '', openai_responses: '', claude: '', gemini: ''};
+  for (const [protocol, value] of Object.entries(provider.protocolEndpoints || {})) {
+    const trimmed = (value || '').trim();
+    if (!trimmed) continue;
+    if (trimmed.replace(/\/+$/, '').toLowerCase() === base) continue;
+    draft[protocol] = trimmed;
+  }
+  return draft;
+}
+
+const STANDARD_PROVIDER_PROTOCOLS: Protocol[] = ['openai_chat', 'openai_responses', 'claude', 'gemini'];
+
+/**
+ * inferUpstreamProtocol 在用户不再手选“默认协议”后，按 Base URL 和显式端点
+ * 自动推导 Provider 的兜底协议。它只认标准协议特征，未知私有地址仍回退 Chat。
+ */
+export function inferUpstreamProtocol(
+  baseUrl: string,
+  protocolEndpoints: Record<string, string> = {},
+  fallback: Protocol = 'openai_chat',
+): Protocol {
+  const raw = (baseUrl || '').trim();
+  if (raw) {
+    let host = '';
+    let path = '';
+    try {
+      const parsed = new URL(raw);
+      host = parsed.hostname.toLowerCase();
+      path = parsed.pathname.toLowerCase().replace(/\/+$/, '');
+    } catch {
+      const rest = raw.toLowerCase().replace(/^[a-z]+:\/\//, '');
+      const slash = rest.indexOf('/');
+      host = (slash >= 0 ? rest.slice(0, slash) : rest).split(':')[0];
+      path = (slash >= 0 ? rest.slice(slash) : '').replace(/\/+$/, '');
+    }
+    if (
+      !path.includes('/openai')
+      && (
+        host === 'generativelanguage.googleapis.com'
+        || (host === 'aiplatform.googleapis.com' && path.includes('/publishers/google/models'))
+        || path.includes(':generatecontent')
+        || path.includes(':streamgeneratecontent')
+        || path.includes('/v1beta')
+      )
+    ) return 'gemini';
+    if (host === 'api.anthropic.com' || path.includes('/anthropic') || path.endsWith('/messages')) return 'claude';
+    if (path.endsWith('/responses')) return 'openai_responses';
+    if (path.endsWith('/chat/completions')) return 'openai_chat';
+  }
+  const explicit = Object.entries(protocolEndpoints || {})
+    .filter(([protocol, value]) => STANDARD_PROVIDER_PROTOCOLS.includes(protocol as Protocol) && String(value || '').trim())
+    .map(([protocol]) => protocol as Protocol);
+  if (explicit.length === 1) return explicit[0];
+  return fallback;
+}
+
+/**
+ * providerSupportProtocols 汇总 Provider 当前已知的协议能力：兜底协议、探测结果
+ * 和显式端点。UI 用它展示“支持哪些协议”，不再暗示用户手选某一个默认协议。
+ */
+export function providerSupportProtocols(value: {
+  protocol?: string;
+  protocolSupport?: string[];
+  protocolEndpoints?: Record<string, string>;
+} | null | undefined): Protocol[] {
+  const seen = new Set<Protocol>();
+  const add = (raw?: string) => {
+    const protocol = (raw || '').trim() as Protocol;
+    if (STANDARD_PROVIDER_PROTOCOLS.includes(protocol)) seen.add(protocol);
+  };
+  add(value?.protocol);
+  for (const item of value?.protocolSupport || []) add(item);
+  for (const [protocol, raw] of Object.entries(value?.protocolEndpoints || {})) {
+    if (String(raw || '').trim()) add(protocol);
+  }
+  return [...seen];
+}
+
+/**
+ * providerAuthHeaderForProtocols 为自动推导的协议集合选择默认鉴权头。单协议
+ * Gemini/Claude 用各自原生头；多协议上游或 OpenAI 系仍用 Authorization。
+ */
+export function providerAuthHeaderForProtocols(protocols: Protocol[]): string {
+  const unique = [...new Set(protocols)];
+  if (unique.length === 1 && unique[0] === 'gemini') return 'x-goog-api-key';
+  if (unique.length === 1 && unique[0] === 'claude') return 'x-api-key';
+  return 'Authorization';
+}
+
+/**
+ * providerPresetProtocolEndpoints 把预设里的已知协议 URL 补成表单需要的
+ * 四协议草稿；未声明的协议一律留空，绝不替厂商猜不存在的入口。
+ */
+export function providerPresetProtocolEndpoints(preset: ProviderPreset): Record<string, string> {
+  const endpoints: Record<string, string> = {openai_chat: '', openai_responses: '', claude: '', gemini: ''};
+  for (const protocol of STANDARD_PROVIDER_PROTOCOLS) {
+    const value = (preset.protocolEndpoints?.[protocol] || '').trim();
+    if (value) endpoints[protocol] = value;
+  }
+  return endpoints;
+}
 
 export const logLevelValues = ['debug', 'info', 'warn', 'error'];
 
@@ -1256,7 +1368,7 @@ export function formatChatTestResponse(result: RouteTestResult) {
 
 /**
  * chatTestAnswer 把一次对话测试的响应读成「人先看的东西」：模型说了什么、想了什么、
- * 花了多少 token。三种上游协议（OpenAI Chat / Responses / Claude）与流式回放的
+ * 花了多少 token。四种上游协议（OpenAI Chat / Responses / Claude / Gemini）与流式回放的
  * 形状都在这里收敛，弹窗只负责排版。
  */
 export type ChatTestAnswer = {
@@ -1279,27 +1391,36 @@ function chatTestUsage(usage: Record<string, unknown> | undefined | null): strin
     return 0;
   };
   const parts: string[] = [];
-  const input = num('prompt_tokens', 'input_tokens');
-  const output = num('completion_tokens', 'output_tokens');
-  const total = num('total_tokens');
+  const input = num('prompt_tokens', 'input_tokens', 'promptTokenCount');
+  const output = num('completion_tokens', 'output_tokens', 'candidatesTokenCount');
+  const total = num('total_tokens', 'totalTokenCount');
   if (input) parts.push(`输入 ${input}`);
   if (output) parts.push(`输出 ${output}`);
   if (!input && !output && total) parts.push(`共 ${total}`);
-  const cacheRead = num('cache_read_input_tokens', 'prompt_cache_hit_tokens', 'cached_tokens');
+  const cacheRead = num('cache_read_input_tokens', 'prompt_cache_hit_tokens', 'cached_tokens', 'cachedContentTokenCount');
   const cacheWrite = num('cache_creation_input_tokens');
   if (cacheRead) parts.push(`缓存读 ${cacheRead}`);
   if (cacheWrite) parts.push(`缓存写 ${cacheWrite}`);
-  const reasoningTokens = num('reasoning_tokens');
+  const reasoningTokens = num('reasoning_tokens', 'thoughtsTokenCount');
   if (reasoningTokens) parts.push(`思考 ${reasoningTokens}`);
   return parts.join(' · ');
 }
 
 // chatTestFromSSE 读流式回放：把每个 chunk 的正文与思考拼回来。
+// geminiCandidateParts 读取 Gemini generateContent / SSE 中的 candidates[0].content.parts。
+function geminiCandidateParts(value: Record<string, unknown>): Record<string, unknown>[] {
+  const candidates = Array.isArray(value.candidates) ? (value.candidates as Record<string, unknown>[]) : [];
+  const content = candidates[0]?.content;
+  if (!content || typeof content !== 'object') return [];
+  const parts = (content as Record<string, unknown>).parts;
+  return Array.isArray(parts) ? (parts as Record<string, unknown>[]) : [];
+}
+
 function chatTestFromSSE(raw: string): ChatTestAnswer {
   const text: string[] = [];
   const reasoning: string[] = [];
   let model = '';
-  let usage = '';
+  const usageData: Record<string, number> = {};
   let sawEvent = false;
   for (const line of raw.split('\n')) {
     const trimmed = line.trim();
@@ -1323,10 +1444,20 @@ function chatTestFromSSE(raw: string): ChatTestAnswer {
       if (part?.type === 'text_delta' && typeof part.text === 'string') text.push(part.text);
       if (part?.type === 'thinking_delta' && typeof part.thinking === 'string') reasoning.push(part.thinking);
     }
-    const built = chatTestUsage(chunk.usage as Record<string, unknown>);
-    if (built) usage = built;
+    for (const part of geminiCandidateParts(chunk)) {
+      if (typeof part.text !== 'string') continue;
+      if (part.thought === true) reasoning.push(part.text);
+      else text.push(part.text);
+    }
+    for (const rawUsage of [chunk.usage, chunk.usageMetadata]) {
+      if (!rawUsage || typeof rawUsage !== 'object') continue;
+      for (const [key, value] of Object.entries(rawUsage as Record<string, unknown>)) {
+        if (typeof value === 'number' && value > 0) usageData[key] = Math.max(usageData[key] || 0, value);
+      }
+    }
   }
   if (!sawEvent) return { text: '', reasoning: '', usage: '', model: '', error: '', parsed: false };
+  const usage = Object.keys(usageData).length ? chatTestUsage(usageData) : '';
   return { text: text.join(''), reasoning: reasoning.join(''), usage, model, error: '', parsed: true };
 }
 
@@ -1347,8 +1478,11 @@ export function chatTestAnswer(result: RouteTestResult | null): ChatTestAnswer |
     : typeof errorNode?.message === 'string' ? errorNode.message
     : typeof body.message === 'string' && !result.success ? body.message : '';
   const answer: ChatTestAnswer = {
-    text: '', reasoning: '', usage: chatTestUsage(body.usage as Record<string, unknown>),
-    model: typeof body.model === 'string' ? body.model : (result.model || ''),
+    text: '', reasoning: '',
+    usage: chatTestUsage(body.usage as Record<string, unknown>)
+      || chatTestUsage(body.usageMetadata as Record<string, unknown>),
+    model: typeof body.model === 'string' ? body.model
+      : typeof body.modelVersion === 'string' ? body.modelVersion : (result.model || ''),
     error: result.success ? '' : (error || result.error || ''),
     parsed: false,
   };
@@ -1377,6 +1511,16 @@ export function chatTestAnswer(result: RouteTestResult | null): ChatTestAnswer |
     for (const block of blocks) {
       if (block.type === 'text' && typeof block.text === 'string') answer.text += block.text;
       if (block.type === 'thinking' && typeof block.thinking === 'string') answer.reasoning += block.thinking;
+    }
+  }
+  const geminiParts = geminiCandidateParts(body);
+  if (geminiParts.length) {
+    // Gemini 原生响应：正文与 thought parts 分开累计。
+    answer.parsed = true;
+    for (const part of geminiParts) {
+      if (typeof part.text !== 'string') continue;
+      if (part.thought === true) answer.reasoning += part.text;
+      else answer.text += part.text;
     }
   }
   if (typeof body.output_text === 'string') { answer.text = body.output_text; answer.parsed = true; }
@@ -1458,7 +1602,7 @@ export function protocolFromLabel(label: string): Protocol {
   return 'openai_chat';
 }
 
-// 协议下拉的品牌图标：三种上游各自的厂商标，和连接方式下拉同一套资产。
+// 协议下拉的品牌图标：四种上游各自的厂商标，和连接方式下拉同一套资产。
 export function protocolIcon(label: string): string {
   const protocol = protocolFromLabel(label);
   if (protocol === 'claude') return 'claude-color';
@@ -1485,14 +1629,14 @@ export function testResultBadge(success?: boolean) {
 
 // selfRegistrationEndpointSpec 描述每种协议下，用户自建服务需要实现的接口
 // 形状：路径、上游协议名称，以及一句话的关键格式提示（供生成 Prompt 使用）。
-// 「连接方式」下拉框里代表自助注册模式的选项文案；三种协议共用同一个选项
+// 「连接方式」下拉框里代表自助注册模式的选项文案；四种协议共用同一个选项
 // （不像 OAuth 选项那样绑定单一协议）。
 export const SELF_REGISTER_CONNECT_LABEL = '内网穿透自助注册（Bearer 令牌）';
 
 // 「连接方式」下拉里 API Key 选项的文案。括号里点明适用范围：本网关只实现了
-// OpenAI Chat / OpenAI Responses / Claude 三种上游协议（见 domain.Protocol），
-// 填任意平台的 key 并不等于就能转发——上游必须原生兼容这三种之一。
-export const API_KEY_CONNECT_LABEL = 'API Key（仅支持 OpenAI Chat / Responses / Claude 三种协议的上游）';
+// OpenAI Chat / OpenAI Responses / Claude / Gemini 四种上游协议（见 domain.Protocol），
+// 填任意平台的 key 并不等于就能转发——上游必须原生兼容这四种之一。
+export const API_KEY_CONNECT_LABEL = 'API Key（支持 OpenAI Chat / Responses / Claude / Gemini 四种协议的上游）';
 
 // selfRegisterPlaceholderBaseURL 是创建时的占位 baseUrl：真实地址由用户自己的
 // 脚本在生成令牌后通过 self-register 接口写入，这里只是先满足"创建 Provider
@@ -1574,7 +1718,7 @@ export function buildSelfRegistrationPrompt(provider: Provider, rawToken: string
   // 改成对应项，否则透传会错位——这一点得在 Prompt 里说清楚。
   // 只列控制台协议下拉里真能选到的那几项（fixedOutputLabels）——提示里让人
   // "回控制台改协议"，就不能指向一个下拉里根本没有的选项。
-  const consoleProtocols: Protocol[] = ['openai_chat', 'openai_responses', 'claude'];
+  const consoleProtocols: Protocol[] = ['openai_chat', 'openai_responses', 'claude', 'gemini'];
   const alternatives = consoleProtocols
     .filter((item) => item !== protocol)
     .map((item) => {
@@ -2180,14 +2324,51 @@ export function trafficLogServing(log: LogEntry, providers: Provider[], routes: 
   const route = routes.find((item) => item.id === log.routeId);
   const primaryId = route?.providerId || '';
   const servedId = log.providerId || '';
-  if (!primaryId || !servedId || primaryId === servedId) return null;
+  if (!primaryId || !servedId) return null;
   const primary = providers.find((item) => item.id === primaryId);
-  const fallbacks = (apiKeys.find((item) => item.id === log.apiKeyId) || {}).fallbackProviderIds || [];
+  const key = apiKeys.find((item) => item.id === log.apiKeyId);
+  const scheduleMode = log.analysis?.scheduleMode || key?.scheduleMode || '';
+  // provider_index 下 p1/p2/... 是固定行号，不是「首选 + 备选」：选中 p3
+  // 就是按第 3 行映射到对应 Provider，日志里必须写 p3，不能标成「备3」。
+  if (scheduleMode === 'provider_index') {
+    return {
+      primary,
+      rank: 0,
+      providerIndex: providerIndexServingRow(log, route, key),
+    };
+  }
+  if (primaryId === servedId) return null;
+  const fallbacks = key?.fallbackProviderIds || [];
   const rank = fallbacks.indexOf(servedId);
   return {
     primary,
     rank: rank >= 0 ? rank + 1 : 0,
   };
+}
+
+/** provider_index 模式下一次请求对应的固定行号；pN 别名优先，其次按键的整条 Provider 链反查。 */
+export function providerIndexServingRow(log: LogEntry, route: Route | undefined, key: APIKey | undefined) {
+  if (!route) return 0;
+  const rawModel = (log.model || '').split(' -> ')[0].trim();
+  const alias = /^p(\d+)(?:\[(?:1m|2m|4m)\])?$/i.exec(rawModel);
+  if (alias) return Number(alias[1]);
+  if (/^default(?:\[(?:1m|2m|4m)\])?$/i.test(rawModel)) return 1;
+  const chain = [route.providerId, ...(key?.fallbackProviderIds || [])].filter(Boolean);
+  const rows = chain
+    .map((providerId, index) => ({providerId, row: index + 1}))
+    .filter((item) => item.providerId === log.providerId);
+  if (rows.length === 0) return 0;
+  if (rows.length === 1) return rows[0].row;
+  const effective = (log.model || '').includes(' -> ')
+    ? (log.model || '').split(' -> ').slice(1).join(' -> ').trim()
+    : rawModel;
+  for (const item of rows) {
+    const locked = item.row === 1
+      ? (key?.modelOverride || '')
+      : ((key?.fallbackModels && key.fallbackModels[item.row - 2]) || key?.fallbackModelOverrides?.[item.providerId] || '');
+    if (locked && (locked === rawModel || locked === effective)) return item.row;
+  }
+  return rows[0].row;
 }
 
 // isWorkBuddyConnectKind 判定两个 WorkBuddy 构建：它们只在端点与模型表上不同，
@@ -2336,6 +2517,23 @@ export function isOpenCodeGoBaseURL(value?: string): boolean {
     const host = parsed.hostname.toLowerCase();
     const openCodeHost = host === 'opencode.ai' || host.endsWith('.opencode.ai');
     return openCodeHost && /^\/zen\/go(?:\/|$)/i.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * isCommandCodeBaseURL 只认官方 api.commandcode.ai 的 /provider 根系。
+ * /providers 与 /provider-v2 一类近似路径不能触发额度卡片，更不能把 Key 发出。
+ */
+export function isCommandCodeBaseURL(value?: string): boolean {
+  const raw = (value || '').trim();
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.hostname.toLowerCase() !== 'api.commandcode.ai') return false;
+    const path = parsed.pathname.toLowerCase().replace(/\/+$/, '');
+    return path === '/provider' || path.startsWith('/provider/');
   } catch {
     return false;
   }
@@ -2896,7 +3094,7 @@ export function buildApiKeyOpenCodeConfig(key: APIKey, route: Route | undefined,
   const model = resolveApiKeyModel(key, provider);
   const root = apiKeyGatewayRoot(endpoints, publicBase);
   const protocol = route?.outputProtocol;
-  // OpenCode 通过不同 AI SDK 包对接三种输出协议：
+  // OpenCode 通过不同 AI SDK 包对接四种输出协议：
   // - Claude Messages → @ai-sdk/anthropic（baseURL 需含 /v1，SDK 再拼 /messages）
   // - OpenAI Responses → @ai-sdk/openai
   // - OpenAI Chat → @ai-sdk/openai-compatible
@@ -2994,6 +3192,11 @@ export function buildApiKeyCodexModelCatalogJSON(key: APIKey, provider?: Provide
   const defaultEffort = resolveCodexReasoningEffort(key);
   const providerIndex = key.scheduleMode === 'provider_index';
   const providerIndexEntries = codexProviderIndexReservedAliases();
+  // provider_index 的 pN/default 是硬绑定：主 agent 发 pN，子 agent 省略 model
+  // 继承同一个 pN，双方固定命中同一行，因此 v2 的加密委派不会跨供应商。其他调度
+  // 模式可能沿链路故障转移；provider_index 下直接请求具体模型名也允许兜底到其他
+  // 行，所以这两类目录项继续使用 v1 的明文委派。
+  const indexedAliasMultiAgentVersion: CodexMultiAgentVersion = providerIndex ? 'v2' : 'v1';
   // 两个固定别名，和 Claude 侧同一套做法：客户端只认 default / default[1m]，
   // 真正用哪个模型由网关按这把 Key 的配置解析（ModelOverride → 默认模型）。
   // 于是换模型、换 provider 全在平台上改，Codex 的配置一个字都不用动，也就不
@@ -3003,8 +3206,16 @@ export function buildApiKeyCodexModelCatalogJSON(key: APIKey, provider?: Provide
   // context_window 决定什么时候压缩上下文，所以「要 1M 就用 default[1m]」在
   // 客户端侧就是一次模型切换。序号绑定时保留元数据给旧会话和后台记忆使用，
   // 但菜单只显示两个窗口的行号，默认模型也直接选第一行。
-  const defaults = CODEX_RESERVED_ALIASES.map((entry) => ({...entry, visible: !providerIndex}));
-  const rows = providerIndexEntries.map((entry) => ({...entry, visible: true}));
+  const defaults = CODEX_RESERVED_ALIASES.map((entry) => ({
+    ...entry,
+    visible: !providerIndex,
+    multiAgentVersion: indexedAliasMultiAgentVersion,
+  }));
+  const rows = providerIndexEntries.map((entry) => ({
+    ...entry,
+    visible: true,
+    multiAgentVersion: indexedAliasMultiAgentVersion,
+  }));
   const entries = providerIndex ? [...rows, ...defaults] : [...defaults, ...rows];
   const seen = new Set(entries.map((entry) => entry.slug.toLowerCase()));
   for (const slug of slugs) {
@@ -3017,6 +3228,7 @@ export function buildApiKeyCodexModelCatalogJSON(key: APIKey, provider?: Provide
       description: `${slug} (via LLM Protocol Gateway)`,
       window: openCodeModelLimit(slug, provider, aliases).context,
       visible: !providerIndex,
+      multiAgentVersion: 'v1' as const,
     });
   }
   const models = entries.map((entry, index) => codexCatalogEntry({
@@ -3028,6 +3240,7 @@ export function buildApiKeyCodexModelCatalogJSON(key: APIKey, provider?: Provide
     reasoningLevels,
     priority: index,
     visible: entry.visible,
+    multiAgentVersion: entry.multiAgentVersion,
   }));
   return `${JSON.stringify({ models }, null, 2)}\n`;
 }
@@ -3072,6 +3285,7 @@ function codexCatalogEntry(input: {
   reasoningLevels: Array<{ effort: string; description: string }>;
   priority: number;
   visible: boolean;
+  multiAgentVersion: CodexMultiAgentVersion;
 }) {
   return {
     slug: input.slug,
@@ -3094,6 +3308,7 @@ function codexCatalogEntry(input: {
     apply_patch_tool_type: null,
     truncation_policy: { mode: 'tokens', limit: 10000 },
     supports_parallel_tool_calls: true,
+    multi_agent_version: input.multiAgentVersion,
     experimental_supported_tools: [],
     input_modalities: ['text', 'image'],
   };
@@ -3102,6 +3317,16 @@ function codexCatalogEntry(input: {
 /** 按 Key 调度模式选 Codex 默认入口；序号绑定的第一行与 default[1m] 路由等价。 */
 export function codexDefaultModel(key: APIKey): string {
   return key.scheduleMode === 'provider_index' ? 'p1[1m]' : 'default[1m]';
+}
+
+/** 按 Key 调度模式选 Claude Code 默认入口，和 Codex 使用同一套序号绑定语义。 */
+export function claudeDefaultModel(key: APIKey): string {
+  return key.scheduleMode === 'provider_index' ? 'p1[1m]' : 'default[1m]';
+}
+
+/** 去掉 Claude 的窗口标记，供短任务/子 agent 档位使用。 */
+export function stripClaudeContextTag(model: string): string {
+  return model.trim().replace(/\[(?:1m|2m|4m)\]\s*$/i, '').trim();
 }
 
 /** 生成 Codex 配置预览，实际模型仍按网关的 Key 与 Provider 配置解析。 */
@@ -3171,7 +3396,7 @@ export function withClaude1MContext(model: string) {
 export function buildApiKeyClaudeConfig(key: APIKey, route: Route | undefined, endpoints: OutputEndpoint[], publicBase: string, provider?: Provider) {
   // 与 Codex 和 Claude Code 一键接入保持一致：客户端只认保留别名，真实模型由
   // 网关按这把 Key 选择；默认带 [1m]，让客户端按 100 万上下文窗口计算。
-  const model = 'default[1m]';
+  const model = claudeDefaultModel(key);
   const baseURL = `${apiKeyGatewayRoot(endpoints, publicBase)}/anthropic`;
   const config = {
     env: {
@@ -3209,26 +3434,29 @@ export function buildApiKeyClaudeConfig(key: APIKey, route: Route | undefined, e
 export function buildClaudeCodeSwitcherEnv(options: {
   baseURL: string;
   token: string;
+  model?: string;
   oneMillionContext?: boolean;
 }) {
-  const suffix = options.oneMillionContext === false ? '' : '[1m]';
+  const requestedModel = (options.model || 'default[1m]').trim();
+  const big = options.oneMillionContext === false ? stripClaudeContextTag(requestedModel) : requestedModel;
+  const small = stripClaudeContextTag(big);
   return {
     ANTHROPIC_BASE_URL: options.baseURL,
     ANTHROPIC_AUTH_TOKEN: options.token,
-    ANTHROPIC_MODEL: `default${suffix}`,
-    ANTHROPIC_DEFAULT_OPUS_MODEL: `default${suffix}`,
-    ANTHROPIC_DEFAULT_SONNET_MODEL: `default${suffix}`,
-    ANTHROPIC_DEFAULT_FABLE_MODEL: `default${suffix}`,
-    ANTHROPIC_DEFAULT_HAIKU_MODEL: 'default',
-    ANTHROPIC_SMALL_FAST_MODEL: 'default',
-    CLAUDE_CODE_SUBAGENT_MODEL: 'default',
+    ANTHROPIC_MODEL: big,
+    ANTHROPIC_DEFAULT_OPUS_MODEL: big,
+    ANTHROPIC_DEFAULT_SONNET_MODEL: big,
+    ANTHROPIC_DEFAULT_FABLE_MODEL: big,
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: small,
+    ANTHROPIC_SMALL_FAST_MODEL: small,
+    CLAUDE_CODE_SUBAGENT_MODEL: small,
   } as Record<string, string>;
 }
 
 /** `~/.claude/settings.json` 的 env 片段（完整版，含子 agent 档位）。 */
 export function buildClaudeCodeSwitcherConfig(key: APIKey, endpoints: OutputEndpoint[], publicBase: string, oneMillionContext = true) {
   const baseURL = `${apiKeyGatewayRoot(endpoints, publicBase)}/anthropic`;
-  const env = buildClaudeCodeSwitcherEnv({baseURL, token: key.key, oneMillionContext});
+  const env = buildClaudeCodeSwitcherEnv({baseURL, token: key.key, model: claudeDefaultModel(key), oneMillionContext});
   return `${JSON.stringify({env, model: env.ANTHROPIC_MODEL}, null, 2)}\n`;
 }
 
@@ -3276,7 +3504,7 @@ export function buildClaudeCodeSwitcherScript(
     'data.setdefault("model", NEW["model"])',
     'FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8")',
     'print(f"已写入: {FILE}")',
-    'print("模型已固定为 default[1m]，之后在网关平台换模型 / 换 Provider 都不用改这里。")',
+    'print("模型已固定为 " + NEW["model"] + "，之后在网关平台换模型 / 换 Provider 都不用改这里。")',
     'print("环境变量只在客户端启动时读取：请重开一次 claude（或桌面端）。")',
   ].join('\n');
   return wrapMacPythonScript(py, '修改脚本（把 Claude Code 接到本网关；只更新 env 里本工具管理的键，保留你其它配置）');
@@ -3320,12 +3548,14 @@ export async function applyClaudeClientSetup(options: {
   gatewayURL: string;
   token: string;
   model: string;
+  scheduleMode?: string;
 }): Promise<ClientSetupOutcome> {
   return postClientSetup({
     baseUrl: options.baseURL,
     gatewayUrl: options.gatewayURL,
     token: options.token,
     model: options.model,
+    claudeScheduleMode: options.scheduleMode || '',
   });
 }
 
@@ -3544,8 +3774,10 @@ export function buildApiKeyCodexConfigPatchScript(
     '                continue',
     '            out.append(line)',
     '            continue',
-    '        if not seen_table and raw.split("=", 1)[0].strip() in managed_keys:',
-    '            continue',
+    '        if not seen_table:',
+    '            key = raw.split("=", 1)[0].strip()',
+    '            if key in managed_keys or key == "model_providers" or key.startswith("model_providers."):',
+    '                continue',
     '        out.append(line)',
     '    return "".join(out)',
     '',
@@ -3850,9 +4082,11 @@ export function buildApiKeyCodexConfigPatchScript(
     '    mc, ml = _agents_mode_meta(mode)',
     '    if mc == "provider_index":',
     '        detail = f"- 当前 API Key 调度模式为「{ml}」：显式传 \"default\" 会固定落到第 1 行（`p1[1m]`）而不是主对话模型；仅在用户明确要求跨行指定模型时，从目录选择 `p1[1m]`～`p6[1m]`、`p1[4m]`～`p6[4m]` 或具体模型名。"',
+    '        version_detail = "- 当前 provider_index 模式使用 Codex v2 子 agent：派发时必须省略 `model`，让主、子 agent 都停留在同一个 `pN` 行；禁止把子 agent 固定到其他行，否则加密任务可能无法解开。"',
     '    else:',
     '        detail = f"- 当前 API Key 调度模式为「{ml}」：省略 `model` 会自动继承父对话所选模型；显式传 \"default\" 会退回默认模型配置，仅在用户明确要求子 agent 使用其他模型时从可用模型目录选择。"',
-    '    return "\n".join([AGENTS_BEGIN, f"<!-- lpg-codex-agents-version: 1; schedule-mode: {mc} -->", "## 子 agent 模型继承与路由约定（由 LLM Protocol Gateway 自动维护）", "- 调用 `spawn_agent` 派发子 agent 时，除非用户明确指定切换其他模型，否则**禁止填写 `model` 参数（尤其不要填 \"default\"）**，必须省略 `model` 字段以继承主对话当前使用的模型。", detail, AGENTS_END]) + "\n"',
+    '        version_detail = "- 当前调度模式使用 Codex v1 经典子 agent：主、子 agent 可能沿 Provider 链故障转移，不要手动开启 `[features] multi_agent_v2 = true`。"',
+    '    return "\n".join([AGENTS_BEGIN, f"<!-- lpg-codex-agents-version: 2; schedule-mode: {mc} -->", "## 子 agent 模型继承与路由约定（由 LLM Protocol Gateway 自动维护）", "- 调用 `spawn_agent` 派发子 agent 时，除非用户明确指定切换其他模型，否则**禁止填写 `model` 参数（尤其不要填 \"default\"）**，必须省略 `model` 字段以继承主对话当前使用的模型。", detail, version_detail, AGENTS_END]) + "\n"',
     'def _strip_legacy_manual_agents(text: str):',
     '    lines = text.split("\n")',
     '    for i, line in enumerate(lines):',
@@ -4124,8 +4358,8 @@ export function buildApiKeyClientConfig(
 
 export function clientConfigProtocolHint(client: 'opencode' | 'codex' | 'claude', route?: Route) {
   if (!route) return '请先绑定输出协议';
-  if (client === 'opencode' && route.outputProtocol !== 'openai_chat' && route.outputProtocol !== 'openai_responses' && route.outputProtocol !== 'claude') {
-    return 'OpenCode 需要密钥输出协议为 OpenAI Chat / Responses / Claude';
+  if (client === 'opencode' && route.outputProtocol !== 'openai_chat' && route.outputProtocol !== 'openai_responses' && route.outputProtocol !== 'claude' && route.outputProtocol !== 'gemini') {
+    return 'OpenCode 需要密钥输出协议为 OpenAI Chat / Responses / Claude / Gemini';
   }
   if (client === 'codex' && route.outputProtocol !== 'openai_responses') {
     return 'Codex 需要密钥输出协议为 OpenAI Responses';
@@ -4138,7 +4372,7 @@ export function clientConfigProtocolHint(client: 'opencode' | 'codex' | 'claude'
 
 export function clientConfigCompatible(client: 'opencode' | 'codex' | 'claude', protocol?: Protocol) {
   if (!protocol) return false;
-  if (client === 'opencode') return protocol === 'openai_chat' || protocol === 'openai_responses' || protocol === 'claude';
+  if (client === 'opencode') return protocol === 'openai_chat' || protocol === 'openai_responses' || protocol === 'claude' || protocol === 'gemini';
   if (client === 'codex') return protocol === 'openai_responses';
   return protocol === 'claude';
 }

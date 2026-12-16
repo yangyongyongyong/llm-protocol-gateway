@@ -337,7 +337,7 @@ func (s *Server) selectPeerProvider(allowed map[string]bool, requestedProviderID
 			return false
 		}
 		if protocol != "" {
-			if required := openCodeGoModelProtocol(provider, model); required != "" {
+			if required := modelRequiredProtocol(provider, model); required != "" {
 				if protocol != required {
 					return false
 				}
@@ -372,7 +372,7 @@ func (s *Server) selectPeerProvider(allowed map[string]bool, requestedProviderID
 // 这条链路最容易解释的性质）。
 func peerDecisionFor(provider domain.Provider, protocol domain.Protocol, model string) domain.RouteDecision {
 	effective := provider.Protocol
-	if required := openCodeGoModelProtocol(provider, model); required != "" {
+	if required := modelRequiredProtocol(provider, model); required != "" {
 		effective = required
 	} else if protocol != "" && providerSupportsProtocol(provider, protocol) {
 		effective = protocol

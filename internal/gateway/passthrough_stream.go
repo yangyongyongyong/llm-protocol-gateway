@@ -816,6 +816,10 @@ type passThroughOpeningWriter struct {
 	opening bytes.Buffer
 	tee     *streamTee
 	end     *streamEndReader // to tell when the log copy can be let go
+	// tail 仅保留最近写入的 4 个字节，用于判断当前是否刚结束完整 SSE 帧（\n\n / \r\n\r\n），
+	// 从而让 WriteSSEHeartbeat 在半帧时跳过 : ping，避免把心跳插进未写完的 JSON 行。
+	tail    [4]byte
+	tailLen int
 	// mu serialises the copy loop's Write with the heartbeat goroutine's Flush
 	// (and WriteHeader) on the one http.ResponseWriter underneath. net/http
 	// forbids touching a ResponseWriter from two goroutines at once: a Flush
@@ -870,7 +874,65 @@ func (o *passThroughOpeningWriter) Write(p []byte) (int, error) {
 		// only held for a log that is written once the stream is over.
 		o.tee.releaseLogCopy()
 	}
-	return o.w.Write(p)
+	n, err := o.w.Write(p)
+	if n > 0 {
+		o.recordTailLocked(p[:n])
+	}
+	return n, err
+}
+
+// recordTailLocked 维护最近写往下游的至多 4 个字节，用于跨多次 Write 识别帧边界。
+func (o *passThroughOpeningWriter) recordTailLocked(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	if len(p) >= len(o.tail) {
+		copy(o.tail[:], p[len(p)-len(o.tail):])
+		o.tailLen = len(o.tail)
+		return
+	}
+	keep := min(o.tailLen, len(o.tail)-len(p))
+	if keep > 0 && o.tailLen > keep {
+		copy(o.tail[:keep], o.tail[o.tailLen-keep:o.tailLen])
+	}
+	copy(o.tail[keep:], p)
+	o.tailLen = keep + len(p)
+}
+
+// atSSEFrameBoundaryLocked 判断当前是否处于安全可插心跳的位置（尚未发送正文，或刚结束一个 SSE 事件空行）。
+func (o *passThroughOpeningWriter) atSSEFrameBoundaryLocked() bool {
+	if o.tailLen == 0 {
+		return true
+	}
+	t := o.tail[:o.tailLen]
+	return bytes.HasSuffix(t, []byte("\n\n")) ||
+		bytes.HasSuffix(t, []byte("\r\n\r\n")) ||
+		bytes.HasSuffix(t, []byte("\r\n\n")) ||
+		bytes.HasSuffix(t, []byte("\n\r\n"))
+}
+
+// WriteSSEHeartbeat 在流未开始或刚结束完整 SSE 帧时写入 : ping\n\n 并立即 Flush；
+// 若当前正处于未闭合事件（例如半行 JSON 或仅有 event: 行）则跳过本次心跳，防止破坏 JSON 帧。
+func (o *passThroughOpeningWriter) WriteSSEHeartbeat() error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if !o.atSSEFrameBoundaryLocked() {
+		return nil
+	}
+	if o.tee != nil {
+		_, _ = o.tee.Write(sseHeartbeatComment)
+	}
+	n, err := o.w.Write(sseHeartbeatComment)
+	if n > 0 {
+		o.recordTailLocked(sseHeartbeatComment[:n])
+	}
+	if err != nil {
+		return err
+	}
+	if f, ok := o.w.(http.Flusher); ok {
+		f.Flush()
+	}
+	return nil
 }
 
 // cut is what the stream wrote of its turn, as a turn cut after its opening:

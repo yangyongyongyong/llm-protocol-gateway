@@ -53,6 +53,9 @@ func (g *responsesEmptyTurnGuard) WriteSSEHeartbeat() error {
 	if g.buf.Len() != 0 {
 		return nil
 	}
+	if hb, ok := g.dst.(sseHeartbeater); ok {
+		return hb.WriteSSEHeartbeat()
+	}
 	if _, err := g.dst.Write(sseHeartbeatComment); err != nil {
 		return err
 	}

@@ -246,8 +246,11 @@ func TestApplyCodexSyncsAgentsMD(t *testing.T) {
 		t.Fatalf("AgentsPath = %q, want %q", res.AgentsPath, agentsPath)
 	}
 	gotOrder := readFile(t, agentsPath)
-	if !strings.Contains(gotOrder, "<!-- lpg-codex-agents-version: 1; schedule-mode: order -->") {
+	if !strings.Contains(gotOrder, "<!-- lpg-codex-agents-version: 2; schedule-mode: order -->") {
 		t.Fatalf("缺少版本与 order 标记:\n%s", gotOrder)
+	}
+	if !strings.Contains(gotOrder, "v1 经典子 agent") {
+		t.Fatalf("order 模式缺少 v1 子 agent 说明:\n%s", gotOrder)
 	}
 
 	resRepeat, err := ApplyCodex(e)
@@ -269,6 +272,9 @@ func TestApplyCodexSyncsAgentsMD(t *testing.T) {
 	}
 	if !strings.Contains(gotIndex, "schedule-mode: provider_index") || !strings.Contains(gotIndex, "p1") {
 		t.Fatalf("未升级为 provider_index 说明:\n%s", gotIndex)
+	}
+	if !strings.Contains(gotIndex, "v2 子 agent") || !strings.Contains(gotIndex, "同一个 `pN` 行") {
+		t.Fatalf("provider_index 未说明 v2 同行约束:\n%s", gotIndex)
 	}
 
 	// 未知未来调度模式也应正常生成动态描述，不写死报错

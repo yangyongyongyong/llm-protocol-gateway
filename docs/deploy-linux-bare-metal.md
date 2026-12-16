@@ -310,13 +310,14 @@ sudo firewall-cmd --permanent --add-port=18093/tcp && sudo firewall-cmd --reload
 
 5. 创建对外 API Key，按需配置模型映射、思考深度、Provider 备选链。
 
-6. 客户端接入地址（同一个 18093 端口，三种协议并存）：
+6. 客户端接入地址（同一个 18093 端口，四种协议并存）：
 
    | 客户端协议 | Base URL |
    | --- | --- |
    | OpenAI Chat（Cursor 等） | `http://<服务器IP>:18093/v1` |
    | OpenAI Responses（Codex 等） | `http://<服务器IP>:18093/openai/v1` |
    | Claude（Claude Code 等） | `http://<服务器IP>:18093/anthropic` |
+   | Gemini（Google SDK 等） | `http://<服务器IP>:18093/v1beta` |
 
    冒烟验证（把 `$KEY` 换成控制台创建的对外 Key）：
 

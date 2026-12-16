@@ -31,6 +31,9 @@ func (s *Server) handleSetupClients(w http.ResponseWriter, r *http.Request) {
 		GatewayURL string `json:"gatewayUrl"`
 		Token      string `json:"token"`
 		Model      string `json:"model"`
+		// ClaudeScheduleMode 让 Claude Code 的本机配置与 Codex 一样按 Key 的
+		// provider_index 模式选择第一行 p1[1m]；其它模式继续使用 default[1m]。
+		ClaudeScheduleMode string `json:"claudeScheduleMode"`
 		// Client 决定写哪一家：空 / "claude" 是原有的 Claude CLI + Desktop；
 		// "codex" 走 Codex CLI 的 ~/.codex/config.toml。
 		Client string `json:"client"`
@@ -74,10 +77,11 @@ func (s *Server) handleSetupClients(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, err := clidesktop.Apply(clidesktop.Endpoint{
-		BaseURL:    strings.TrimSpace(input.BaseURL),
-		GatewayURL: strings.TrimSpace(input.GatewayURL),
-		Token:      strings.TrimSpace(input.Token),
-		Model:      strings.TrimSpace(input.Model),
+		BaseURL:      strings.TrimSpace(input.BaseURL),
+		GatewayURL:   strings.TrimSpace(input.GatewayURL),
+		Token:        strings.TrimSpace(input.Token),
+		Model:        strings.TrimSpace(input.Model),
+		ScheduleMode: strings.TrimSpace(input.ClaudeScheduleMode),
 	})
 	payload := map[string]any{"ok": err == nil, "result": res}
 	if err != nil {

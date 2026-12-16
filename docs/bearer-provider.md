@@ -2,7 +2,7 @@
 
 本文档说明如何在本网关中配置、使用与运维 **Bearer 令牌（API Key）** 类型的
 Provider，以及它的鉴权、健康探测、故障转移与"自注册"机制。适用于对接任意
-OpenAI Chat / OpenAI Responses / Claude 协议、且用一串密钥做鉴权的上游。
+OpenAI Chat / OpenAI Responses / Claude / Gemini 协议、且用一串密钥做鉴权的上游。
 
 > 与 OAuth 类 Provider（`claude_oauth` / `cursor_oauth` / `chatgpt_oauth`）的区别：
 > Bearer Provider 用一个固定密钥直接发往上游，`BaseURL` 可自由设置；OAuth 类
@@ -16,10 +16,12 @@ Bearer Provider 对应 `AuthType = "api_key"`（或留空 `""`，等价默认）
 
 | 字段 | 说明 |
 | --- | --- |
-| `protocol` | 上游实现的协议：`openai_chat` / `openai_responses` / `claude` |
+| `protocol` | 网关内部维护的兜底协议：`openai_chat` / `openai_responses` / `claude` / `gemini`；普通 API Key Provider 不再需要用户手选 |
 | `baseUrl` | 上游入口 URL（可为你的 Cloudflare 域名、第三方中转等） |
+| `protocolEndpoints` | 按协议覆盖的根地址；已知预设会自动填入，探测只回填与 `baseUrl` 不同的根 |
+| `protocolSupport` | 已识别/实测支持的协议清单，用于优先按客户端协议直通 |
 | `apiKeySource` | 密钥来源，见下文格式 |
-| `authHeader` | 承载密钥的请求头，默认 `Authorization`；Claude 惯例用 `x-api-key` |
+| `authHeader` | 承载密钥的请求头；单协议 Gemini 用 `x-goog-api-key`、Claude 用 `x-api-key`，其余默认 `Authorization` |
 | `defaultModel` | 缺省模型名（客户端未显式指定时兜底） |
 
 对应代码：`internal/domain/types.go`（`Provider` 结构、`AuthTypeAPIKey`）。
@@ -58,12 +60,23 @@ apiKeySource = "env:MY_UPSTREAM_KEY"
 - Claude 上游：`authHeader = x-api-key`，最终发出 `x-api-key: <token>`（不加 Bearer 前缀）。
 - 自定义头（如 `X-Api-Key`、`api-key`）也支持，按原样设置、不加前缀。
 
-> 控制台"创建 Provider"表单的默认约定：Claude 协议默认 `x-api-key`，其余默认
-> `Authorization`。
+> 控制台"创建 Provider"表单的默认约定：单协议 Gemini 用 `x-goog-api-key`、
+> Claude 用 `x-api-key`；多协议上游默认 `Authorization`。普通 API Key Provider 的
+> `protocol` 由预设、BaseURL、显式端点和后台探测自动维护，不再是用户手选项。
 
 ---
 
 ## 4. BaseURL 与"获取模型"地址推导
+
+> Command Code 预设会自动填入三条官方入口：
+> `https://api.commandcode.ai/provider/v1/chat/completions`、
+> `https://api.commandcode.ai/provider/v1/responses`、
+> `https://api.commandcode.ai/provider/v1/messages`。官方 Provider API 没有 Gemini
+> 端点；Claude 型号只能走 Messages，其余模型优先走 Chat/Responses。用户即使粘贴
+> cc-switch 文档里的 `/provider` 根，网关也会规范到 `/provider/v1` 后再拼标准路径。
+> 额度卡片通过 `/alpha/whoami`、`/alpha/billing/credits`、`/alpha/billing/subscriptions`
+> 和 `/alpha/usage/summary` 读取 5 小时、周、月套餐额度；Key 只由后端使用。
+
 
 拉取模型列表 / 可用性探测会基于 `baseUrl` 推导出一个 `/models` 地址
 （`deriveModelsURL`，`internal/gateway/server.go`）：
@@ -166,9 +179,16 @@ IP 被 GFW 识别，和请求频率无关。如需降频，可调大 `providerFa
 
 - **与主 Provider 同协议**：请求里的模型名优先原样带给备选；若备选的模型目录里没有该模型
   且配置了 `defaultModel`，会用备选自己的默认模型兜底。
-- **当前 Provider 支持客户端协议**：优先按客户端协议直通；`ProtocolSupport` 已实测支持的
+- **当前 Provider 支持客户端协议**：普通模型优先按客户端协议直通；`ProtocolSupport` 已实测支持的
   多协议上游会在当前 Provider 内先尝试同协议直通。直通失败且尚未向客户端提交内容时，才回退
-  到该 Provider 的声明协议做转换。
+  到该 Provider 自动维护的兜底协议做转换。Gemini 型号与 GPT/o 系列例外：它们先走模型原生
+  Gemini / Responses 协议，客户端协议不同由网关转换。
+- **模型级协议健康记忆**：网关按 `Provider × Model × 客户端协议 × 上游协议 × 能力`
+  （stream/tools/thinking）记录协议合同错误、短期冷却和已学稳定接口。只有 404/405、模型不支持、
+  schema 不匹配或响应形状错误才允许在同一 Provider 内换一次协议；鉴权、限流、超时、上下文超限
+  和客户端断开不会触发换协议。单请求最多两次协议尝试，成功后会复用稳定接口并固定同会话协议。
+  持久化键为 settings 的 `modelProtocolHealthV1`，只保存 Provider/模型/协议/能力等路由元数据，
+  不含密钥或请求正文；Base URL、端点、`protocolSupport` 或 Provider 脚本变化会自动使旧记录失效。
 - **当前 Provider 不支持客户端协议**：网关自动做协议转换，不要求用户锁定模型。
   `fallbackModels` 与 `fallbackProviderIds` 按位置对齐，是每个链路行的固定模型（旧客户端仍可发送
   `fallbackModelOverrides`，读取时会按 Provider 首次出现归一化）；未配置时仍按
@@ -225,7 +245,9 @@ Key 级（也可存进"方案" `KeyProfile`，切方案一起切），空 = 现�
 | `provider_index` | **按行绑定**：`pN[1m]` 与 `pN[4m]` 都只请求第 N 行，不读取或写入会话粘性；兼容旧客户端的裸 `pN`，以及固定命中第 1 行的 `default` / `default[1m]`。同一 Provider 可重复成多行并各锁不同模型，超出当前链路的行号返回 400。客户端直接发送具体模型名时，先匹配锁定行或目录 Provider；若模型或匹配行不可用，才按配置的 Provider + Model 行顺序依次转换兜底，并在日志显示 `原模型 -> 实际模型`。 |
 
 Codex 序号绑定模式的一键配置默认选 `p1[1m]`。模型选择器固定显示 `p1[1m]`～`p6[1m]`，再显示 `p1[4m]`～`p6[4m]`，不按已配置行数截断；`default[1m]` 和真实模型的元数据仍保留，供后台记忆和已有会话使用。`[1m]` / `[4m]` 分别给客户端声明 `1,000,000` / `4,000,000` token 名义窗口，**不会扩大上游实际能力**。
-`/v1/models`、`/openai/v1/models`、`/anthropic/v1/models` 仍列出真实模型、`default` / `default[1m]` 和 Key 自定义模型；序号绑定时再注入上述两组，不新增裸 `pN`。Claude Code / Claude Desktop 的扩展窗口仍按它们支持的 1M 档识别。
+`/v1/models`、`/openai/v1/models`、`/anthropic/v1/models` 仍列出真实模型、`default` / `default[1m]` 和 Key 自定义模型；序号绑定时再注入上述两组，不新增裸 `pN`。Claude Code 的一键配置在序号绑定模式下默认写 `p1[1m]`，其模型选择器可选 `p1[1m]`～`p6[1m]`，与 Codex 的默认入口对齐；Claude Code / Claude Desktop 的扩展窗口仍按它们支持的 1M 档识别。
+
+**Codex 子 agent 版本按目录行控制**：`provider_index` 的 `pN` / `default` 是硬绑定单行，主、子 agent 省略 `model` 时会命中同一个 `pN`，因此模型目录给这些行写 `"multi_agent_version": "v2"`；`order` / `rotate` / `least_used` / `quota` / `spread` 可能沿 Provider 链故障转移，`provider_index` 下直接请求的具体模型名也允许兜底，所以这些目录项写 `"v1"` 使用明文经典委派。手动在 `config.toml` 写 `[features] multi_agent_v2 = true` 会覆盖目录值；若要保留按调度模式区分的行为，不要全局打开它。修改模型目录后需完整重启 Codex app-server / Desktop 才会重新读取。
 
 **OpenCode Go 的 4M 模型**：把网关密钥某一行固定到 OpenCode Go 的 `subq-savant-1.4-free`，再在 Codex 选择同一行的 `[4m]`。该模型的真实目录窗口为 `4,194,304` token，且只走 `https://opencode.ai/inference/go/openai/v1/responses`。网关识别后自动选择该端点，保留 Go 凭据和稳定会话头；Codex 的 `function_call` 与 `function_call_output` 一并按原生协议回传，避免旧 Chat 兼容层拒绝工具输出。现有的 `…/zen/go/v1` Provider 地址可以不改，其他模型继续使用各自的协议。
 

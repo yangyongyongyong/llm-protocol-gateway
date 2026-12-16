@@ -495,9 +495,12 @@ func mergeProviderImport(existing, incoming domain.Provider) domain.Provider {
 	if incoming.Models != nil {
 		// 导入包自己带了窗口设置，就以它为谁；没带的（升级前导出的包）沿用本机
 		// 已有的那份，别让一次恢复把运维手动设的窗口悄悄抹掉。
-		updated.Models = carryModelContextOverrides(cloneModels(incoming.Models), existing.Models)
+		updated.Models = carryModelRoutingOverrides(cloneModels(incoming.Models), existing.Models)
 	}
 	updated.RequestAdapter = cloneRequestAdapter(incoming.RequestAdapter)
+	if incoming.ProtocolEndpoints != nil {
+		updated.ProtocolEndpoints = normalizeProtocolEndpointsMap(incoming.ProtocolEndpoints)
+	}
 	updated.ProviderScript = cloneProviderScript(incoming.ProviderScript)
 	updated.CustomProviderID = incoming.CustomProviderID
 	updated.ClaudeOAuth = mergeClaudeOAuthImport(existing.ClaudeOAuth, incoming.ClaudeOAuth)

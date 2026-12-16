@@ -62,6 +62,25 @@ AI / 脚本可调用 App 内置 CLI：
 open "desktop/build/bin/LLM Protocol Gateway.app"
 ```
 
+## 替换系统 App（事务化）
+
+不要手工在 `/Applications` 里覆盖或先删旧 App。更新系统安装位置统一使用：
+
+```bash
+bash scripts/install-macos-app-bundle.sh "desktop/build/bin/LLM Protocol Gateway.app" --version 1.0.99-dev
+```
+
+脚本按以下顺序执行，任一关键步骤失败自动回滚：
+
+1. 校验新 bundle 的可执行文件、`Info.plist` 和版本号；
+2. 将现有 `/Applications/LLM Protocol Gateway.app` 完整备份为带时间戳目录；
+3. 在同卷暂存新 bundle，再用 rename 原子切换；
+4. 停止旧 App 进程并启动新 App；
+5. 轮询 `/__app/version`，确认运行版本就是目标版本；
+6. 超时或启动失败时恢复旧 bundle、重启旧版本并返回失败。
+
+`install-macos.sh` 的在线安装也复用同一脚本，因此不会再把“下载成功”误当成“安装成功”。
+
 构建脚本会校验 `desktop/build/appicon.png` 的品牌图标哈希，并在打包后核对
 `Contents/Resources/iconfile.icns`。如果临时构建副本缺少该 PNG，Wails 会回退到
 自带的黑白 W 模板图标；现在这种情况会直接让构建失败，不会再生成“图标被换掉”的 App。

@@ -1,9 +1,9 @@
 package domain
 
 // ProviderScript 是自定义协议 Provider 的转换脚本。脚本由用户提供，网关只
-// 负责落盘、启动、健康检查、停止和测试；它不进入网关协议转换器，也不成为
-// 第四种 Protocol。脚本至少把上游私有协议转换成 openai_chat，网关再用现有
-// 标准协议转换器接 OpenAI Responses / Claude 客户端。
+// 负责落盘、启动、健康检查、停止和测试；它不进入网关协议转换器，也不新增
+// 第五种 Protocol。脚本可对网关暴露 openai_chat / openai_responses / claude /
+// gemini 任意标准协议，其余客户端协议由网关的标准转换器完成互转。
 type ProviderScript struct {
 	// Language 目前支持 python；保留字段方便以后增加 node 等运行时。
 	Language string `json:"language,omitempty"`

@@ -2,7 +2,7 @@
 
 Connector Lab 面向“厂商私有协议不进入主代码库”的场景：用户自己运行一个
 Connector / Adapter 服务，把 Ocean、WorkBuddy 或其他私有协议转成网关支持的
-三种标准协议之一。Lab 只负责验证这条链路，不执行用户脚本，也不新增第四种
+四种标准协议之一。Lab 只负责验证这条链路，不执行用户脚本，也不新增第五种
 `Protocol`。
 
 ## 支持的标准协议
@@ -10,8 +10,9 @@ Connector / Adapter 服务，把 Ocean、WorkBuddy 或其他私有协议转成�
 - `openai_chat`
 - `openai_responses`
 - `claude`
+- `gemini`
 
-至少实现一种即可；同一 Connector 也可以同时实现三种。Provider 的
+至少实现一种即可；同一 Connector 也可以同时实现四种。Provider 的
 `protocol` 必须是上述值之一，私有协议名不能写进 Provider.Protocol。
 
 ## 入口
@@ -35,7 +36,7 @@ POST /__connectors/lab
     "defaultModel": "gpt-5.5",
     "authType": "api_key"
   },
-  "protocols": ["openai_chat", "openai_responses", "claude"],
+  "protocols": ["openai_chat", "openai_responses", "claude", "gemini"],
   "model": "gpt-5.5",
   "message": "只回复 lab-ok",
   "keepOnFailure": false,
@@ -57,13 +58,14 @@ POST /__connectors/lab
 ## 自动执行步骤
 
 1. 创建临时 Provider
-2. 尝试模型发现（建议项，不阻塞三协议测试）
+2. 尝试模型发现（建议项，不阻塞四协议测试）
 3. 创建临时 Route
 4. 创建临时 API Key
 5. 通过真实网关入口逐协议请求：
    - `/v1/chat/completions`
    - `/openai/v1/responses`
    - `/anthropic/v1/messages`
+   - `/v1beta/models/{model}:generateContent`
 6. 默认清理临时资源并返回逐步报告
 
 返回中的 `steps` 会包含每步的 `passed`、`httpStatus`、`latencyMs`、`detail`
@@ -79,7 +81,7 @@ POST /__connectors/lab
 ## 安全边界
 
 Lab 不执行上传脚本，不读取 Provider 的明文 Key，也不会把生产 Provider 的
-凭据交给测试客户端。Connector 服务应独立运行，并只暴露三种标准协议之一，
+凭据交给测试客户端。Connector 服务应独立运行，并只暴露四种标准协议之一，
 这样用户脚本可以任意选择语言与实现，主网关仍只维护标准协议转换。
 
 ## Provider 页面不再维护模板式自定义适配

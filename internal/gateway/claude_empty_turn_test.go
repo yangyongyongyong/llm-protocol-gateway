@@ -144,6 +144,35 @@ func TestClaudeEmptyTurnGuardOnlyForReportingInterrupter(t *testing.T) {
 	}
 }
 
+// TestClaudeEmptyTurnGuardSkipsHeartbeatDuringPartialFrame 验证半帧缓冲期间
+// 心跳不会插进未闭合的 SSE 事件，帧完整写出后才放行心跳。
+func TestClaudeEmptyTurnGuardSkipsHeartbeatDuringPartialFrame(t *testing.T) {
+	rec := httptest.NewRecorder()
+	guard := &claudeEmptyTurnGuard{dst: rec}
+	hb := newSSEHeartbeatResponseWriter(guard)
+
+	part1 := "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hi"
+	part2 := "\"}}" + "\n\n"
+	if _, err := hb.Write([]byte(part1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := hb.WriteSSEHeartbeat(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hb.Write([]byte(part2)); err != nil {
+		t.Fatal(err)
+	}
+	if err := hb.WriteSSEHeartbeat(); err != nil {
+		t.Fatal(err)
+	}
+	guard.close()
+
+	want := part1 + part2 + ": ping\n\n"
+	if got := rec.Body.String(); got != want {
+		t.Fatalf("heartbeat leaked mid-frame:\ngot:  %q\nwant: %q", got, want)
+	}
+}
+
 // lockedRecorder makes the recorder safe for the two goroutines this test runs:
 // the guard's own lock is what is under test, so the sink must not be the thing
 // that races.

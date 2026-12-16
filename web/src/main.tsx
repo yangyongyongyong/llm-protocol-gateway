@@ -77,11 +77,13 @@ import {
     formatLocalISODate,
     formatTrafficLogDetail,
     formatTrafficLogJSON,
+    inferUpstreamProtocol,
     getApiKeyBinding,
     httpStatusLabel,
     isFollowingTodayRange,
     isFreeModel,
     isOpenCodeGoBaseURL,
+    isCommandCodeBaseURL,
     isQoderConnectKind,
     isRemoteOrigin,
     isSubscriptionConnectKind,
@@ -114,7 +116,11 @@ import {
     fallbackModelsForKey,
     promoteApiKeyProviderAt,
     protocolFromLabel,
+    protocolEndpointDraft,
     protocolIcon,
+    providerAuthHeaderForProtocols,
+    providerPresetProtocolEndpoints,
+    providerSupportProtocols,
     protocolLabel,
     protocolTone,
     PROVIDER_CONNECT_FILTERS,
@@ -172,6 +178,7 @@ import {alertDialog, confirmDialog} from './dialogs';
 import {
     ChatGPTOAuthUsagePanel,
     ClaudeOAuthUsagePanel,
+    CommandCodeUsagePanel,
     CursorOAuthUsagePanel,
     DeepSeekBalancePanel,
     formatClaudeUsageResetAt,
@@ -673,6 +680,8 @@ function App() {
   const [chatTestResult, setChatTestResult] = useState<RouteTestResult | null>(null);
   // 按「kind:id」隔离进行中的对话测试，避免一个 Provider 测试中把其它卡片按钮一起弄灰。
   const [chatTestingKeys, setChatTestingKeys] = useState<string[]>([]);
+  // 按 Provider id 隔离重启中的连接器，避免一个连接器重启时把其它卡片一起置灰。
+  const [restartingProviderIDs, setRestartingProviderIDs] = useState<string[]>([]);
   const chatTestContextRef = useRef<ChatTestContext | null>(null);
   const [providerChatOptions, setProviderChatOptions] = useState<ProviderChatTestOptions>(defaultProviderChatTestOptions);
   const [providerAuthPreview, setProviderAuthPreview] = useState<ProviderAuthPreview | null>(null);
@@ -775,6 +784,8 @@ function App() {
     name: '我的 OpenAI 对话 Provider',
     protocol: 'openai_chat' as Protocol,
     baseUrl: 'https://example.com/v1/chat/completions',
+    protocolEndpoints: {openai_chat: '', openai_responses: '', claude: '', gemini: ''} as Record<string, string>,
+    protocolSupport: [] as Protocol[],
     apiKeySource: '',
     defaultModel: '',
     defaultThinkingDepth: '',
@@ -1268,6 +1279,7 @@ function App() {
         nextRetryAt={provider.nextRetryAt}
         testing={testingProviderID === provider.id}
         chatTesting={chatTestingKeys.includes(`provider:${provider.id}`)}
+        restarting={restartingProviderIDs.includes(provider.id)}
         readOnly={(isNormalUser && provider.ownerUserId !== authStatus?.userId) || !canDo('providers.edit')}
         selectable={!isNormalUser && canDo('providers.create')}
         providerDisabled={!!provider.disabled}
@@ -1305,6 +1317,7 @@ function App() {
         onEdit={canDo('providers.edit') ? () => openEditProviderModal(provider) : undefined}
         onClone={canDo('providers.create') ? () => openCloneProviderModal(provider) : undefined}
         onDelete={canDo('providers.delete') ? () => void deleteProvider(provider.id, provider.name) : undefined}
+        onRestart={canDo('providers.test') && provider.providerScript ? () => void restartProviderScript(provider) : undefined}
       />
     );
   };
@@ -1948,7 +1961,11 @@ function App() {
     };
     // 表格挂载由 ref 回调再量一次：直接打开 /traffic-tokens 时整页要先过启动闸，
     // 挂载发生在之后的某次提交里，只靠这里执行一次会错过。
-  }, [activeNav, logsAdvancedOpen, logsPageSize, logsFetchedOnce]);
+    // 注意不要把 logsPageSize 放进依赖：它会让「改了每页条数 → 重挂
+    // ResizeObserver → 立刻再量一次」形成反馈环。行高混合（单行/双行 Provider）
+    // 时两次中位数会来回翻转，pageSize 随之反复变、整表反复重取，肉眼就是
+    // 行疯狂抖动。容器尺寸变化交给下面的 ResizeObserver 即可。
+  }, [activeNav, logsAdvancedOpen, logsFetchedOnce]);
 
   useEffect(() => {
     if (activeNav !== 'traffic-tokens') return;
@@ -3406,6 +3423,34 @@ function App() {
     }
   }
 
+  /** 重启自定义 Provider 的连接器进程，并刷新重载后的模型与运行状态。 */
+  async function restartProviderScript(provider: Provider) {
+    if (!provider.providerScript) return;
+    const confirmed = await confirmDialog(
+      `确定重启连接器“${provider.name}”？\n\n正在处理的请求会短暂中断；进程内的缓存、pod 健康状态和连接会被清空，随后自动重新预热。`,
+      { confirmLabel: '重启连接器' },
+    );
+    if (!confirmed) return;
+
+    setRestartingProviderIDs((current) => current.includes(provider.id) ? current : [...current, provider.id]);
+    try {
+      const response = await fetch(`${API_BASE}/__providers/${encodeURIComponent(provider.id)}/script/restart`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      if (!response.ok) throw new Error(await response.text());
+      showToast(`连接器已重启：${provider.name}`);
+      await refreshState(false);
+      await refreshAppLogs();
+    } catch (error) {
+      showToast(`重启连接器失败：${String(error)}`);
+    } finally {
+      setRestartingProviderIDs((current) => current.filter((id) => id !== provider.id));
+    }
+  }
+
   async function runProviderConformance(provider: Provider) {
     if (provider.authType === 'claude_oauth' || provider.authType === 'cursor_oauth' || provider.authType === 'chatgpt_oauth' || isQoderConnectKind(provider.authType)) {
       showToast('协议诊断仅支持 Bearer（api_key）自建上游');
@@ -3612,6 +3657,8 @@ function App() {
       name: '我的 OpenAI 对话 Provider',
       protocol: 'openai_chat',
       baseUrl: 'https://example.com/v1/chat/completions',
+      protocolEndpoints: {openai_chat: '', openai_responses: '', claude: '', gemini: ''} as Record<string, string>,
+      protocolSupport: [] as Protocol[],
       apiKeySource: '',
       defaultModel: '',
       defaultThinkingDepth: '',
@@ -3661,6 +3708,8 @@ function App() {
         : preset.authType === 'self_register'
         ? selfRegisterPlaceholderBaseURL(protocol)
         : preset.authType === 'api_key' ? (preset.baseUrl || 'https://example.com/v1/chat/completions') : (preset.baseUrl || ''),
+      protocolEndpoints: providerPresetProtocolEndpoints(preset),
+      protocolSupport: custom ? [protocol] : (preset.protocolSupport || []),
       apiKeySource: '',
       defaultModel: '',
       defaultThinkingDepth: '',
@@ -3708,6 +3757,10 @@ function App() {
       name: provider.name,
       protocol: provider.protocol,
       baseUrl: custom || legacyScript ? (provider.providerScript?.upstreamBaseUrl || '') : provider.baseUrl,
+      // 与 Base URL 相同的端点值回显为空：留空即沿用 Base URL，旧版探测
+      // 回填的同值 URL 不应再出现在表单里。
+      protocolEndpoints: provider.protocolEndpoints ? protocolEndpointDraft(provider) : {openai_chat: '', openai_responses: '', claude: '', gemini: ''},
+      protocolSupport: providerSupportProtocols(provider),
       // 本级管理员打开编辑弹窗时按需拉取明文；其余情况留空表示“保持已保存的密钥”。
       apiKeySource: '',
       defaultModel: provider.defaultModel || '',
@@ -3775,6 +3828,8 @@ function App() {
       baseUrl: cloneAuthType === 'self_register'
         ? selfRegisterPlaceholderBaseURL(provider.protocol)
         : custom || legacyScript ? (provider.providerScript?.upstreamBaseUrl || '') : provider.baseUrl,
+      protocolEndpoints: provider.protocolEndpoints ? protocolEndpointDraft(provider) : {openai_chat: '', openai_responses: '', claude: '', gemini: ''},
+      protocolSupport: providerSupportProtocols(provider),
       // 克隆不能复制服务端密钥；新实例需要用户重新填写。
       apiKeySource: '',
       defaultModel: provider.defaultModel || '',
@@ -3977,7 +4032,24 @@ function App() {
     setSaving(true);
     try {
       const customProviderMode = !!providerDraft.customProviderId;
-      const effectiveProtocol = customProviderMode ? providerDraft.customProviderProtocol : providerDraft.protocol;
+      // Provider 的“默认协议”已从 UI 移除；普通 API Key Provider 在提交时按
+      // Base URL/显式端点自动推导兜底协议，固定连接方式与自助注册沿用草稿值。
+      const protocolEndpoints = Object.fromEntries(
+        Object.entries(providerDraft.protocolEndpoints || {})
+          .map(([protocol, value]) => [protocol, String(value || '').trim()])
+          .filter(([, value]) => value),
+      );
+      const fallbackProtocol = customProviderMode ? providerDraft.customProviderProtocol : providerDraft.protocol;
+      const effectiveProtocol = !customProviderMode && providerDraft.authType === 'api_key'
+        ? inferUpstreamProtocol(providerDraft.baseUrl, protocolEndpoints, fallbackProtocol)
+        : fallbackProtocol;
+      const effectiveSupport = customProviderMode
+        ? [effectiveProtocol]
+        : providerSupportProtocols({
+          protocol: effectiveProtocol,
+          protocolSupport: providerDraft.protocolSupport,
+          protocolEndpoints,
+        });
       const isClaudeOAuth = effectiveProtocol === 'claude' && providerDraft.authType === 'claude_oauth';
       const isCursorOAuth = effectiveProtocol === 'openai_chat' && providerDraft.authType === 'cursor_oauth';
       const isChatGPTOAuth = effectiveProtocol === 'openai_responses' && providerDraft.authType === 'chatgpt_oauth';
@@ -3990,10 +4062,14 @@ function App() {
         name: providerDraft.name,
         protocol: effectiveProtocol,
         baseUrl: providerDraft.baseUrl,
+        protocolEndpoints,
+        // 新 Provider 若来自已知多协议预设，先把能力清单种下；编辑时不覆盖
+        // 后端探测结果，交给保存后的自动探测继续维护。
+        ...(!editingProviderID && providerDraft.protocolSupport.length > 0 ? {protocolSupport: providerDraft.protocolSupport} : {}),
         apiKeySource: providerDraft.apiKeySource,
         defaultModel: providerDraft.defaultModel.trim(),
         defaultThinkingDepth: providerDraft.defaultThinkingDepth,
-        authHeader: effectiveProtocol === 'claude' ? 'x-api-key' : 'Authorization',
+        authHeader: providerAuthHeaderForProtocols(effectiveSupport),
         customProviderId: customProviderMode ? providerDraft.customProviderId : '',
         // 管理员编辑/创建时可带分组；后端仍会再次校验管理员身份和分组存在性。
         groupId: providerDraft.groupId || '',
@@ -4541,6 +4617,28 @@ function App() {
     }
   }
 
+  // 管理员单独切换 Responses 工具 schema 补齐。默认关闭，透传不改请求体；
+  // 只有上游确实拒绝工具 schema 时才开启。
+  async function toggleProviderResponsesToolSchema(provider: Provider) {
+    const enabling = !provider.responsesToolSchemaPatch;
+    setSaving(true);
+    try {
+      const response = await fetch(`${API_BASE}/__providers/${encodeURIComponent(provider.id)}/responses-tool-schema`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: enabling }),
+      });
+      if (!response.ok) throw new Error(await response.text());
+      showToast(enabling ? `已开启 Responses 工具 Schema 补齐：${provider.name}` : `已关闭 Responses 工具 Schema 补齐：${provider.name}`);
+      await refreshState(false);
+    } catch (error) {
+      showToast(`切换 Responses 工具 Schema 补齐失败：${String(error)}`);
+    } finally {
+      setSaving(false);
+    }
+  }
+
   // 保存该 Provider 的首包超时（秒）。留空或 0 = 使用网关默认 600 秒：网关只约束
   // 「等不到响应头」的那一段，已经开播的长回答/长思考不会被切断。
   async function saveProviderFirstPacketTimeout(providerID: string) {
@@ -4644,6 +4742,31 @@ function App() {
       return true;
     } catch (error) {
       showToast(`保存上下文窗口失败：${String(error)}`);
+      return false;
+    } finally {
+      setModelContextSaving(false);
+    }
+  }
+
+  // 给模型注册原生上游协议；空串 = auto。显式值由网关硬绑定，
+  // 防止非标准模型名或协议健康回退把 Gemini 模型送到 Responses/Chat。
+  async function saveModelNativeProtocol(providerID: string, modelId: string, nativeProtocol: Protocol | ''): Promise<boolean> {
+    setModelContextSaving(true);
+    try {
+      const response = await fetch(`${API_BASE}/__providers/${encodeURIComponent(providerID)}/model-protocol`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: modelId, nativeProtocol: nativeProtocol || 'auto' }),
+      });
+      if (!response.ok) throw new Error(await response.text());
+      showToast(nativeProtocol
+        ? `已把 ${modelId} 的上游原生协议绑定为 ${protocolLabel(nativeProtocol)}`
+        : `已把 ${modelId} 的上游原生协议改回自动`);
+      await refreshState(false);
+      return true;
+    } catch (error) {
+      showToast(`保存模型原生协议失败：${String(error)}`);
       return false;
     } finally {
       setModelContextSaving(false);
@@ -6497,7 +6620,7 @@ function App() {
               <div className="panel-header">
                 <div>
                   <h2 className="panel-title">接入地址 · 开发者中心</h2>
-                  <p className="panel-desc">网关对外提供三种标准大模型协议端点。将端点地址填入你的客户端工具或 SDK 中，即可无缝转发并享受协议转换与智能路由。</p>
+                  <p className="panel-desc">网关对外提供四种标准大模型协议端点。将端点地址填入你的客户端工具或 SDK 中，即可无缝转发并享受协议转换与智能路由。</p>
                 </div>
                 <Badge tone={publicStatusTone(publicAccess.status)}>{publicAccessStatusLabel(publicAccess.status)}</Badge>
               </div>
@@ -7270,7 +7393,7 @@ function App() {
                                 {!isThinking && !isVision && !isLongContext ? <span style={{ color: 'var(--muted)', fontSize: 12 }}>-</span> : null}
                               </div>
                             </td>
-                            <td><Badge tone="slate">{protocolLabel(model.protocol)}</Badge></td>
+                            <td><Badge tone={model.nativeProtocol ? 'blue' : 'slate'} title={model.nativeProtocol ? '模型级原生协议硬绑定' : '按 Provider 与模型名自动选择'}>{protocolLabel(model.nativeProtocol || model.protocol)}</Badge></td>
                             <td className="model-ctx-cell">
                               <ModelContextCell
                                 model={model}
@@ -7361,7 +7484,7 @@ function App() {
                                 onEdit={canDo('providers.edit') ? () => setModelContextTarget({providerId: model.providerId, modelId: model.id, mergedCount: (model as MergedModel).providers?.length || 1}) : undefined}
                               />
                             </span>
-                            <span>{protocolLabel(model.protocol)}</span>
+                            <span title={model.nativeProtocol ? '模型级原生协议硬绑定' : '按 Provider 与模型名自动选择'}>{protocolLabel(model.nativeProtocol || model.protocol)}</span>
                           </div>
                         </div>
                       );
@@ -8075,7 +8198,9 @@ function App() {
         const servingInfo = trafficLogServing(trafficLogDetail, state.providers || [], state.routes || [], state.apiKeys || []);
         const servedLabel = providerDisplayLabel(servedProvider, trafficLogProviderLabel(trafficLogDetail, state.providers || []));
         const servingLabel = servingInfo
-          ? `${servingInfo.rank ? `备选 ${servingInfo.rank} ` : '其他 Provider '}承接（首选 ${providerDisplayLabel(servingInfo.primary, '未绑定')} 未服务）`
+          ? servingInfo.providerIndex
+            ? `p${servingInfo.providerIndex} 固定序号承接（不参与备选）`
+            : `${servingInfo.rank ? `备选 ${servingInfo.rank} ` : '其他 Provider '}承接（首选 ${providerDisplayLabel(servingInfo.primary, '未绑定')} 未服务）`
           : '首选直连';
 
         return (
@@ -8097,7 +8222,7 @@ function App() {
               </div>
               <span style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <span>{trafficLogKeyLabel(trafficLogDetail)} · {servedLabel} · 路由: {trafficLogDetail.routeId} · 模型: {trafficLogDetail.model}</span>
-                {servingInfo ? <Badge tone="amber">{servingLabel}</Badge> : null}
+                {servingInfo ? <Badge tone={servingInfo.providerIndex ? 'cyan' : 'amber'}>{servingLabel}</Badge> : null}
                 {trafficLogDetail.analysis?.sessionId ? (
                   // 一次对话的多轮请求共享同一个 sessionId：点一下就把日志列表
                   // 收窄到这一会话（后端按 json_extract 过滤）。
@@ -8621,17 +8746,14 @@ function App() {
               // 连接方式与它的展示文案都取自 lib 里的那一张表：目录磁贴、筛选条与
               // 这个下拉框共用同一份标签，新增一种订阅不用再改这里。
               const connectChoices = PROVIDER_CONNECT_CHOICES;
-              const connectLocked = providerDraft.authType !== 'api_key' && providerDraft.authType !== 'self_register';
               const connectValue = providerDraft.authType;
-              // 自助注册的协议是「你自己服务实际实现的格式」，网关按它原样透传；
-              // 其它连接方式的协议则由平台固定，选了也没得换。两句话不能共用。
-              const protocolHint = providerDraft.authType === 'self_register'
-                ? '选你的本地服务实际实现的那一种协议：网关按它原样透传、不做协议转换，客户端和你的服务说的是同一种格式。选 Claude 就实现 /v1/messages，选 Responses 就实现 /v1/responses，选 OpenAI Chat 就实现 /v1/chat/completions —— 与本地模型原生支持的格式对齐最稳。'
-                : '该平台必须原生兼容这里选中的上游协议（本网关只实现了这三种）：OpenAI Chat 最常见（DeepSeek、智谱、多数中转站），Responses 用于 Codex 一类上游，Claude 用于 Anthropic 及兼容端点。自定义或私有协议请改用「内网穿透自助注册」。';
+              // 只有自助注册需要显式声明本地服务实现哪一种协议；普通 API Key
+              // Provider 的兜底协议由网关按 URL、端点和探测结果自动维护。
+              const selfRegisterProtocolHint = '选你的本地服务实际实现的那一种协议：网关按它原样透传、不做协议转换，客户端和你的服务说的是同一种格式。选 Claude 就实现 /v1/messages，选 Responses 就实现 /v1/responses，选 OpenAI Chat 就实现 /v1/chat/completions，选 Gemini 就实现 /v1beta/models/{model}:generateContent —— 与本地模型原生支持的格式对齐最稳。';
               // 各连接方式的说明不再占表单行：按当前选择折成一句，挂到「连接方式」标签旁。
               const connectHints: Record<ProviderConnectKind, string> = {
-                api_key: "本网关只实现了 OpenAI Chat、OpenAI Responses、Claude 三种上游协议。密钥所属平台不限，但该平台必须原生兼容上面选中的协议（例如 DeepSeek、智谱、各类中转站多为 OpenAI Chat 兼容）。若上游是自定义或私有协议，请改用「内网穿透自助注册」，由你的脚本自行适配后再接入。",
-                cursor_oauth: "Cursor OAuth 上游固定为 OpenAI Chat（本地 bridge `/v1/chat/completions`）；客户端若要 Responses/Claude，请在路由输出协议里转换。",
+                api_key: "本网关支持 OpenAI Chat、OpenAI Responses、Claude、Gemini 四种上游协议，不再要求手选默认协议。保存后会按 Base URL、协议端点和自动探测结果识别能力；客户端实际用哪种协议由 API Key/路由的「输出协议」决定。若上游是自定义或私有协议，请改用「内网穿透自助注册」。",
+                cursor_oauth: "Cursor OAuth 上游固定为 OpenAI Chat（本地 bridge `/v1/chat/completions`）；客户端若要 Responses/Claude/Gemini，请在路由输出协议里转换。",
                 claude_oauth: "Claude OAuth 上游固定为 Claude 协议。",
                 chatgpt_oauth: "ChatGPT OAuth 上游固定为 OpenAI Responses（chatgpt.com/backend-api/codex/responses）。",
                 qoder_pat: "Qoder 的模型跑在它客户端自己的接口上：网关会把请求改写成 agent_chat_generation 并加上账号签名，对客户端仍表现为 OpenAI Chat（要 Responses/Claude 请在路由输出协议里转换）。保存后在下方登录；没有浏览器的部署（headless 服务器）可改用个人访问令牌。",
@@ -8643,21 +8765,28 @@ function App() {
                 trae_cn: "Trae 走 IDE 自己的协议：登录、令牌续期、模型列表与额度都由网关代为完成，客户端看到的仍是 OpenAI Chat。Trae 的授权页只接受 127.0.0.1 的回调，所以请在运行网关的这台机器上点登录；网关会临时监听一个本地端口，拿到令牌后即关闭。",
                 trae_global: "与 Trae CN 同一套协议的国际部署（节点随账号走）：登录、令牌续期、模型列表与额度都由网关代为完成，客户端看到的仍是 OpenAI Chat。授权页只接受 127.0.0.1 的回调，请在运行网关的这台机器上点登录。",
                 opencode_zen_free: "OpenCode Zen 的免费模型（-free 结尾、big-pickle、grok-code）无需任何密钥：网关会按 OpenCode 自己的客户端形状发出，并改走它的推理入口。免费档只接受流式请求，客户端要求一次性返回时网关会在上游把流收回来拼成一条回复。付费模型在下方填入自己的 OpenCode 密钥即可，两种模型可共用这一个 Provider。",
-                self_register: "适合“用户自己内网穿透暴露服务”的场景：先选好本地服务实际实现的协议（OpenAI Chat / OpenAI Responses / Claude），网关就按这个协议原样透传，不做协议转换——上游说什么、客户端就收到什么，最稳定也最省事。保存后会自动生成一个专属令牌 + 一段配置 Prompt，交给对方脚本使用。脚本注册时声明的 protocol 以此处选择为准；如果本地服务后来改了协议，让脚本在注册时改传新的 protocol 即可覆盖。",
+                self_register: "适合“用户自己内网穿透暴露服务”的场景：先选好本地服务实际实现的协议（OpenAI Chat / OpenAI Responses / Claude / Gemini），网关就按这个协议原样透传，不做协议转换——上游说什么、客户端就收到什么，最稳定也最省事。保存后会自动生成一个专属令牌 + 一段配置 Prompt，交给对方脚本使用。脚本注册时声明的 protocol 以此处选择为准；如果本地服务后来改了协议，让脚本在注册时改传新的 protocol 即可覆盖。",
                 // 这一条在创建表单里选不到（PROVIDER_CONNECT_CHOICES 不含 peer）：
                 // 它只会由「网关互联」页注册上游时自动落下，这里给文案只是为了让
                 // 编辑既有记录时下拉框有个能对上的标签，不至于空白。
                 peer: "这一条不是手填出来的 Provider，而是本机注册到某个上游网关后由「网关互联」页自动创建的那扇门：地址、凭据（gwpeer-…）与可用模型都由那边维护。要换上游或刷新模型，请回「网关互联」页操作——在这里手改地址会绕过上游的授权校验。",
               };
               const connectHint = connectHints[providerDraft.authType] ?? '';
-              // 每种连接方式各自锁定协议，但锁定的是「选定的那个」而不是写死值：
-              // 自助注册的协议由用户在下面显式选择，本地服务是什么协议就选什么，
-              // 网关按它原样透传，不做协议转换。
               const editingProviderRecord = editingProviderID ? state.providers.find((item) => item.id === editingProviderID) : undefined;
+              const draftKnownProtocols = providerSupportProtocols({
+                protocol: providerDraft.protocol,
+                protocolSupport: providerDraft.protocolSupport,
+                protocolEndpoints: providerDraft.protocolEndpoints,
+              });
+              const hasProtocolSeed = providerDraft.protocolSupport.length > 0
+                || Object.values(providerDraft.protocolEndpoints).some((value) => String(value || '').trim())
+                || Boolean(editingProviderRecord?.protocolSupport?.length);
+              const knownProtocols = hasProtocolSeed ? draftKnownProtocols : [];
               return (
                 <>
-                  {/* 先选连接方式，协议由连接方式决定：OAuth 三选一时协议自动锁定，
-                      自助注册与 API Key 一样可选协议（透传，不做转换）。 */}
+                  {/* 先选连接方式。固定 OAuth 的协议由后端锁定；API Key 不再让用户
+                      选“默认协议”，只展示自动识别/预设带来的多协议能力；自助注册
+                      仍保留“本地服务协议”，因为它是脚本 ABI 的明确契约。 */}
                   <IconSelect
                     fullWidth
                     label="连接方式"
@@ -8681,6 +8810,9 @@ function App() {
                         ...current,
                         authType,
                         protocol,
+                        // API Key 的已知多协议预设继续保留能力种子；切到固定 OAuth
+                        // 或自助注册后清空，避免把别的连接方式的能力带过去。
+                        protocolSupport: authType === 'api_key' ? current.protocolSupport : [],
                         // 切进自助注册：原来那条连接方式的 baseUrl 是别家的真实上游，
                         // 不能当成本地服务地址带走，统一放占位值等脚本注册；本来就在
                         // 自助注册里（只是换了协议）才保留脚本回填过的真实地址。
@@ -8693,21 +8825,11 @@ function App() {
                       };
                     })}
                   />
-                  {connectLocked ? (
+                  {providerDraft.authType === 'self_register' ? (
                     <IconSelect
                       fullWidth
-                      label="协议"
-                      hint={protocolHint}
-                      disabled
-                      value={protocolLabel(providerDraft.protocol)}
-                      options={[protocolLabel(providerDraft.protocol)].map((label) => ({value: label, label, icon: protocolIcon(label)}))}
-                      onChange={() => undefined}
-                    />
-                  ) : (
-                    <IconSelect
-                      fullWidth
-                      label="协议"
-                      hint={protocolHint}
+                      label="本地服务协议"
+                      hint={selfRegisterProtocolHint}
                       value={protocolLabel(providerDraft.protocol)}
                       options={fixedOutputLabels.map((label) => ({value: label, label, icon: protocolIcon(label)}))}
                       onChange={(value) => setProviderDraft((current) => {
@@ -8717,11 +8839,28 @@ function App() {
                           protocol,
                           // 自助注册的占位地址带着协议路径（/v1/messages 等），
                           // 换协议时一起换；已经注册过的真实隧道地址原样不动。
-                          baseUrl: current.authType === 'self_register' ? retargetSelfRegisterBaseURL(current.baseUrl, protocol) : current.baseUrl,
+                          baseUrl: retargetSelfRegisterBaseURL(current.baseUrl, protocol),
                         };
                       })}
                     />
-                  )}
+                  ) : providerDraft.authType === 'api_key' ? (
+                    <div className="field field-full">
+                      <div className="field-label-row">
+                        <label>协议支持（自动识别）</label>
+                        <InfoTip text="Provider 不再需要手选默认协议。网关会按预设、Base URL 和四协议端点自动推导兜底协议，并在保存后探测上游真实能力；客户端使用哪种协议仍由 API Key/路由的「输出协议」决定。" />
+                      </div>
+                      <div className="hint-text">
+                        无需手选。已知预设在下方自动带出官方端点；未知上游会在保存后探测 Chat / Responses / Claude / Gemini，请求时优先按客户端协议直通，不支持时才转换。
+                      </div>
+                      {knownProtocols.length > 0 ? (
+                        <div className="provider-badges">
+                          {knownProtocols.map((protocol) => (
+                            <Badge key={protocol} tone="cyan">{protocolLabel(protocol)}</Badge>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
                 </>
               );
             })()}
@@ -8814,6 +8953,15 @@ function App() {
                   ) : !providerDraft.scriptMode ? (
                     <>
                       <Field fullWidth label="Base URL" value={providerDraft.baseUrl} onChange={(value) => setProviderDraft((current) => ({ ...current, baseUrl: value }))} />
+                      {providerDraft.authType === 'api_key' && (
+                        <>
+                          <div className="hint-text">按协议分别指定端点（可选）：留空沿用上面的 Base URL；探测成功后只会补充与 Base URL 不同的端点。Claude 填 <code>.../anthropic</code> 会自动按 <code>/v1/messages</code> 请求。</div>
+                          <Field label="OpenAI Chat 端点" value={providerDraft.protocolEndpoints.openai_chat || ''} placeholder="沿用 Base URL，例如 https://opencode.ai/zen/go/v1" onChange={(value) => setProviderDraft((current) => ({ ...current, protocolEndpoints: {...current.protocolEndpoints, openai_chat: value} }))} />
+                          <Field label="OpenAI Responses 端点" value={providerDraft.protocolEndpoints.openai_responses || ''} placeholder="沿用 Base URL，例如 https://opencode.ai/inference/go/openai/v1" onChange={(value) => setProviderDraft((current) => ({ ...current, protocolEndpoints: {...current.protocolEndpoints, openai_responses: value} }))} />
+                          <Field label="Claude 端点" value={providerDraft.protocolEndpoints.claude || ''} placeholder="沿用 Base URL，例如 https://opencode.ai/inference/go/anthropic" onChange={(value) => setProviderDraft((current) => ({ ...current, protocolEndpoints: {...current.protocolEndpoints, claude: value} }))} />
+                          <Field label="Gemini 端点" value={providerDraft.protocolEndpoints.gemini || ''} placeholder="沿用 Base URL，例如 https://generativelanguage.googleapis.com/v1beta" onChange={(value) => setProviderDraft((current) => ({ ...current, protocolEndpoints: {...current.protocolEndpoints, gemini: value} }))} />
+                        </>
+                      )}
                       {renderKeyField('API Key Source（可选）', '留空时透传客户端 Authorization；也可直接填 sk-xxx，或填 env:VAR_NAME / literal:sk-xxx。')}
                       {/(?:bigmodel\.cn|z\.ai)/i.test(providerDraft.baseUrl) && (
                         <>
@@ -8879,6 +9027,12 @@ function App() {
             <div className="claude-oauth-panel">
               <div className="hint-text">OpenCode Go 套餐额度（5 小时 / 周 / 月）</div>
               <OpenCodeGoUsagePanel providerId={editingProviderID} accountKey={`provider:${editingProviderID}`} />
+            </div>
+          )}
+          {editingProviderID && providerDraft.authType === 'api_key' && isCommandCodeBaseURL(providerDraft.baseUrl) && (
+            <div className="claude-oauth-panel">
+              <div className="hint-text">Command Code 套餐额度（5 小时 / 周 / 月）</div>
+              <CommandCodeUsagePanel providerId={editingProviderID} accountKey={`provider:${editingProviderID}`} />
             </div>
           )}
           {providerDraft.protocol === 'claude' && providerDraft.authType === 'claude_oauth' && (
@@ -9116,7 +9270,7 @@ function App() {
             const promptText = buildSelfRegistrationPrompt(editingProvider, selfRegToken, window.location.origin);
             return (
               <div className="self-register-panel">
-                <div className="hint-text">{'适合\u201c用户自己内网穿透暴露服务\u201d的场景：生成专属令牌后，对方脚本可直接调用接口更新 baseUrl / apiKeySource，协议（chat/responses/claude 三选一）也由脚本在这次调用里声明——这是唯一的协议来源，控制台不提供协议选择/修改入口；还能顺带声明自定义 authHeader，无需登录控制台账号。同一个令牌应调用协议 conformance（/self-check/conformance）直到 success=true，按 cases[].hint 修本地实现。令牌只能操作这一个 Provider，改不了别的。是否异常仍按真实请求失败判定，这里不做心跳超时告警。'}</div>
+                <div className="hint-text">{'适合\u201c用户自己内网穿透暴露服务\u201d的场景：生成专属令牌后，对方脚本可直接调用接口更新 baseUrl / apiKeySource，协议（Chat / Responses / Claude / Gemini 四选一）在创建页声明，脚本之后的注册 PATCH 也可以覆盖；还能顺带声明自定义 authHeader，无需登录控制台账号。同一个令牌应调用协议 conformance（/self-check/conformance）直到 success=true，按 cases[].hint 修本地实现。令牌只能操作这一个 Provider，改不了别的。是否异常仍按真实请求失败判定，这里不做心跳超时告警。'}</div>
                 {selfReg ? (
                   <div className="hint-text">{`已启用 · 令牌尾号 ****${selfReg.tokenPreview || '----'}${selfReg.createdAt ? ` · 生成于 ${selfReg.createdAt}` : ''}${selfReg.lastSeenAt ? ` · 上次自助注册 ${new Date(selfReg.lastSeenAt).toLocaleString()}` : ' · 尚未收到过注册请求'}`}</div>
                 ) : (
@@ -9166,6 +9320,16 @@ function App() {
                   />
                   <span>RTK 工具输出压缩</span>
                   <InfoTip text="开启后网关在转发前用 rtk pipe 过滤 tool_result 里的命令输出（git status/diff、go test、grep 等），节省量会累计到用量页的「RTK 节省」卡片。需要网关主机已安装 rtk CLI（或设置 GATEWAY_RTK_PATH）；压缩失败、超时或输出没有更小时自动透传原文。" />
+                </label>
+                <label className="provider-knob-toggle">
+                  <input
+                    type="checkbox"
+                    checked={!!editingProvider.responsesToolSchemaPatch}
+                    disabled={saving}
+                    onChange={() => void toggleProviderResponsesToolSchema(editingProvider)}
+                  />
+                  <span>Responses 工具 Schema 补齐</span>
+                  <InfoTip text="默认关闭：Responses 协议透传不会改写工具 schema。只有上游明确要求非 strict 工具也显式声明 additionalProperties=false、否则 400 时才开启；开启后只对该 Provider 的 Responses 请求递归补齐对象 schema，不改 required。" />
                 </label>
 
                 {/* 「上限 / 排队 / 每分钟」是一组并发限制，各占一格；「账号」和保存
@@ -9316,6 +9480,7 @@ function App() {
             mergedCount={modelContextTarget.mergedCount || 1}
             busy={modelContextSaving}
             onSave={(contextLength) => saveModelContext(modelContextTarget.providerId, modelContextTarget.modelId, contextLength)}
+            onSaveNativeProtocol={(nativeProtocol) => saveModelNativeProtocol(modelContextTarget.providerId, modelContextTarget.modelId, nativeProtocol)}
             onPriceSaved={(message) => {
               showToast(message);
               void refreshRequestStats();

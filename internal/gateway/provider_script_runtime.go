@@ -20,7 +20,8 @@ import (
 
 // ProviderScriptRuntime 只负责把用户提供的转换脚本当成一个本地 HTTP
 // Connector 启动。它不解析、不改写脚本内部协议，也不把脚本塞进网关 Go 进程；
-// 脚本至少对外暴露 openai_chat，网关再用现有协议转换器承接 Responses/Claude。
+// 脚本可对外暴露 openai_chat / openai_responses / claude / gemini，网关再用
+// 现有协议转换器承接其余客户端协议。
 //
 // 运行约束：
 //   - 只允许 loopback，禁止脚本监听公网；

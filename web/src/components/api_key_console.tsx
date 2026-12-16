@@ -26,6 +26,7 @@ import {
   applyCodexClientSetup,
   buildApiKeyCodexModelCatalogJSON,
   buildClaudeCodeSwitcherScript,
+  claudeDefaultModel,
   clientConfigsForProtocol,
   codexCatalogPathForHome,
   codexDefaultModel,
@@ -395,7 +396,7 @@ export function ApiKeyFilterFields({filters, providers}: {filters: ApiKeyFilters
           <label>输出协议</label>
           <FilterPopoverSelect
             label="输出协议"
-            options={(['openai_chat', 'openai_responses', 'claude'] as Protocol[]).map((protocol) => ({id: protocol, label: protocolLabel(protocol)}))}
+            options={(['openai_chat', 'openai_responses', 'claude', 'gemini'] as Protocol[]).map((protocol) => ({id: protocol, label: protocolLabel(protocol)}))}
             selected={filters.protocol}
             onChange={filters.setProtocol}
             allLabel="全部协议"
@@ -1952,7 +1953,8 @@ function ClientTab({
         baseURL: `${localAgentURL}/anthropic`,
         gatewayURL: localAgentURL,
         token: keyItem.key,
-        model: 'default[1m]',
+        model: claudeDefaultModel(keyItem),
+        scheduleMode: keyItem.scheduleMode || 'order',
       });
       if (!outcome.ok) {
         void alertDialog(outcome.error || '写入失败');
@@ -2090,10 +2092,10 @@ function ClientTab({
               type="button"
               className={`akc-client-btn${copied === 'claude-switcher' ? ' copied' : ''}`}
               disabled={!route}
-              title="把内置模型名固定为 default[1m]，模型与 Provider 之后全在平台上切"
+              title={`把模型入口固定为 ${claudeDefaultModel(keyItem)}；序号绑定时 Claude Code 的模型选择器可切换 p1[1m]～p6[1m]`}
               onClick={() => onCopy(
                 buildClaudeCodeSwitcherScript(keyItem, endpoints, selectedBase),
-                '已复制 Claude Code 一键接入脚本（模型固定为 default[1m]，粘贴到终端执行）',
+                `已复制 Claude Code 一键接入脚本（模型入口 ${claudeDefaultModel(keyItem)}，粘贴到终端执行）`,
                 'claude-switcher',
               )}
             >
@@ -2107,7 +2109,7 @@ function ClientTab({
               type="button"
               className={`akc-client-btn${copied === 'claude-local' ? ' copied' : ''}`}
               disabled={!route || applyingClients}
-              title="在本机直接写入 Claude Code CLI 与桌面端的配置（模型固定为 default[1m]）；走 /anthropic 端点，与 Codex 的配置互不影响"
+              title={`在本机直接写入 Claude Code CLI 与桌面端的配置（默认 ${claudeDefaultModel(keyItem)}）；走 /anthropic 端点，与 Codex 的配置互不影响`}
               onClick={() => void applyLocally()}
             >
               <BrandIcon icon="claude-color" name="claude" size={15} />
@@ -2127,7 +2129,7 @@ function ClientTab({
             </button>
           </div>
           <div className="akc-hint">
-            {route ? '三条端点（OpenAI Chat / OpenAI Responses / Claude）均可调用；网关按请求进来的端点自动直通或转换，不再由输出协议钉死。' : '请先在「基本绑定」里为该密钥选择 Provider。'}
+            {route ? '四种端点（OpenAI Chat / OpenAI Responses / Claude / Gemini）均可调用；网关按请求进来的端点自动直通或转换，不再由输出协议钉死。' : '请先在「基本绑定」里为该密钥选择 Provider。'}
           </div>
           <ol className="akc-steps">
             <li><b>先选网关地址</b>：本机或同一局域网用「内网」，外部网络用「公网域名」。</li>
@@ -2136,10 +2138,10 @@ function ClientTab({
             <li><b>发一条消息验证</b>：在「在线调试沙箱」里点发送，能看到状态、时延和协议转换结果。</li>
           </ol>
           <div className="akc-hint">
-            <b>Claude Code 一键接入</b>：默认模型名固定成 <code>default[1m]</code>（客户端按 1M 上下文计算；
-            需要 200K 档时可改用 <code>default</code>），并把 opus / sonnet / haiku / fable 四个内置档位与子 agent
-            一起钉到保留别名。
-            之后换 Provider、换模型、换上游协议都在平台完成，客户端不用再改配置，也不用像改配置工具那样重启。
+            <b>Claude Code 一键接入</b>：序号绑定模式下默认入口为 <code>p1[1m]</code>，与 Codex 对齐；
+            Claude Code 的模型选择器可切换 <code>p1[1m]</code>～<code>p6[1m]</code>，分别固定请求 Key 链路第 1～6 行。
+            其它调度模式默认使用 <code>default[1m]</code>。opus / sonnet / haiku / fable 与子 agent
+            档位也一起钉到对应的平台保留入口。之后换 Provider、换模型、换上游协议都在平台完成，客户端不用再改配置。
             脚本会先备份、只改 <code>env</code> 里这几个键，其余配置原样保留；环境变量只在启动时读取，
             所以第一次执行后重开一次客户端。
           </div>
@@ -2259,7 +2261,7 @@ export function buildClientConfigText(
   const realModel = keyItem.modelOverride?.trim() || provider?.defaultModel?.trim() || 'auto';
   // Codex 和 Claude Code 默认选择 1M 窗口；真实模型由网关配置决定。
   // OpenCode 仍使用具体模型名。
-  const model = client === 'opencode' ? realModel : client === 'codex' ? codexDefaultModel(keyItem) : 'default[1m]';
+  const model = client === 'opencode' ? realModel : client === 'codex' ? codexDefaultModel(keyItem) : claudeDefaultModel(keyItem);
   if (client === 'claude') {
     return JSON.stringify({env: {ANTHROPIC_BASE_URL: base, ANTHROPIC_AUTH_TOKEN: keyItem.key, ANTHROPIC_MODEL: model}}, null, 2);
   }

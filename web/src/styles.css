@@ -7976,7 +7976,12 @@ html[data-theme="dark"] .quota-next { background: var(--surface-strong); }
 /* ----------------------------------------------------------------
    38. API 日志请求表 (magpie 式密集表格)
    ---------------------------------------------------------------- */
-.tlog-scroll { min-width: 0; overflow-x: auto; }
+.tlog-scroll {
+  min-width: 0; overflow-x: auto;
+  /* 新行插入时 JS 会按锚点行手动补 scrollTop；关掉浏览器原生 scroll anchoring，
+     否则两边各补一次，滚动位置会来回过冲，表现就是行一直在抖。 */
+  overflow-anchor: none;
+}
 /* 保留窄列的原始宽度，但不再用全列最小宽度撑开精简后的表格。
    表头与每行继承同一套网格；滚动下限同时计入可见列宽、间隙和左右留白。 */
 .tlog {
@@ -8081,6 +8086,8 @@ html[data-theme="dark"] .quota-next { background: var(--surface-strong); }
 }
 /* 位次算不出来（密钥的备选链后来被改过）：只说「换过」，不编一个数字出来。 */
 .tlog-served.unknown { background: var(--surface-sunken); color: var(--muted); }
+/* provider_index 的固定行号不是降级备选，用中性强调色区分。 */
+.tlog-served.binding { background: var(--accent-soft); color: var(--accent); }
 /* 首选/中间候选真实发出去后失败：不把它藏进详情，主行直接给出失败次数。 */
 .tlog-attempt-failed {
   flex-shrink: 0; padding: 1px 5px; border-radius: 5px; font-style: normal;

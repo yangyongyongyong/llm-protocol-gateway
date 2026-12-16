@@ -895,7 +895,7 @@ test('buildSelfRegistrationPrompt：以控制台选中的协议为主，不再�
   assert.ok(chat.includes('生成注册令牌'), '没有原始令牌时用占位提示，不编一个');
 });
 
-test('Claude Code 一键接入：默认模型钉死 default[1m]，四个档位与子 agent 全部跟随', () => {
+test('Claude Code 一键接入：默认模型按调度模式选择，四个档位与子 agent 全部跟随', () => {
   const env = lib.buildClaudeCodeSwitcherEnv({baseURL: 'https://gw.example.com/anthropic', token: 'sk-gw-x'});
   assert.equal(env.ANTHROPIC_MODEL, 'default[1m]', '默认要 1M 变体（客户端按 1M 算窗口）');
   // 内置子 agent 的模型是硬编码的（claude-code-guide→haiku、statusline-setup→sonnet），
@@ -913,6 +913,17 @@ test('Claude Code 一键接入：默认模型钉死 default[1m]，四个档位�
   const plain = lib.buildClaudeCodeSwitcherEnv({baseURL: 'https://x/anthropic', token: 't', oneMillionContext: false});
   assert.equal(plain.ANTHROPIC_MODEL, 'default');
   assert.equal(plain.ANTHROPIC_DEFAULT_OPUS_MODEL, 'default');
+
+  const indexed = lib.buildClaudeCodeSwitcherConfig(
+    {id: 'k-indexed', name: 'k-indexed', key: 'sk-gw-x', enabled: true, scheduleMode: 'provider_index'},
+    [{id: 'e2', name: 'Claude', protocol: 'claude', basePath: '/anthropic', listenHost: '127.0.0.1', listenPort: 18093, publicAccessEnabled: false}],
+    '',
+  );
+  const indexedEnv = JSON.parse(indexed).env;
+  assert.equal(indexedEnv.ANTHROPIC_MODEL, 'p1[1m]', 'provider_index 默认第一行，和 Codex 对齐');
+  assert.equal(indexedEnv.ANTHROPIC_DEFAULT_OPUS_MODEL, 'p1[1m]');
+  assert.equal(indexedEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL, 'p1', '短任务档位去掉 1M 标记');
+  assert.equal(indexedEnv.CLAUDE_CODE_SUBAGENT_MODEL, 'p1');
 });
 
 test('Claude Code 一键接入脚本：只动 env、先备份、不覆盖用户自己选的 model', () => {
@@ -1032,6 +1043,11 @@ test('Codex 模型目录：固定列出 default 与 default[1m]，普通 272K、
 
   // 真实模型仍在目录里，且窗口跟着声明值走。
   assert.equal(bySlug['deepseek-v4.1-flash'].context_window, 128000);
+
+  // 非 provider_index 模式可能沿 Provider 链故障转移，子 agent 必须走 v1 明文委派。
+  catalog.models.forEach((model) => {
+    assert.equal(model.multi_agent_version, 'v1', `${model.slug} 应为 v1`);
+  });
 });
 
 test('Codex 模型目录：先列 1M 六行再列 4M 六行，序号绑定菜单仅显示这两组', () => {
@@ -1053,14 +1069,20 @@ test('Codex 模型目录：先列 1M 六行再列 4M 六行，序号绑定菜单
     assert.equal(model.priority, index);
     assert.equal(model.context_window, window);
     assert.equal(model.max_context_window, window);
+    assert.equal(model.multi_agent_version, 'v2', `${model.slug} 应使用 v2`);
   });
   assert.ok(!catalog.models.some((model) => /^p\d+$/.test(model.slug)), '旧裸行号不应写回新目录');
   assert.equal(catalog.models.find((model) => model.slug === 'default[1m]').visibility, 'hide');
   assert.equal(catalog.models.find((model) => model.slug === 'm1').visibility, 'hide');
+  assert.equal(catalog.models.find((model) => model.slug === 'default[1m]').multi_agent_version, 'v2');
+  assert.equal(catalog.models.find((model) => model.slug === 'm1').multi_agent_version, 'v1');
 
   const normal = JSON.parse(lib.buildApiKeyCodexModelCatalogJSON({...key, scheduleMode: 'rotate'}, provider));
   assert.deepEqual(normal.models.filter((model) => /^p\d/.test(model.slug)).map((model) => model.slug), expected);
   assert.equal(normal.models.find((model) => model.slug === 'default[1m]').visibility, 'list');
+  normal.models.forEach((model) => {
+    assert.equal(model.multi_agent_version, 'v1', `${model.slug} 在 rotate 下应为 v1`);
+  });
 
   // 即使当前只有 1 或 2 行，仍固定发布完整的 12 项，不按链路行数截断。
   const twoRows = JSON.parse(lib.buildApiKeyCodexModelCatalogJSON({
@@ -1068,6 +1090,9 @@ test('Codex 模型目录：先列 1M 六行再列 4M 六行，序号绑定菜单
     fallbackProviderIds: ['b'],
   }, provider));
   assert.deepEqual(twoRows.models.filter((model) => model.visibility === 'list').map((model) => model.slug), expected);
+  twoRows.models.filter((model) => /^p\d\[/.test(model.slug)).forEach((model) => {
+    assert.equal(model.multi_agent_version, 'v2', `${model.slug} 应使用 v2`);
+  });
 });
 
 test('SubQ：模型目录保留真实 4,194,304 窗口，手动覆盖仍优先', () => {
@@ -1117,6 +1142,11 @@ test('Claude 配置：model 固定写 default[1m]，换模型不用重写 settin
   assert.equal(parsed.model, 'default[1m]');
   assert.equal(parsed.env.ANTHROPIC_MODEL, 'default[1m]');
   assert.doesNotMatch(text, /some-real-model/, '不该把真实模型名写进客户端配置');
+  const indexed = {...key, scheduleMode: 'provider_index'};
+  const indexedText = lib.buildApiKeyClaudeConfig(indexed, route, [], 'https://gw.example.com');
+  const indexedParsed = JSON.parse(indexedText);
+  assert.equal(indexedParsed.model, 'p1[1m]');
+  assert.equal(indexedParsed.env.ANTHROPIC_MODEL, 'p1[1m]');
 });
 
 test('API 日志链路：缺元数据不等于直连，egress 身份缺失显示 →?', () => {
@@ -1425,6 +1455,8 @@ test('Codex 一键修改脚本同步清理 config.toml 与 agents/*.toml 的子 
       const agentsDir = join(codexDir, 'agents');
       mkdirSync(agentsDir, {recursive: true});
       writeFileSync(join(codexDir, 'config.toml'), [
+        'model_providers.key1 = { name = "key1", base_url = "http://127.0.0.1:18093/openai/v1" }',
+        '',
         '[agents]',
         'max_concurrent_threads_per_session = 6',
         'default_subagent_model = "gpt-5.6-terra"',
@@ -1464,12 +1496,15 @@ test('Codex 一键修改脚本同步清理 config.toml 与 agents/*.toml 的子 
         assert.ok(gotCfg.includes('extract_model = "default[1m]"'), gotCfg);
         assert.ok(gotCfg.includes('consolidation_model = "default[1m]"'), gotCfg);
         assert.ok(!gotCfg.includes('p1[1m]'), gotCfg);
+        assert.ok(!gotCfg.includes('model_providers.key1 = {'), gotCfg);
+        assert.equal(gotCfg.split('[model_providers.key1]').length - 1, 1, gotCfg);
         assert.ok(!gotRole.includes('model = "gpt-5.2"'), gotRole);
         assert.ok(gotRole.includes('model = "inside-multiline"'), gotRole);
 
         // 验证首次运行在无 AGENTS.md 时自动创建受控区块，切到 provider_index 后原地升级，且还原脚本会清理它
         const gotAgents1 = readFileSync(join(codexDir, 'AGENTS.md'), 'utf8');
-        assert.ok(gotAgents1.includes('lpg-codex-agents-version: 1; schedule-mode: order'), gotAgents1);
+        assert.ok(gotAgents1.includes('lpg-codex-agents-version: 2; schedule-mode: order'), gotAgents1);
+        assert.ok(gotAgents1.includes('v1 经典子 agent'), gotAgents1);
 
         const scriptIdx = lib.buildApiKeyCodexConfigPatchScript(
           'model_provider = "key1"\nmodel = "default[1m]"\nmodel_providers.key1 = { name = "key1", base_url = "http://127.0.0.1:18093/openai/v1" }\n',
@@ -1484,6 +1519,8 @@ test('Codex 一键修改脚本同步清理 config.toml 与 agents/*.toml 的子 
         const gotAgents2 = readFileSync(join(codexDir, 'AGENTS.md'), 'utf8');
         assert.ok(gotAgents2.includes('schedule-mode: provider_index'), gotAgents2);
         assert.ok(gotAgents2.includes('`p1[4m]`～`p6[4m]`'), gotAgents2);
+        assert.ok(gotAgents2.includes('v2 子 agent'), gotAgents2);
+        assert.ok(gotAgents2.includes('同一个 `pN` 行'), gotAgents2);
         assert.ok(!gotAgents2.includes('模型继承注意（重要）：'), gotAgents2);
         assert.equal(gotAgents2.split('LPG-CODEX-AGENTS:BEGIN').length - 1, 1);
 
@@ -1568,4 +1605,182 @@ test('computeStableLogsRowHeight 取中位数不被首行双行供应商带偏',
   assert.equal(lib.computeStableLogsRowHeight([41, 31, 31, 31, 31]), 31);
   assert.equal(lib.computeStableLogsRowHeight([31, 41, 41, 41, 41]), 41);
   assert.equal(lib.computeStableLogsRowHeight([]), 0);
+});
+
+test('trafficLogServing：provider_index 固定行号显示 pN，不是备选 N', () => {
+  const providers = [
+    {id: 'tuya', name: '公司月度api'},
+    {id: 'pod', name: 'pod'},
+    {id: 'opencode-go', name: 'OpenCode Go'},
+  ];
+  const routes = [{id: 'r1', providerId: 'tuya'}];
+  const apiKeys = [{
+    id: 'k1', name: 'key1', key: 'sk', routeId: 'r1', enabled: true,
+    scheduleMode: 'provider_index',
+    fallbackProviderIds: ['pod', 'opencode-go'],
+    fallbackModels: ['gemini-4-hydrogen', 'deepseek-v4.1-flash'],
+  }];
+  const p3 = {
+    apiKeyId: 'k1', routeId: 'r1', providerId: 'opencode-go',
+    model: 'p3[1m] -> deepseek-v4.1-flash',
+    analysis: {scheduleMode: 'provider_index'},
+  };
+  const p3Serving = lib.trafficLogServing(p3, providers, routes, apiKeys);
+  assert.equal(p3Serving.providerIndex, 3, 'p3 固定对应第 3 行');
+  assert.equal(p3Serving.rank, 0, '序号绑定不产生备选位次');
+
+  const p2Serving = lib.trafficLogServing({...p3, providerId: 'pod', model: 'p2[1m] -> gemini-4-hydrogen'}, providers, routes, apiKeys);
+  assert.equal(p2Serving.providerIndex, 2);
+  const p1Serving = lib.trafficLogServing({...p3, providerId: 'tuya', model: 'p1[1m] -> deepseek-v4.1-flash'}, providers, routes, apiKeys);
+  assert.equal(p1Serving.providerIndex, 1, 'p1 也是固定行号，不显示成备选');
+
+  // 兼容旧日志没有 analysis.scheduleMode 时回退到 Key 当前模式。
+  const legacy = lib.trafficLogServing({...p3, analysis: undefined}, providers, routes, apiKeys);
+  assert.equal(legacy.providerIndex, 3);
+
+  // 其它调度模式保持「首选未服务 → 备选 N」语义。
+  const orderKey = [{...apiKeys[0], scheduleMode: 'order'}];
+  const orderLog = {...p3, analysis: {scheduleMode: 'order'}};
+  const orderServing = lib.trafficLogServing(orderLog, providers, routes, orderKey);
+  assert.equal(orderServing.rank, 2, 'order 模式下 opencode-go 是备选链第 2 位');
+});
+
+test('trafficLogServing：provider_index 下具体模型名按键链路反查固定行号', () => {
+  const providers = [{id: 'a', name: 'a'}, {id: 'b', name: 'b'}];
+  const routes = [{id: 'r', providerId: 'a'}];
+  const key = {
+    id: 'k', name: 'k', key: 'sk', routeId: 'r', enabled: true,
+    scheduleMode: 'provider_index', fallbackProviderIds: ['b'],
+    fallbackModels: ['model-b'],
+  };
+  const log = {apiKeyId: 'k', routeId: 'r', providerId: 'b', model: 'model-b'};
+  const serving = lib.trafficLogServing(log, providers, routes, [key]);
+  assert.equal(serving.providerIndex, 2, '命中第 2 行锁定模型');
+});
+
+// ── Gemini 路由测试回放解析 ───────────────────────────────────────────────
+test('Gemini 路由测试响应能解析正文、thought 与 usage', () => {
+  const body = {
+    candidates: [{
+      content: {
+        parts: [
+          {text: 'pong '},
+          {text: '先想一下', thought: true},
+          {text: 'gemini'},
+        ],
+      },
+      finishReason: 'STOP',
+    }],
+    usageMetadata: {
+      promptTokenCount: 11,
+      candidatesTokenCount: 3,
+      cachedContentTokenCount: 4,
+      thoughtsTokenCount: 2,
+      totalTokenCount: 14,
+    },
+    modelVersion: 'gemini-smoke',
+  };
+  const result = lib.chatTestAnswer({
+    success: true,
+    model: '',
+    responseBody: JSON.stringify(body),
+    preview: '',
+    error: '',
+  });
+  assert.equal(result.text, 'pong gemini');
+  assert.equal(result.reasoning, '先想一下');
+  assert.equal(result.parsed, true);
+  assert.equal(result.model, 'gemini-smoke');
+  assert.ok(result.usage.includes('输入 11'), result.usage);
+  assert.ok(result.usage.includes('输出 3'), result.usage);
+  assert.ok(result.usage.includes('缓存读 4'), result.usage);
+  assert.ok(result.usage.includes('思考 2'), result.usage);
+});
+
+test('Gemini 路由测试 SSE 能解析正文、thought 与 usageMetadata', () => {
+  const raw = [
+    'data: {"candidates":[{"content":{"parts":[{"text":"pong "}]}}],"usageMetadata":{"promptTokenCount":11}}',
+    '',
+    'data: {"candidates":[{"content":{"parts":[{"text":"想想","thought":true},{"text":"gemini"}]},"finishReason":"STOP"}],"usageMetadata":{"candidatesTokenCount":3,"totalTokenCount":14}}',
+    '',
+  ].join('\n');
+  const result = lib.chatTestAnswer({
+    success: true,
+    model: '',
+    responseBody: raw,
+    preview: '',
+    error: '',
+  });
+  assert.equal(result.text, 'pong gemini');
+  assert.equal(result.reasoning, '想想');
+  assert.equal(result.parsed, true);
+  assert.ok(result.usage.includes('输入 11'), result.usage);
+  assert.ok(result.usage.includes('输出 3'), result.usage);
+});
+
+// ── Provider 自动协议推导与多协议能力 ───────────────────────────────────────
+test('inferUpstreamProtocol：按标准 URL 形状自动推导兜底协议', () => {
+  const commandCode = {
+    protocol: 'openai_chat',
+    protocolSupport: ['openai_chat', 'openai_responses', 'claude'],
+    protocolEndpoints: {
+      openai_chat: 'https://api.commandcode.ai/provider/v1/chat/completions',
+      openai_responses: 'https://api.commandcode.ai/provider/v1/responses',
+      claude: 'https://api.commandcode.ai/provider/v1/messages',
+    },
+  };
+  assert.equal(lib.inferUpstreamProtocol('https://api.commandcode.ai/provider/v1', commandCode.protocolEndpoints, 'openai_chat'), 'openai_chat');
+  assert.equal(lib.inferUpstreamProtocol('https://generativelanguage.googleapis.com/v1beta'), 'gemini');
+  assert.equal(lib.inferUpstreamProtocol('https://api.anthropic.com'), 'claude');
+  assert.equal(lib.inferUpstreamProtocol('https://relay.example/anthropic'), 'claude');
+  assert.equal(lib.inferUpstreamProtocol('https://relay.example/v1/responses'), 'openai_responses');
+  assert.equal(lib.inferUpstreamProtocol('https://relay.example/v1beta/models'), 'gemini');
+  assert.equal(lib.inferUpstreamProtocol('https://generativelanguage.googleapis.com/v1beta/openai'), 'openai_chat');
+  assert.equal(lib.inferUpstreamProtocol('https://relay.example/root', {gemini: 'https://relay.example/root'}), 'gemini');
+});
+
+test('providerSupportProtocols：合并兜底、探测与显式端点且含 Gemini', () => {
+  const protocols = lib.providerSupportProtocols({
+    protocol: 'openai_chat',
+    protocolSupport: ['openai_responses', 'claude'],
+    protocolEndpoints: {
+      openai_chat: 'https://api.commandcode.ai/provider/v1',
+      claude: 'https://api.commandcode.ai/provider/v1/messages',
+      gemini: 'https://relay.example/v1beta',
+    },
+  });
+  assert.deepEqual(protocols, ['openai_chat', 'openai_responses', 'claude', 'gemini']);
+});
+
+test('providerAuthHeaderForProtocols：单协议走原生头，多协议走 Authorization', () => {
+  assert.equal(lib.providerAuthHeaderForProtocols(['gemini']), 'x-goog-api-key');
+  assert.equal(lib.providerAuthHeaderForProtocols(['claude']), 'x-api-key');
+  assert.equal(lib.providerAuthHeaderForProtocols(['openai_chat', 'openai_responses', 'claude']), 'Authorization');
+});
+
+test('providerPresetProtocolEndpoints：Command Code 预设自动带出三条官方端点且不伪造 Gemini', () => {
+  const endpoints = lib.providerPresetProtocolEndpoints({
+    protocol: 'openai_chat',
+    protocolEndpoints: {
+      openai_chat: 'https://api.commandcode.ai/provider/v1/chat/completions',
+      openai_responses: 'https://api.commandcode.ai/provider/v1/responses',
+      claude: 'https://api.commandcode.ai/provider/v1/messages',
+    },
+  });
+  assert.deepEqual(endpoints, {
+    openai_chat: 'https://api.commandcode.ai/provider/v1/chat/completions',
+    openai_responses: 'https://api.commandcode.ai/provider/v1/responses',
+    claude: 'https://api.commandcode.ai/provider/v1/messages',
+    gemini: '',
+  });
+});
+
+test('isCommandCodeBaseURL 只匹配官方 api.commandcode.ai 的 /provider 根系', () => {
+  assert.equal(lib.isCommandCodeBaseURL('https://api.commandcode.ai/provider'), true);
+  assert.equal(lib.isCommandCodeBaseURL('https://api.commandcode.ai/provider/v1'), true);
+  assert.equal(lib.isCommandCodeBaseURL('https://api.commandcode.ai/provider/v1/chat/completions'), true);
+  assert.equal(lib.isCommandCodeBaseURL('https://api.commandcode.ai/providers'), false);
+  assert.equal(lib.isCommandCodeBaseURL('https://api.commandcode.ai/provider-v2'), false);
+  assert.equal(lib.isCommandCodeBaseURL('https://relay.example.com/provider/v1'), false);
+  assert.equal(lib.isCommandCodeBaseURL('not a url'), false);
 });

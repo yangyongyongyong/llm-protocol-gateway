@@ -187,6 +187,10 @@ func (s *Server) refreshAllOAuthUsage(ctx context.Context) {
 			if isOpenCodeGoProvider(provider) && strings.TrimSpace(resolveProviderAuth(provider)) != "" {
 				s.refreshOpenCodeGoUsage(provider.ID)
 			}
+			// Command Code 也是 API Key Provider，控制面额度接口固定在 /alpha。
+			if isCommandCodeProvider(provider) && strings.TrimSpace(resolveProviderAuth(provider)) != "" {
+				s.refreshCommandCodeUsage(provider.ID)
+			}
 			// api_key Zhipu (bigmodel / z.ai) providers expose a coding-plan
 			// quota endpoint; keep it warm like the OAuth reports.
 			if isZhipuBaseURL(provider.BaseURL) && strings.TrimSpace(resolveProviderAuth(provider)) != "" {
@@ -237,6 +241,53 @@ func (s *Server) refreshOpenCodeGoUsageHoldingLock(providerID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	report, err := fetchOpenCodeGoUsage(ctx, provider.BaseURL, apiKey)
+	if err != nil {
+		s.oauthUsageCache.setFailureForAccount(cacheKey, oauthUsageAccountID(provider), err)
+		return
+	}
+	s.oauthUsageCache.clearFailure(cacheKey)
+	if report.Available {
+		s.oauthUsageCache.setForAccount(cacheKey, oauthUsageAccountID(provider), report)
+	}
+}
+
+// refreshCommandCodeUsage 强制刷新一次 Command Code 套餐额度缓存。
+func (s *Server) refreshCommandCodeUsage(providerID string) {
+	cacheKey := s.oauthUsageCacheKeyFor("command-code", providerID)
+	unlock := s.lockOAuthUsageFetch(cacheKey)
+	defer unlock()
+	s.refreshCommandCodeUsageHoldingLock(providerID)
+}
+
+// maybeRefreshCommandCodeUsageAsync 在缓存过期时后台刷新，不阻塞卡片请求。
+func (s *Server) maybeRefreshCommandCodeUsageAsync(providerID string) {
+	cacheKey := s.oauthUsageCacheKeyFor("command-code", providerID)
+	if !s.oauthUsageCache.needsRefresh(cacheKey) {
+		return
+	}
+	if !s.tryLockOAuthUsageFetch(cacheKey) {
+		return
+	}
+	go func() {
+		defer s.unlockOAuthUsageFetch(cacheKey)
+		s.refreshCommandCodeUsageHoldingLock(providerID)
+	}()
+}
+
+// refreshCommandCodeUsageHoldingLock 在调用方已持有同一缓存锁时刷新额度。
+func (s *Server) refreshCommandCodeUsageHoldingLock(providerID string) {
+	cacheKey := s.oauthUsageCacheKeyFor("command-code", providerID)
+	provider, err := s.router.ProviderByID(providerID)
+	if err != nil || provider.Disabled || !isCommandCodeProvider(provider) {
+		return
+	}
+	apiKey := resolveProviderAuth(provider)
+	if strings.TrimSpace(apiKey) == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	report, err := fetchCommandCodeUsage(ctx, apiKey)
 	if err != nil {
 		s.oauthUsageCache.setFailureForAccount(cacheKey, oauthUsageAccountID(provider), err)
 		return

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -20,12 +21,12 @@ import (
 // 缺的是把这几步放进一个带隔离命名、失败清理和完整报告的单一入口，否则
 // 自动化脚本必须自己处理顺序、残留资源和“最后哪一步失败”。
 //
-// 本接口只编排现有模型，不引入第四种 Protocol：
-//   Provider.Protocol 仍然是 openai_chat / openai_responses / claude 之一；
+// 本接口只编排现有模型，不引入第五种 Protocol：
+//   Provider.Protocol 是 openai_chat / openai_responses / claude / gemini 之一；
 //   自定义 Connector 自己负责把私有协议转成其中至少一种。
 //
 // 安全边界：Lab 只创建临时 Provider/Route/API Key，不执行用户脚本，不读取
-// Provider 的明文 Key。测试请求走网关自己的真实三协议入口，因此覆盖的是
+// Provider 的明文 Key。测试请求走网关自己的真实四协议入口，因此覆盖的是
 // 用户实际会走的链路，而不是另写一套 mock。
 
 const connectorLabIDPrefix = "connector-lab-"
@@ -33,10 +34,10 @@ const connectorLabIDPrefix = "connector-lab-"
 type connectorLabRequest struct {
 	Name string `json:"name,omitempty"`
 	// Provider 是待验证的 Connector 实例。BaseURL/APIKeySource 由调用方填入，
-	// Protocol 必须是三大协议之一。
+	// Protocol 必须是四大标准协议之一。
 	Provider domain.Provider `json:"provider"`
 	// Protocols 是要跑的标准协议入口，默认按 Provider.Protocol 跑一条。
-	// 可选 openai_chat / openai_responses / claude。
+	// 可选 openai_chat / openai_responses / claude / gemini。
 	Protocols []domain.Protocol `json:"protocols,omitempty"`
 	// Model 不填时用 Provider.DefaultModel / 第一个模型 / request-model-not-set。
 	Model string `json:"model,omitempty"`
@@ -165,8 +166,8 @@ func (s *Server) runConnectorLab(r *http.Request, payload connectorLabRequest, s
 	if !isConnectorLabProtocol(provider.Protocol) {
 		report.Steps = append(report.Steps, connectorLabStep{
 			ID: "validate", Title: "校验标准协议", Passed: false,
-			Detail: fmt.Sprintf("protocol=%q 不是三大标准协议", provider.Protocol),
-			Hint:   "Provider.Protocol 只能填 openai_chat / openai_responses / claude；私有协议请由 Connector 转成其中之一",
+			Detail: fmt.Sprintf("protocol=%q 不是四大标准协议", provider.Protocol),
+			Hint:   "Provider.Protocol 只能填 openai_chat / openai_responses / claude / gemini；私有协议请由 Connector 转成其中之一",
 		})
 		return report
 	}
@@ -200,7 +201,7 @@ func (s *Server) runConnectorLab(r *http.Request, payload connectorLabRequest, s
 		Data:      map[string]any{"providerId": created.ID, "protocol": created.Protocol},
 	})
 
-	// Step 2: 模型发现。模型目录是建议项，不阻塞三协议测试。
+	// Step 2: 模型发现。模型目录是建议项，不阻塞四协议测试。
 	testStarted := time.Now()
 	testResult := s.fetchProviderModels(r, created, testStarted)
 	modelOK := testResult.Success && len(testResult.Models) > 0
@@ -290,6 +291,9 @@ func (s *Server) runConnectorLabProtocol(r *http.Request, protocol domain.Protoc
 		step.Detail = err.Error()
 		return step
 	}
+	if protocol == domain.ProtocolGemini {
+		endpointURL = strings.ReplaceAll(endpointURL, "{model}", url.PathEscape(model))
+	}
 	var payload map[string]any
 	switch protocol {
 	case domain.ProtocolOpenAIChat:
@@ -303,6 +307,11 @@ func (s *Server) runConnectorLabProtocol(r *http.Request, protocol domain.Protoc
 		payload = map[string]any{
 			"model": model, "max_tokens": 64, "stream": false,
 			"messages": []map[string]any{{"role": "user", "content": message}},
+		}
+	case domain.ProtocolGemini:
+		payload = map[string]any{
+			"contents":         []map[string]any{{"role": "user", "parts": []map[string]any{{"text": message}}}},
+			"generationConfig": map[string]any{"maxOutputTokens": 64},
 		}
 	default:
 		step.Detail = "unsupported protocol"
@@ -378,7 +387,7 @@ func normalizeConnectorLabProtocols(input []domain.Protocol, fallback domain.Pro
 
 func isConnectorLabProtocol(protocol domain.Protocol) bool {
 	switch protocol {
-	case domain.ProtocolOpenAIChat, domain.ProtocolOpenAIResponses, domain.ProtocolClaude:
+	case domain.ProtocolOpenAIChat, domain.ProtocolOpenAIResponses, domain.ProtocolClaude, domain.ProtocolGemini:
 		return true
 	default:
 		return false
@@ -413,6 +422,9 @@ func connectorLabResponseShapeOK(protocol domain.Protocol, status int, body []by
 	case domain.ProtocolOpenAIResponses:
 		_, ok := payload["output"]
 		return ok || payload["output_text"] != nil
+	case domain.ProtocolGemini:
+		candidates, ok := payload["candidates"].([]any)
+		return ok && len(candidates) > 0
 	default:
 		_, ok := payload["choices"]
 		return ok
@@ -443,6 +455,8 @@ func connectorLabResponseHint(protocol domain.Protocol) string {
 		return "标准 Claude 响应应包含 content 数组；请检查 Connector 的 /v1/messages 转换"
 	case domain.ProtocolOpenAIResponses:
 		return "标准 Responses 响应应包含 output/output_text；请检查 Connector 的 /v1/responses 转换"
+	case domain.ProtocolGemini:
+		return "标准 Gemini 响应应包含 candidates；请检查 Connector 的 :generateContent 转换"
 	default:
 		return "标准 Chat 响应应包含 choices；请检查 Connector 的 /v1/chat/completions 转换"
 	}
@@ -463,17 +477,20 @@ func connectorLabAllRequiredPassed(steps []connectorLabStep) bool {
 	return true
 }
 
-// applyConnectorLabClientAuth 按三种客户端协议写各自最常见的鉴权头：
-// Claude 用 x-api-key，OpenAI 用 Authorization Bearer。网关三种头都接受，
-// 这里按协议写是为了让 Lab 顺便验证真实客户端的请求形状。
+// applyConnectorLabClientAuth 按标准客户端协议写各自最常见的鉴权头：
+// Claude 用 x-api-key，Gemini 用 x-goog-api-key，OpenAI 用 Authorization Bearer。
+// 网关这些头都接受，这里按协议写是为了让 Lab 顺便验证真实客户端的请求形状。
 func applyConnectorLabClientAuth(request *http.Request, protocol domain.Protocol, token string) {
 	token = strings.TrimSpace(token)
 	if token == "" {
 		return
 	}
-	if protocol == domain.ProtocolClaude {
+	switch protocol {
+	case domain.ProtocolClaude:
 		request.Header.Set("x-api-key", token)
-		return
+	case domain.ProtocolGemini:
+		request.Header.Set("x-goog-api-key", token)
+	default:
+		request.Header.Set("Authorization", "Bearer "+token)
 	}
-	request.Header.Set("Authorization", "Bearer "+token)
 }

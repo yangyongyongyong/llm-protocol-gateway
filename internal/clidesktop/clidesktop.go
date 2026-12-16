@@ -35,6 +35,10 @@ type Endpoint struct {
 	Token string
 	// Model 是固定的模型名，CLI 侧用 default 或 default[1m]。
 	Model string
+	// ScheduleMode 是当前 API Key 的调度模式。为空或非 provider_index 时
+	// 使用 default[1m]；provider_index 时默认使用第一行 p1[1m]，避免 Claude
+	// Code 固定入口与 Codex 的序号绑定入口产生差异。
+	ScheduleMode string
 }
 
 // defaultClientModel 是网关生成配置时的默认保留别名：客户端按 1M 上下文
@@ -271,9 +275,13 @@ func applyCLI(home string, e Endpoint) (cliResult, error) {
 func envFor(e Endpoint) map[string]string {
 	model := strings.TrimSpace(e.Model)
 	if model == "" {
-		// 网关生成的客户端配置默认使用 1M 保留别名；显式传入 default 时仍可
-		// 回退到普通窗口。
+		// 网关生成的客户端配置默认使用 1M 保留别名；provider_index 下与
+		// Codex 对齐，默认落到第一行 p1[1m]。显式传入 default 时仍可回退到
+		// 普通窗口。
 		model = defaultClientModel
+		if strings.EqualFold(strings.TrimSpace(e.ScheduleMode), "provider_index") {
+			model = "p1[1m]"
+		}
 	}
 	big := model
 	small := stripContextTag(model)

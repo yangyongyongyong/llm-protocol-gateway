@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -117,10 +118,105 @@ func protocolProbeCandidates(baseURL string, current domain.Protocol) []protocol
 	return roots
 }
 
+// protocolProbeCandidatesForProvider adds explicit per-protocol roots and a
+// few known aggregator layouts to the heuristic siblings derived from BaseURL.
+// Explicit ProtocolEndpoints win because they are the operator's declared
+// truth; heuristics are still kept so a missing mapping can be discovered.
+func protocolProbeCandidatesForProvider(provider domain.Provider) []protocolProbe {
+	var roots []protocolProbe
+	addProbe := func(protocol domain.Protocol, root string) {
+		root = strings.TrimRight(strings.TrimSpace(root), "/")
+		if root == "" {
+			return
+		}
+		url := ""
+		if protocol == domain.ProtocolGemini {
+			root = normalizeProtocolEndpointRoot(protocol, root)
+			url = resolveProviderGeminiURL(domain.Provider{BaseURL: root}, firstNonEmpty(provider.DefaultModel, "probe"), false)
+		} else {
+			path := "/chat/completions"
+			if protocol == domain.ProtocolClaude {
+				path = "/messages"
+			} else if protocol == domain.ProtocolOpenAIResponses {
+				path = "/responses"
+			}
+			url = root
+			if !strings.HasSuffix(strings.ToLower(root), strings.ToLower(path)) {
+				url = root + path
+			}
+		}
+		for _, existing := range roots {
+			if existing.Protocol == protocol && existing.Root == root {
+				return
+			}
+		}
+		roots = append(roots, protocolProbe{Protocol: protocol, Root: root, URL: url})
+	}
+	for _, protocol := range protocolEndpointOrder {
+		if root := providerProtocolEndpointRoot(provider, protocol); root != "" {
+			addProbe(protocol, root)
+		}
+	}
+	openCodeGo := isOpenCodeGoProvider(provider) && strings.Contains(strings.ToLower(provider.BaseURL), "opencode.ai")
+	if openCodeGo {
+		// OpenCode Go's canonical Claude route is the /inference/go/anthropic
+		// root; try it before the same-root compatibility path so a probe
+		// persists the official mapping.
+		addProbe(domain.ProtocolClaude, openCodeGoClaudeRoot)
+	}
+	for _, candidate := range protocolProbeCandidates(provider.BaseURL, provider.Protocol) {
+		found := false
+		for _, existing := range roots {
+			if existing.Protocol == candidate.Protocol && existing.Root == candidate.Root {
+				found = true
+				break
+			}
+		}
+		if !found {
+			roots = append(roots, candidate)
+		}
+	}
+	if openCodeGo {
+		addProbe(domain.ProtocolOpenAIChat, "https://opencode.ai/zen/go/v1")
+		addProbe(domain.ProtocolOpenAIResponses, "https://opencode.ai/zen/go/v1")
+		addProbe(domain.ProtocolOpenAIResponses, "https://opencode.ai/inference/go/openai/v1")
+		addProbe(domain.ProtocolClaude, "https://opencode.ai/zen/go/v1")
+	}
+	// 声明为 Gemini 的 Provider 至少要探一次当前原生路径；其它协议若能从
+	// ProtocolEndpoints["gemini"] 明确声明 Gemini 根，上面的循环已经加入。
+	if provider.Protocol == domain.ProtocolGemini {
+		addProbe(domain.ProtocolGemini, provider.BaseURL)
+	}
+	// 自定义脚本 Provider 的本地 /v1 根同时也是网关约定的 Gemini 原生根。
+	// 自动探测一次，避免必须写一个与 BaseURL 相同的 ProtocolEndpoints 覆盖值；
+	// 这种“同值覆盖”会在持久化时被清理掉，导致 Gemini 能力永远发现不了。
+	if provider.ProviderScript != nil && isLoopbackProviderRoot(provider.BaseURL) {
+		addProbe(domain.ProtocolGemini, provider.BaseURL)
+	}
+	return roots
+}
+
+// isLoopbackProviderRoot 判断自定义脚本 Provider 的根地址是否为本机回环地址。
+func isLoopbackProviderRoot(raw string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(parsed.Hostname()) {
+	case "127.0.0.1", "localhost", "::1":
+		return true
+	default:
+		return false
+	}
+}
+
 // protocolDetection 是一条候选协议探测完之后给控制台的结论。
 type protocolDetection struct {
 	Protocol domain.Protocol `json:"protocol"`
 	URL      string          `json:"url"`
+	// Root is the protocol's base root; URL is root + its standard endpoint.
+	// Root is what gets persisted into Provider.ProtocolEndpoints.
+	Root string `json:"root,omitempty"`
 	// Supported 只表示"这条路径存在"，不代表有额度或模型能用。
 	Supported bool   `json:"supported"`
 	Status    int    `json:"status"`
@@ -154,7 +250,7 @@ func classifyProtocolProbe(status int) bool {
 
 // detectProviderProtocols 探一遍这条上游支持的协议。
 func (s *Server) detectProviderProtocols(ctx context.Context, provider domain.Provider) []protocolDetection {
-	candidates := protocolProbeCandidates(provider.BaseURL, provider.Protocol)
+	candidates := protocolProbeCandidatesForProvider(provider)
 	// 同一个协议可能有多条候选路径（例如 Claude 同根 /messages 与 /anthropic
 	// 兄弟路径）。按协议分组后只要任意一条成立就算支持，避免后一条 404 把前一条
 	// 已经探到的结论覆盖掉。
@@ -177,6 +273,7 @@ func (s *Server) detectProviderProtocols(ctx context.Context, provider domain.Pr
 			}
 			if classifyProtocolProbe(status) {
 				result.URL = candidate.URL
+				result.Root = normalizeProtocolEndpointRoot(candidate.Protocol, candidate.Root)
 				result.Status = status
 				result.Detail = detail
 				result.Supported = true
@@ -219,6 +316,8 @@ func (s *Server) probeOneProtocol(ctx context.Context, provider domain.Provider,
 		body = []byte(`{"model":"` + firstNonEmpty(provider.DefaultModel, "probe") + `","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}`)
 	case domain.ProtocolOpenAIResponses:
 		body = []byte(`{"model":"` + firstNonEmpty(provider.DefaultModel, "probe") + `","input":"hi","max_output_tokens":1}`)
+	case domain.ProtocolGemini:
+		body = []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":1}}`)
 	default:
 		body = []byte(`{"model":"` + firstNonEmpty(provider.DefaultModel, "probe") + `","messages":[{"role":"user","content":"hi"}],"max_completion_tokens":1}`)
 	}
@@ -339,12 +438,25 @@ func mergeProtocolSupport(previous []string, results []protocolDetection) []stri
 // 失败只记日志：探测是个附加信息，不该因为它写不进去就让建 provider 这件事失败。
 func (s *Server) persistProtocolSupport(providerID string, results []protocolDetection) {
 	var previous []string
-	if existing, err := s.router.ProviderByID(providerID); err == nil {
-		previous = existing.ProtocolSupport
+	existing := domain.Provider{BaseURL: ""}
+	if current, err := s.router.ProviderByID(providerID); err == nil {
+		previous = current.ProtocolSupport
+		existing = current
 	}
 	protocols := mergeProtocolSupport(previous, results)
 	if _, err := s.router.SetProviderProtocolSupport(providerID, protocols); err != nil {
 		s.logs.AddApp("warn", "protocol support not saved", fmt.Sprintf("provider=%s: %v", providerID, err))
+		return
+	}
+	// Only roots that differ from BaseURL are persisted. A probe of a
+	// single-root aggregator (every protocol answered under the same URL)
+	// therefore leaves the per-protocol fields empty instead of filling the
+	// editor with URLs the operator never entered; an empty field already means
+	// "inherit BaseURL" at request time. Emptying the map is meaningful too:
+	// it clears same-as-BaseURL values persisted by older versions.
+	endpoints := mergeProbedProtocolEndpoints(existing.BaseURL, existing.ProtocolEndpoints, results)
+	if _, err := s.router.SetProviderProtocolEndpoints(providerID, endpoints); err != nil {
+		s.logs.AddApp("warn", "protocol endpoints not saved", fmt.Sprintf("provider=%s: %v", providerID, err))
 		return
 	}
 	if err := s.saveState(); err != nil {

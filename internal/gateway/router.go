@@ -29,6 +29,13 @@ func NewRouter(state domain.GatewayState) *Router {
 	}
 	for index := range state.Providers {
 		normalizeTencentCloudBaseProxyProvider(&state.Providers[index])
+		// 旧版探测会把「与 Base URL 相同」的地址写进分协议端点。加载时先清掉，
+		// 控制台和对话测试读到的都是干净内存态；为空本来就表示沿用 Base URL，
+		// 不需要等用户重新保存一次才消失。
+		state.Providers[index].ProtocolEndpoints = dropProtocolEndpointsRestatingBase(
+			state.Providers[index].BaseURL,
+			state.Providers[index].ProtocolEndpoints,
+		)
 	}
 	rebuildModels(&state)
 	return &Router{state: state}
@@ -685,6 +692,9 @@ func (r *Router) AddProvider(provider domain.Provider) (domain.Provider, error) 
 		provider.BaseURL = providerScriptRuntimes.apiBaseURL(provider)
 	}
 	normalizeProvider(&provider)
+	if err := validateProviderModelProtocols(provider); err != nil {
+		return domain.Provider{}, err
+	}
 
 	r.state.Providers = append(r.state.Providers, provider)
 	r.rebuildModelsLocked()
@@ -757,7 +767,7 @@ func (r *Router) updateProviderWithScript(providerID string, patch domain.Provid
 			updated.AuthHeader = strings.TrimSpace(patch.AuthHeader)
 		}
 		if patch.Models != nil {
-			updated.Models = carryModelContextOverrides(patch.Models, updated.Models)
+			updated.Models = carryModelRoutingOverrides(patch.Models, updated.Models)
 		}
 		if strings.TrimSpace(patch.AuthType) != "" {
 			updated.AuthType = strings.TrimSpace(patch.AuthType)
@@ -767,6 +777,10 @@ func (r *Router) updateProviderWithScript(providerID string, patch domain.Provid
 		// 不能被一次普通编辑静默清掉。
 		if patch.RequestAdapter != nil {
 			updated.RequestAdapter = patch.RequestAdapter
+		}
+		// 按协议覆盖的端点地址：缺省保留，显式 {} 清空，对象则整体替换并归一化。
+		if patch.ProtocolEndpoints != nil {
+			updated.ProtocolEndpoints = normalizeProtocolEndpointsMap(patch.ProtocolEndpoints)
 		}
 		// ProviderScript：字段缺省表示不改，显式 null 才清空，显式对象才替换。
 		// 这样普通编辑不会把用户脚本静默删掉，同时 API 也能完整管理脚本生命周期。
@@ -783,6 +797,9 @@ func (r *Router) updateProviderWithScript(providerID string, patch domain.Provid
 		// distinguish "false" from "not sent". The switch has its own endpoint.
 		// FirstPacketTimeoutSec follows the same rule for the same reason.
 		normalizeProvider(&updated)
+		if err := validateProviderModelProtocols(updated); err != nil {
+			return domain.Provider{}, err
+		}
 		r.state.Providers[index] = updated
 		r.rebuildModelsLocked()
 		return updated, nil
@@ -913,6 +930,11 @@ func normalizeProvider(provider *domain.Provider) {
 			}
 		}
 	}
+	// Command Code 的三条标准入口共用 /provider/v1 根；先规范化再推导兜底协议。
+	normalizeCommandCodeProvider(provider)
+	if provider.Protocol == "" {
+		provider.Protocol = inferProviderProtocol(*provider)
+	}
 	if provider.HealthStatus == "" {
 		provider.HealthStatus = "unchecked"
 	}
@@ -928,9 +950,15 @@ func normalizeProvider(provider *domain.Provider) {
 		}
 	}
 	if provider.AuthHeader == "" {
-		provider.AuthHeader = "Authorization"
+		// Gemini 原生 API 使用 x-goog-api-key；其它协议继续沿用 Bearer/Authorization。
+		if provider.Protocol == domain.ProtocolGemini {
+			provider.AuthHeader = "x-goog-api-key"
+		} else {
+			provider.AuthHeader = "Authorization"
+		}
 	}
 	provider.RequestAdapter = normalizeRequestAdapter(provider.RequestAdapter)
+	provider.ProtocolEndpoints = dropProtocolEndpointsRestatingBase(provider.BaseURL, provider.ProtocolEndpoints)
 	if len(provider.Models) == 0 && provider.DefaultModel != "" {
 		provider.Models = []domain.Model{{
 			ID:         provider.DefaultModel,
@@ -943,6 +971,11 @@ func normalizeProvider(provider *domain.Provider) {
 	for index := range provider.Models {
 		provider.Models[index].ProviderID = provider.ID
 		provider.Models[index].Protocol = provider.Protocol
+		if raw := strings.TrimSpace(string(provider.Models[index].NativeProtocol)); raw != "" {
+			if native, enabled, err := parseExplicitModelProtocol(raw); err == nil && enabled {
+				provider.Models[index].NativeProtocol = native
+			}
+		}
 		fillModelTokenBudgets(&provider.Models[index])
 	}
 }
@@ -2530,6 +2563,22 @@ func (r *Router) SetProviderRTKCompress(providerID string, enabled bool) (domain
 	return domain.Provider{}, fmt.Errorf("provider %q not found", providerID)
 }
 
+// SetProviderResponsesToolSchemaPatch opts one provider into the Responses
+// tool-schema repair. Like RTKCompress it has a dedicated endpoint so partial
+// provider patches cannot silently reset the capability.
+func (r *Router) SetProviderResponsesToolSchemaPatch(providerID string, enabled bool) (domain.Provider, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for index := range r.state.Providers {
+		if r.state.Providers[index].ID != providerID {
+			continue
+		}
+		r.state.Providers[index].ResponsesToolSchemaPatch = enabled
+		return r.state.Providers[index], nil
+	}
+	return domain.Provider{}, fmt.Errorf("provider %q not found", providerID)
+}
+
 // SetProviderCheckin turns the daily check-in of one subscription on or off. It
 // goes through its own endpoint, as RTKCompress does, so a partial provider
 // patch saved from the console cannot reset it.
@@ -2573,6 +2622,21 @@ func (r *Router) SetProviderProtocolSupport(providerID string, protocols []strin
 		}
 		r.state.Providers[index].ProtocolSupport = cleaned
 		r.state.Providers[index].ProtocolProbedAt = nowRFC3339()
+		return r.state.Providers[index], nil
+	}
+	return domain.Provider{}, fmt.Errorf("provider %q not found", providerID)
+}
+
+// SetProviderProtocolEndpoints stores the per-protocol roots discovered by a
+// probe while keeping the provider's manual overrides in the same map.
+func (r *Router) SetProviderProtocolEndpoints(providerID string, endpoints map[string]string) (domain.Provider, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for index := range r.state.Providers {
+		if r.state.Providers[index].ID != providerID {
+			continue
+		}
+		r.state.Providers[index].ProtocolEndpoints = normalizeProtocolEndpointsMap(endpoints)
 		return r.state.Providers[index], nil
 	}
 	return domain.Provider{}, fmt.Errorf("provider %q not found", providerID)
@@ -2760,23 +2824,31 @@ func (r *Router) UpdateProviderModels(providerID string, models []domain.Model, 
 		if r.state.Providers[index].ID != providerID {
 			continue
 		}
-		models = dedupeProviderModels(carryModelContextOverrides(models, r.state.Providers[index].Models))
+		candidate := r.state.Providers[index]
+		models = dedupeProviderModels(carryModelRoutingOverrides(models, candidate.Models))
 		for modelIndex := range models {
 			models[modelIndex].ProviderID = providerID
-			models[modelIndex].Protocol = r.state.Providers[index].Protocol
+			models[modelIndex].Protocol = candidate.Protocol
 			models[modelIndex].InMenu = true
 			fillModelTokenBudgets(&models[modelIndex])
 		}
-		r.state.Providers[index].Models = models
+		candidate.Models = models
+		// 脚本在 /v1/models 里显式返回 model.protocol 就是在声明它支持该原生入口；
+		// 先合并到 Provider 支持矩阵，再校验模型协议绑定，顺序不能反。
+		mergeProviderProtocolSupportFromModels(&candidate)
+		if err := validateProviderModelProtocols(candidate); err != nil {
+			return domain.Provider{}, err
+		}
 		// 目录刷新后顺手补齐默认模型：没有它，所有「不指定模型」的路径（对话测试、
 		// 模型探测、路由没给模型的兜底）都会拿到 "request-model-not-set" 这个占位
 		// 符再发给上游，换回一句莫名其妙的 400。只补空值，运维自己选的绝不覆盖。
-		if strings.TrimSpace(r.state.Providers[index].DefaultModel) == "" && len(models) > 0 {
-			r.state.Providers[index].DefaultModel = strings.TrimSpace(models[0].ID)
+		if strings.TrimSpace(candidate.DefaultModel) == "" && len(models) > 0 {
+			candidate.DefaultModel = strings.TrimSpace(models[0].ID)
 		}
 		if strings.TrimSpace(healthStatus) != "" {
-			r.state.Providers[index].HealthStatus = strings.TrimSpace(healthStatus)
+			candidate.HealthStatus = strings.TrimSpace(healthStatus)
 		}
+		r.state.Providers[index] = candidate
 		r.rebuildModelsLocked()
 		return r.state.Providers[index], nil
 	}

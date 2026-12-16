@@ -303,3 +303,36 @@ func TestStreamUsageReaderFoldableFallsBackToBody(t *testing.T) {
 		t.Fatalf("truncated prefix counted as usage: %+v", got)
 	}
 }
+
+func TestParseOpenCodeGoCacheUsageFromOpenAIUsage(t *testing.T) {
+	body := []byte(`{"usage":{"prompt_tokens":6438,"completion_tokens":16,"total_tokens":6454,"prompt_tokens_details":{"cached_tokens":6400},"opencode":{"tokens":{"input":38,"output":16,"cache_read":6400,"cache_write_5m":12,"cache_write_1h":3}}}}`)
+	usage := ParseOpenAIUsage(body)
+	if usage.InputTokens != 6438 || usage.OutputTokens != 16 {
+		t.Fatalf("usage = %+v", usage)
+	}
+	if usage.CacheTokens != 6400 || usage.CacheWriteTokens != 15 {
+		t.Fatalf("cache = read %d write %d, want 6400 / 15", usage.CacheTokens, usage.CacheWriteTokens)
+	}
+}
+
+func TestParseOpenCodeGoCacheUsageFromResponsesUsage(t *testing.T) {
+	body := []byte(`{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":6438,"input_tokens_details":{"cached_tokens":6400},"output_tokens":14,"opencode":{"tokens":{"input":38,"output":14,"cache_read":6400,"cache_write_5m":12,"cache_write_1h":3}}}}}`)
+	usage := ParseResponsesUsage(body)
+	if usage.InputTokens != 6438 || usage.OutputTokens != 14 {
+		t.Fatalf("usage = %+v", usage)
+	}
+	if usage.CacheTokens != 6400 || usage.CacheWriteTokens != 15 {
+		t.Fatalf("cache = read %d write %d, want 6400 / 15", usage.CacheTokens, usage.CacheWriteTokens)
+	}
+}
+
+func TestParseOpenCodeGoCacheUsageStreams(t *testing.T) {
+	openAI := []byte("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":6438,\"completion_tokens\":14,\"prompt_tokens_details\":{\"cached_tokens\":6400},\"opencode\":{\"tokens\":{\"cache_read\":6400,\"cache_write_5m\":7,\"cache_write_1h\":2}}}}\n\n")
+	if usage := ParseOpenAIUsage(openAI); usage.CacheTokens != 6400 || usage.CacheWriteTokens != 9 {
+		t.Fatalf("openai stream cache = %+v", usage)
+	}
+	responses := []byte("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":6438,\"input_tokens_details\":{\"cached_tokens\":6400},\"output_tokens\":14,\"opencode\":{\"tokens\":{\"cache_read\":6400,\"cache_write_5m\":7,\"cache_write_1h\":2}}}}}\n\n")
+	if usage := ParseResponsesUsage(responses); usage.CacheTokens != 6400 || usage.CacheWriteTokens != 9 {
+		t.Fatalf("responses stream cache = %+v", usage)
+	}
+}

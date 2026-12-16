@@ -55,6 +55,13 @@ func resolveProviderResponsesURL(provider domain.Provider, model string) string 
 	if resolvedModel == "" {
 		resolvedModel = "request-model-not-set"
 	}
+	if root := providerProtocolEndpointRoot(provider, domain.ProtocolOpenAIResponses); root != "" {
+		upstreamURL := strings.ReplaceAll(root, "{model}", resolvedModel)
+		if !strings.Contains(strings.ToLower(upstreamURL), "/responses") && !strings.Contains(root, "{model}") {
+			upstreamURL = strings.TrimRight(upstreamURL, "/") + "/responses"
+		}
+		return upstreamURL
+	}
 	if openCodeGoModelProtocol(provider, resolvedModel) == domain.ProtocolOpenAIResponses {
 		return openCodeGoResponsesURL
 	}
@@ -234,10 +241,12 @@ func (s *Server) doOpenAIProviderRequest(ctx context.Context, r *http.Request, p
 }
 
 func (s *Server) proxyOpenAIResponses(w http.ResponseWriter, r *http.Request, provider domain.Provider, model string, body []byte, skipIncomingAuth bool) (int, TokenUsage, []byte, error) {
-	// Responses 兼容上游对工具 schema 的解释不完全一致：有的在 non-strict
-	// 工具上仍要求所有对象显式声明 additionalProperties。这里在直通前统一
-	// 递归补齐，避免“换一个通用 Responses 模型就要为它单独写兼容”。
-	body = normalizeResponsesToolSchemasForUpstream(body)
+	// 透传默认不改请求体。只有 Provider 显式开启 Responses 工具 schema 补齐
+	// 时才修工具参数（部分兼容上游在 non-strict 工具上仍要求显式
+	// additionalProperties）；不要把一个上游的校验要求扩散到所有 Responses 上游。
+	if provider.ResponsesToolSchemaPatch {
+		body = normalizeResponsesToolSchemasForUpstream(body)
+	}
 	upstreamURL := resolveProviderResponsesURL(provider, model)
 	body = normalizeOpenCodeGoResponsesToolOutput(body, model)
 	clientStream := requestBodyWantsStream(body)
@@ -1183,14 +1192,21 @@ func (s *Server) executeProtocolFlow(
 	if err != nil {
 		return 0, TokenUsage{}, nil, err
 	}
-	// 调度层决定「这次先用哪个协议直通」时，会把这个值挂在 context 上。
-	// 只影响本次尝试的 URL 构造与响应解析，不改 provider 的持久化配置。
-	if override := upstreamProtocolOverrideFrom(r.Context()); override != "" {
-		provider.Protocol = override
-	}
-	if openCodeGoModelProtocol(provider, model) != "" {
-		decision = routeDecisionForModel(decision, provider, clientProtocol, model)
-		provider.Protocol = decision.InputProtocol
+	// 协议健康回退会显式注入本次候选协议；它优先于模型家族默认选择，
+	// 否则回退到 Responses/Gemini 时会被 routeDecisionForModel 再改回原生协议。
+	if forced := forcedUpstreamProtocolFrom(r.Context()); forced != "" {
+		provider.Protocol = forced
+		decision = decisionForUpstreamProtocol(decision, clientProtocol, forced)
+	} else {
+		// 调度层决定「这次先用哪个协议直通」时，会把这个值挂在 context 上。
+		// 只影响本次尝试的 URL 构造与响应解析，不改 provider 的持久化配置。
+		if override := upstreamProtocolOverrideFrom(r.Context()); override != "" {
+			provider.Protocol = override
+		}
+		if modelRequiredProtocol(provider, model) != "" {
+			decision = routeDecisionForModel(decision, provider, clientProtocol, model)
+			provider.Protocol = decision.InputProtocol
+		}
 	}
 	// Single chokepoint for the Qoder job-token refresh: every pass-through path
 	// and every protocol conversion below flows through here.
@@ -1272,6 +1288,8 @@ func (s *Server) executeProtocolFlow(
 			return s.proxyOpenAIResponses(w, r, provider, model, body, skipIncomingAuth)
 		case domain.ProtocolClaude:
 			return s.proxyClaudeMessages(w, r, provider, body)
+		case domain.ProtocolGemini:
+			return s.proxyGeminiPassthrough(w, r, provider, model, req, skipIncomingAuth)
 		default:
 			return 0, TokenUsage{}, nil, fmt.Errorf("unsupported provider protocol %s", decision.InputProtocol)
 		}
@@ -1293,6 +1311,8 @@ func (s *Server) executeProtocolFlow(
 			return s.proxyClaudeToOpenAIChat(w, r, provider, model, req, skipIncomingAuth)
 		case domain.ProtocolOpenAIResponses:
 			return s.proxyResponsesToOpenAIChat(w, r, provider, model, req, skipIncomingAuth)
+		case domain.ProtocolGemini:
+			return s.proxyOpenAIChatToGemini(w, r, provider, model, req, skipIncomingAuth)
 		}
 	case domain.ProtocolClaude:
 		switch decision.InputProtocol {
@@ -1300,6 +1320,8 @@ func (s *Server) executeProtocolFlow(
 			return s.proxyOpenAIToClaudeMessages(w, r, provider, model, req, skipIncomingAuth)
 		case domain.ProtocolOpenAIResponses:
 			return s.proxyResponsesToClaudeMessages(w, r, provider, model, req, skipIncomingAuth)
+		case domain.ProtocolGemini:
+			return s.proxyClaudeToGeminiMessages(w, r, provider, model, req, skipIncomingAuth)
 		}
 	case domain.ProtocolOpenAIResponses:
 		switch decision.InputProtocol {
@@ -1307,6 +1329,8 @@ func (s *Server) executeProtocolFlow(
 			return s.proxyOpenAIChatToResponses(w, r, provider, model, req, skipIncomingAuth)
 		case domain.ProtocolClaude:
 			return s.proxyClaudeToResponses(w, r, provider, model, req, skipIncomingAuth)
+		case domain.ProtocolGemini:
+			return s.proxyResponsesToGemini(w, r, provider, model, req, skipIncomingAuth)
 		}
 	}
 	return 0, TokenUsage{}, nil, fmt.Errorf("protocol conversion is not implemented: %s", decision.ConversionLabel)

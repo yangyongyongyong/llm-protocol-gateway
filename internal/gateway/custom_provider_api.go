@@ -222,9 +222,9 @@ func (s *Server) handleDeleteCustomProvider(w http.ResponseWriter, r *http.Reque
 
 func validateCustomProviderDefinition(provider domain.CustomProvider) error {
 	switch provider.Protocol {
-	case domain.ProtocolOpenAIChat, domain.ProtocolOpenAIResponses, domain.ProtocolClaude:
+	case domain.ProtocolOpenAIChat, domain.ProtocolOpenAIResponses, domain.ProtocolClaude, domain.ProtocolGemini:
 	default:
-		return fmt.Errorf("custom provider protocol must be openai_chat, openai_responses or claude")
+		return fmt.Errorf("custom provider protocol must be openai_chat, openai_responses, claude or gemini")
 	}
 	if strings.TrimSpace(provider.Script.Source) == "" {
 		return fmt.Errorf("custom provider script source is required")
