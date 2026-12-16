@@ -882,13 +882,13 @@ type Model struct {
 	// display-only: a request still names the model by ID, because that is the
 	// key the upstream routes on. Empty means the upstream gives no other name,
 	// which is the case for every API-Key vendor whose model id is its label.
-	Name          string   `json:"name,omitempty"`
-	Protocol      Protocol `json:"protocol"`
+	Name     string   `json:"name,omitempty"`
+	Protocol Protocol `json:"protocol"`
 	// NativeProtocol 是运维/目录为这一个模型显式绑定的上游线协议；空值表示
 	// 沿用 Provider 默认协议并按模型家族自动判断。它压过模型名启发式和协议健康
 	// 回退，确保例如非 gemini-* 名称的模型也能固定走 /models/{model}:generateContent。
 	NativeProtocol Protocol `json:"nativeProtocol,omitempty"`
-	ContextLength int      `json:"contextLength"`
+	ContextLength  int      `json:"contextLength"`
 	// ContextOverride 是运维给这个模型单独定的上下文窗口；0 = 没定，按厂商
 	// 已知值或上游声明值算。定过之后对外的窗口由它说了算（见
 	// gateway.modelWindow），目录同步也不会把它冲掉——这正是它和 ContextLength

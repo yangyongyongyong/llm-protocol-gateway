@@ -29,11 +29,13 @@ var preStreamHeartbeatDelay = 10 * time.Second
 type preStreamHeartbeat struct {
 	mu     sync.Mutex
 	base   http.ResponseWriter
+	header http.Header
 	proto  domain.Protocol
 	done   chan struct{}
 	exited chan struct{}
 
 	heartbeatCommitted bool
+	headersApplied     bool
 	realStarted        bool
 	realStatus         int
 	wroteRealBody      bool
@@ -43,8 +45,15 @@ type preStreamHeartbeat struct {
 }
 
 func newPreStreamHeartbeat(base http.ResponseWriter, proto domain.Protocol) *preStreamHeartbeat {
+	// 草稿响应头与底层 map 分开保存：请求协程只改草稿，后台心跳只碰底层。
+	// 两条路径直到真正提交响应时才在 mu 下合并，避免并发读写 http.Header。
+	header := make(http.Header, len(base.Header()))
+	for key, values := range base.Header() {
+		header[key] = append([]string(nil), values...)
+	}
 	w := &preStreamHeartbeat{
 		base:   base,
+		header: header,
 		proto:  proto,
 		done:   make(chan struct{}),
 		exited: make(chan struct{}),
@@ -98,7 +107,24 @@ func (w *preStreamHeartbeat) commitHeartbeatLocked() {
 	header.Set("Connection", "keep-alive")
 	w.base.WriteHeader(http.StatusOK)
 	w.heartbeatCommitted = true
+	w.headersApplied = true
 	w.writeHeartbeatLocked()
+}
+
+// applyHeadersLocked 把请求协程维护的草稿响应头一次性覆盖到底层 writer。
+// 调用方必须持有 w.mu；覆盖而不是逐项 Add，才能同时保留 Del 与多值头的语义。
+func (w *preStreamHeartbeat) applyHeadersLocked() {
+	if w.headersApplied {
+		return
+	}
+	dst := w.base.Header()
+	for key := range dst {
+		delete(dst, key)
+	}
+	for key, values := range w.header {
+		dst[key] = append([]string(nil), values...)
+	}
+	w.headersApplied = true
 }
 
 func (w *preStreamHeartbeat) writeHeartbeatLocked() {
@@ -115,7 +141,8 @@ func (w *preStreamHeartbeat) flushLocked() {
 	}
 }
 
-func (w *preStreamHeartbeat) Header() http.Header { return w.base.Header() }
+// Header 返回只给当前请求协程使用的草稿响应头，不直接暴露底层 map。
+func (w *preStreamHeartbeat) Header() http.Header { return w.header }
 
 func (w *preStreamHeartbeat) WriteHeader(statusCode int) {
 	w.mu.Lock()
@@ -130,6 +157,7 @@ func (w *preStreamHeartbeat) WriteHeader(statusCode int) {
 		// replace them. Keep the status for error-body shaping below.
 		return
 	}
+	w.applyHeadersLocked()
 	w.base.WriteHeader(statusCode)
 }
 
@@ -154,6 +182,13 @@ func (w *preStreamHeartbeat) Write(p []byte) (int, error) {
 			return len(p), nil
 		}
 	}
+	// 没有显式 WriteHeader 时，Write 会隐式提交 200；先落草稿头并把这次
+	// 响应标记为真正开始，防止心跳定时器在真实正文后继续追加 SSE 注释帧。
+	if !w.realStarted {
+		w.realStarted = true
+		w.realStatus = http.StatusOK
+	}
+	w.applyHeadersLocked()
 	w.wroteRealBody = true
 	return w.base.Write(p)
 }
@@ -161,6 +196,14 @@ func (w *preStreamHeartbeat) Write(p []byte) (int, error) {
 func (w *preStreamHeartbeat) Flush() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	// Flush 在未显式写状态时会隐式提交 200；同样先合并草稿头并阻止心跳续写。
+	if !w.heartbeatCommitted {
+		if !w.realStarted {
+			w.realStarted = true
+			w.realStatus = http.StatusOK
+		}
+		w.applyHeadersLocked()
+	}
 	w.flushLocked()
 }
 

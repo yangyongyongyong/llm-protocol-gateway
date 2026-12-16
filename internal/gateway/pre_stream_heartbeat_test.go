@@ -113,6 +113,77 @@ func TestPreStreamHeartbeatTurnsLateErrorIntoSSEFrame(t *testing.T) {
 	}
 }
 
+// 正常响应会先把草稿响应头一次性写到底层，再提交状态码；底层原有头也要保留。
+func TestPreStreamHeartbeatBuffersHeadersUntilRealResponse(t *testing.T) {
+	withShortPreStreamHeartbeat(t)
+	rec := httptest.NewRecorder()
+	rec.Header().Set("X-Base", "keep")
+	hb := newPreStreamHeartbeat(rec, domain.ProtocolOpenAIResponses)
+	hb.Header().Set("X-Upstream", "value")
+	hb.WriteHeader(http.StatusCreated)
+	if _, err := hb.Write([]byte("real-body")); err != nil {
+		t.Fatal(err)
+	}
+	// 写响应之后等待超过心跳宽限：真实响应已开始，不能再被追加 SSE 心跳。
+	time.Sleep(20 * time.Millisecond)
+	hb.Stop()
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status=%d, want %d", rec.Code, http.StatusCreated)
+	}
+	if got := rec.Header().Get("X-Upstream"); got != "value" {
+		t.Fatalf("X-Upstream=%q, want value", got)
+	}
+	if got := rec.Header().Get("X-Base"); got != "keep" {
+		t.Fatalf("X-Base=%q, want keep", got)
+	}
+	if got := rec.Body.String(); got != "real-body" {
+		t.Fatalf("body=%q, want real-body", got)
+	}
+}
+
+// 未显式 WriteHeader 时，第一次 Write 也要提交草稿头并停止心跳续写。
+func TestPreStreamHeartbeatImplicitWriteStopsHeartbeat(t *testing.T) {
+	withShortPreStreamHeartbeat(t)
+	rec := httptest.NewRecorder()
+	hb := newPreStreamHeartbeat(rec, domain.ProtocolOpenAIResponses)
+	hb.Header().Set("Content-Type", "application/json")
+	if _, err := hb.Write([]byte("{\"ok\":true}")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	hb.Stop()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d, want %d", rec.Code, http.StatusOK)
+	}
+	if got := rec.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("Content-Type=%q, want application/json", got)
+	}
+	if got := rec.Body.String(); got != "{\"ok\":true}" {
+		t.Fatalf("body=%q contains heartbeat or lost real bytes", got)
+	}
+}
+
+// 上游响应头复制与超时心跳不能并发修改同一个底层 http.Header。
+func TestPreStreamHeartbeatHeaderWritesDoNotRaceWithCommit(t *testing.T) {
+	withShortPreStreamHeartbeat(t)
+	rec := httptest.NewRecorder()
+	hb := newPreStreamHeartbeat(rec, domain.ProtocolOpenAIResponses)
+	deadline := time.Now().Add(time.Second)
+	for !hb.HeartbeatStarted() {
+		if time.Now().After(deadline) {
+			t.Fatal("heartbeat did not start")
+		}
+		hb.Header().Set("X-Upstream", "copying")
+	}
+	hb.Stop()
+	if got := rec.Header().Get("Content-Type"); !strings.Contains(got, "text/event-stream") {
+		t.Fatalf("heartbeat Content-Type=%q, want text/event-stream", got)
+	}
+	if !strings.HasPrefix(rec.Body.String(), ": ping\n\n") {
+		t.Fatalf("heartbeat body=%q, want leading : ping", rec.Body.String())
+	}
+}
+
 func TestRequestIsStreaming(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 	if requestIsStreaming(req, map[string]any{"stream": true}) != true {

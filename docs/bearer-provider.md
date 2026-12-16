@@ -294,6 +294,8 @@ Provider 上的 `maxConcurrentRequests` + `queueWaitSeconds`：
 
 代价是响应已提前提交：若上游随后失败，客户端收到的是对应协议的 SSE error 帧，而不是原始 HTTP 状态码；快速请求仍在 10 秒宽限内走普通 HTTP 错误与故障转移路径。心跳本身不计入 TTFT。
 
+响应头由预流心跳包装器单独缓冲，真正提交正常响应的 `WriteHeader`、`Write` 或 `Flush` 时才在锁内一次性合并到底层 writer；后台心跳只写固定的 SSE 头。这样上游响应头复制与超时心跳不会并发修改同一个 `http.Header`。
+
 ---
 
 ## 7. 自注册（Self-Registration）——为轮转 URL 的自建后端准备
