@@ -55,8 +55,10 @@ execFileSync(process.execPath, [
   tsc,
   '--target', 'es2022', '--module', 'es2022', '--moduleResolution', 'bundler',
   '--jsx', 'react-jsx', '--skipLibCheck', '--ignoreConfig', '--outDir', outDir, join(here, 'lib.tsx'), join(here, 'pollers.ts'), join(here, 'usage_poll.ts'), join(here, 'model_merge.ts'), join(here, 'traffic_log_columns.ts'), join(here, 'components', 'terminal_auth.tsx')
+  , join(here, 'script_quota.ts')
 ], {cwd: webDir, stdio: 'inherit'});
 const lib = await import(pathToFileURL(join(outDir, 'lib.js')).href);
+const scriptQuota = await import(pathToFileURL(join(outDir, 'script_quota.js')).href);
 // 编译产物里的 import './lib' 没有扩展名，ESM 解析不了：把它补成 './lib.js'。
 writeFileSync(join(outDir, 'pollers.js'), readFileSync(join(outDir, 'pollers.js'), 'utf8').replace("from './lib'", "from './lib.js'"));
 const pollers = await import(pathToFileURL(join(outDir, 'pollers.js')).href);
@@ -1783,4 +1785,47 @@ test('isCommandCodeBaseURL 只匹配官方 api.commandcode.ai 的 /provider 根�
   assert.equal(lib.isCommandCodeBaseURL('https://api.commandcode.ai/provider-v2'), false);
   assert.equal(lib.isCommandCodeBaseURL('https://relay.example.com/provider/v1'), false);
   assert.equal(lib.isCommandCodeBaseURL('not a url'), false);
+});
+
+test('自定义连接器额度：金额推导百分比并按币种格式化', () => {
+  const rows = scriptQuota.buildScriptQuotaRows({
+    available: true,
+    title: '公司月度 API 额度',
+    currency: 'USD',
+    total: 100,
+    used: 89.849036,
+    remaining: 10.150964,
+  });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].label, '账户额度');
+  assert.ok(Math.abs(rows[0].usedPercent - 89.849036) < 1e-9);
+  assert.ok(Math.abs(scriptQuota.scriptQuotaUsedPercent(rows[0]) - 89.849036) < 1e-9);
+  assert.equal(scriptQuota.formatScriptQuotaAmount(10.150964, 'USD'), '$10.15');
+  assert.equal(scriptQuota.formatScriptQuotaAmount(0, 'USD'), '$0.00');
+  assert.match(scriptQuota.scriptQuotaAmountNote(rows[0]), /剩余 \$10\.15/);
+  assert.match(scriptQuota.scriptQuotaAmountNote(rows[0]), /总额 \$100\.00/);
+});
+
+test('自定义连接器额度：多窗口保留独立币种、重置时间和零余额', () => {
+  const rows = scriptQuota.buildScriptQuotaRows({
+    available: true,
+    currency: 'USD',
+    windows: [
+      {id: 'monthly', label: '月度额度', total: 100, remaining: 0, resetsAt: '2027-01-01T00:00:00Z'},
+      {id: 'trial', label: '试用额度', currency: 'CNY', total: 50, usedPercent: 20},
+    ],
+  });
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].remaining, 0);
+  assert.equal(rows[0].used, 100);
+  assert.equal(rows[0].usedPercent, 100);
+  assert.equal(rows[1].currency, 'CNY');
+  assert.equal(scriptQuota.scriptQuotaUsedPercent(rows[1]), 20);
+  assert.equal(scriptQuota.formatScriptQuotaAmount(10, 'CNY'), '¥10.00');
+});
+
+test('自定义连接器额度：不可用或没有任何数值时不生成展示行', () => {
+  assert.deepEqual(scriptQuota.buildScriptQuotaRows({available: false, total: 100}), []);
+  assert.deepEqual(scriptQuota.buildScriptQuotaRows({available: true, title: '空额度'}), []);
+  assert.deepEqual(scriptQuota.buildScriptQuotaRows(null), []);
 });

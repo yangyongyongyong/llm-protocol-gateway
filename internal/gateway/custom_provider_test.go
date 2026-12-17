@@ -21,7 +21,7 @@ func TestCustomProviderHydrationAndDeleteGuard(t *testing.T) {
 		ID: "ocean", Name: "ocean", Protocol: domain.ProtocolOpenAIChat, AuthHeader: "api-key", DefaultModel: "gpt-4o",
 		Script: domain.ProviderScript{
 			Language: "python", Entrypoint: "adapter.py", Source: "print('ocean')",
-			HealthPath: "/health", MaxConcurrentRequests: 4, RequestTimeoutSec: 120,
+			HealthPath: "/health", QuotaPath: "/v1/quota", MaxConcurrentRequests: 4, RequestTimeoutSec: 120,
 		},
 	})
 	if err != nil {
@@ -40,7 +40,7 @@ func TestCustomProviderHydrationAndDeleteGuard(t *testing.T) {
 	if hydrated.DefaultModel != "gpt-4o" {
 		t.Fatalf("template default model not applied: %+v", hydrated)
 	}
-	if hydrated.ProviderScript == nil || hydrated.ProviderScript.UpstreamBaseURL != "http://ocean-dev.example" {
+	if hydrated.ProviderScript == nil || hydrated.ProviderScript.UpstreamBaseURL != "http://ocean-dev.example" || hydrated.ProviderScript.QuotaPath != "/v1/quota" {
 		t.Fatalf("hydrated script = %+v", hydrated.ProviderScript)
 	}
 	created, err := router.AddProvider(hydrated)
@@ -49,6 +49,10 @@ func TestCustomProviderHydrationAndDeleteGuard(t *testing.T) {
 	}
 	if created.CustomProviderID != "ocean" || created.BaseURL == hydrated.BaseURL || created.ProviderScript == nil {
 		t.Fatalf("created provider = %+v", created)
+	}
+	clientView := redactProviderForClient(created)
+	if clientView.ProviderScript == nil || clientView.ProviderScript.QuotaPath != "/v1/quota" || clientView.ProviderScript.Source != "" {
+		t.Fatalf("client quota metadata = %+v", clientView.ProviderScript)
 	}
 	if err := router.DeleteCustomProvider("ocean"); err == nil {
 		t.Fatal("deleting a custom provider still used by an instance must fail")

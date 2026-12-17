@@ -39,11 +39,13 @@ Body:
     "source": "完整 adapter.py 源码",
     "requirements": "可选 requirements.txt",
     "healthPath": "/health",
+    "quotaPath": "/v1/quota",
     "maxConcurrentRequests": 4,
     "requestTimeoutSec": 120
   }
 }
 成功后返回创建的连接器对象。
+script.quotaPath 是可选能力：只有上游确实存在只读额度/余额接口时才填写并实现；没有就删除该字段，禁止编造额度接口。
 
 3. 编辑连接器
 PATCH /__custom-providers/{id}
@@ -115,6 +117,7 @@ DELETE /__routes/{id}
 - POST /__providers/{id}/script/start
 - POST /__providers/{id}/script/restart
 - GET  /__providers/{id}/script/logs
+- GET  /__providers/{id}/script/quota（仅在连接器声明 quotaPath 时存在）
 - POST /__providers/{id}/script/test
 - POST /__providers/{id}/test
 - POST /__providers/{id}/conformance
@@ -155,8 +158,10 @@ DELETE /__routes/{id}
 4. 校验通过后调用 POST /__custom-providers 创建类型。
 5. 创建临时 Provider 实例、临时 Route 和临时测试 API Key。
 6. 至少选择 Chat / Responses / Claude 中一种真实入口，带测试 Key 跑通 2xx 有效响应。
-7. 失败时读取 /script/logs，修正脚本后 PATCH 类型并重新测试。
-8. 验收完成后删除测试 Key、Route、临时 Provider 实例；不要删除用户仍在使用的类型。
+7. 若连接器声明 quotaPath，调用 GET /__providers/{id}/script/quota，验证 available 与标准数值；
+   上游没有额度接口时省略 quotaPath，不能伪造额度。
+8. 失败时读取 /script/logs，修正脚本后 PATCH 类型并重新测试。
+9. 验收完成后删除测试 Key、Route、临时 Provider 实例；不要删除用户仍在使用的类型。
 
 九、脚本 ABI
 ` + providerScriptABI + `

@@ -30,6 +30,7 @@ const providerScriptABI = `LLM Protocol Gateway · Provider Script ABI v2
   PROVIDER_SCRIPT_PROVIDER_ID          Provider ID
   PROVIDER_SCRIPT_PROTOCOL             openai_chat / openai_responses / claude / gemini
   PROVIDER_SCRIPT_HEALTH_PATH          健康检查路径，默认 /health
+  PROVIDER_SCRIPT_QUOTA_PATH           可选额度接口路径，未声明 quotaPath 时为空
   PROVIDER_SCRIPT_MAX_CONCURRENCY      网关并发上限，0 表示未配置
   PROVIDER_SCRIPT_REQUEST_TIMEOUT_SEC  单次请求超时秒数，0 表示未配置
   PROVIDER_SCRIPT_ENTRYPOINT           入口文件名，通常 adapter.py
@@ -45,6 +46,7 @@ const providerScriptABI = `LLM Protocol Gateway · Provider Script ABI v2
 三、必须实现的 HTTP 接口
 - GET  /health
 - GET  /v1/models
+- 可选额度入口：ProviderScript.quotaPath 非空时实现 GET <quotaPath>（例如 /v1/quota）
 - 按 PROVIDER_SCRIPT_PROTOCOL 至少实现下面一个推理入口：
   - openai_chat:       POST /v1/chat/completions
   - openai_responses:  POST /v1/responses
@@ -59,6 +61,8 @@ const providerScriptABI = `LLM Protocol Gateway · Provider Script ABI v2
   每个模型必须稳定可寻址，不能返回空 id。protocol 可选，合法值为 openai_chat /
   openai_responses / claude / gemini；省略表示由网关按 Provider 默认和模型家族推断。
   返回 protocol 就等于声明该模型使用对应原生入口，脚本必须真正实现该入口。
+- 未声明 ProviderScript.quotaPath 时无需实现额度接口，网关不会探测或调用它，
+  控制台也不显示额度面板；这保证旧连接器完全兼容。
 - /v1/chat/completions 非流式必须返回标准 OpenAI Chat completion JSON。
 - /v1/responses 和 /v1/messages 必须返回对应标准的完整 JSON 形状。
 - Gemini 入口必须返回 candidates/usageMetadata；流式必须按 alt=sse 的 data 帧输出，
@@ -120,6 +124,37 @@ const providerScriptABI = `LLM Protocol Gateway · Provider Script ABI v2
 - 缓存命中必须如实返回，不能用 0 冒充；没有该字段时应省略而不是编造。
 - 不要求脚本计算价格；网关会按模型目录和 usage 做统计。
 
+### 可选额度查询（ProviderScript.quotaPath）
+- quotaPath 必须是以 / 开头的脚本内路径，可带查询串，不能包含协议、主机、片段
+  或空白；网关也会通过 PROVIDER_SCRIPT_QUOTA_PATH 注入同一路径。路径只由网关对
+  127.0.0.1 发起 GET，不能借配置访问其他主机。
+- 声明 quotaPath 后，脚本实现只读 GET <quotaPath>；该接口不能消耗推理额度。2xx
+  返回标准 JSON（未知扩展字段可忽略，已知字段按需省略）：
+  {
+    "available": true,
+    "title": "厂商额度",
+    "plan": "可选套餐名",
+    "currency": "USD",
+    "total": 100,
+    "used": 89.85,
+    "remaining": 10.15,
+    "usedPercent": 89.85,
+    "remainingPercent": 10.15,
+    "resetsAt": "2026-12-31T00:00:00Z",
+    "message": "可选说明",
+    "windows": [
+      {"id": "monthly", "label": "月度额度", "currency": "USD", "total": 100,
+       "used": 89.85, "remaining": 10.15, "usedPercent": 89.85,
+       "remainingPercent": 10.15, "resetsAt": "2026-12-31T00:00:00Z"}
+    ]
+  }
+- 数值字段都可选：缺省表示未知，0 表示真实零值；网关只在数学上唯一时由
+  total/used/remaining 推导缺省的百分比和金额。没有额度接口就不要声明 quotaPath，
+  严禁编造额度。暂时查不到时返回 HTTP 2xx 且 available:false + error（也可用非 2xx
+  状态并带结构化错误），网关会转成统一 available:false 报表。
+- 网关会补充 fetchedAt、限制响应大小并只接受标准字段；API Key、Authorization、
+  上游原始错误体和隐私不得出现在额度响应或日志里。
+
 八、错误与可观测性
 - 上游 400/401/403/404/429/5xx 应保留 HTTP 状态、Content-Type、JSON 错误和
   Retry-After（如果有），不要静默改成 200，也不要把厂商错误包成纯文本。
@@ -147,6 +182,7 @@ func providerScriptPrompt() string {
 - 上游 Base URL：<填写>
 - 鉴权方式/头名：<填写，例如 Authorization: Bearer xxx 或 api-key: xxx>
 - 协议文档或 curl：<粘贴完整 curl、请求体和响应样例>
+- 是否有额度/余额接口：<如有，提供路径、鉴权与响应样例；没有就写“无”>
 - 需要的模型列表：<填写，或说明如何从上游获取>
 - 是否需要流式/tool_calls/缓存字段：<填写>
 
@@ -155,13 +191,14 @@ func providerScriptPrompt() string {
 2. 只监听 127.0.0.1:${PROVIDER_SCRIPT_PORT}，提供：
    GET /health
    GET /v1/models
+   GET <quotaPath>（仅当 ProviderScript.quotaPath 非空，例如 /v1/quota）
    POST /v1/chat/completions（至少这一种；如选择 Responses/Claude，则提供对应入口）
    Gemini 原生入口：POST /v1/models/{model}:generateContent 和
    POST /v1/models/{model}:streamGenerateContent?alt=sse（当 provider protocol 或任一模型
    protocol 为 gemini 时必须实现）。
 3. 从环境变量读取并正确使用：
    PROVIDER_SCRIPT_PORT、PROVIDER_SCRIPT_PROVIDER_ID、PROVIDER_SCRIPT_PROTOCOL、
-   PROVIDER_SCRIPT_HEALTH_PATH、PROVIDER_SCRIPT_MAX_CONCURRENCY、
+   PROVIDER_SCRIPT_HEALTH_PATH、PROVIDER_SCRIPT_QUOTA_PATH、PROVIDER_SCRIPT_MAX_CONCURRENCY、
    PROVIDER_SCRIPT_REQUEST_TIMEOUT_SEC、UPSTREAM_BASE_URL、UPSTREAM_API_KEY、
    UPSTREAM_AUTH_HEADER。
 4. 使用线程安全并发模型；严格遵守 PROVIDER_SCRIPT_MAX_CONCURRENCY。达到上限时
@@ -176,28 +213,34 @@ func providerScriptPrompt() string {
    只声明真正实现的协议；网关会按模型 protocol 硬绑定上游入口。不要靠模型名让网关猜。
 9. 正确映射 tool role、tool_choice、并行 tool_calls、reasoning/thinking、usage 和
    缓存命中字段（cached_tokens / cache_read_input_tokens 等）。
-10. 协议转换边界：网关负责客户端协议到脚本原生协议的转换。若脚本原生入口是 Gemini，
+10. 可选额度能力：仅当私有上游真实存在只读额度/余额接口时，在 ProviderScript.quotaPath
+    填以 / 开头的路径并实现 GET <quotaPath>，返回标准 JSON：
+    available/title/plan/currency/total/used/remaining/usedPercent/remainingPercent/resetsAt/message/windows；
+    缺省表示未知、0 表示真实零值，暂时不可用返回 available:false + error。没有额度接口时
+    省略 quotaPath，禁止编造额度，也不要让额度查询消耗推理额度或写入密钥。
+11. 协议转换边界：网关负责客户端协议到脚本原生协议的转换。若脚本原生入口是 Gemini，
     不得在脚本里再实现 Responses→Gemini、Chat→Gemini 或 Claude→Gemini 转换；只处理
     厂商私有协议与 Gemini 标准形状之间的映射。
-11. 工具与状态保真：原样保留 thoughtSignature、真实 functionCall.id/name/args、
+12. 工具与状态保真：原样保留 thoughtSignature、真实 functionCall.id/name/args、
     functionResponse 配对和并行工具调用。禁止删除签名、重写 id、展平工具历史、
     静默丢弃调用或伪造工具结果；不要在脚本里按工具调用次数/时长强制收敛。
-12. 需要后端粘滞的签名或缓存：读取网关传入的 X-Gateway-Session-Id，把同一会话固定到
+13. 需要后端粘滞的签名或缓存：读取网关传入的 X-Gateway-Session-Id，把同一会话固定到
     同一后端/账号；粘滞后端不可用时返回真实错误，不能用跨后端重放和改写历史掩盖。
-13. 上游 400/401/403/404/429/5xx 保留状态码、JSON 错误和 Retry-After；超时映射 504，
+14. 上游 400/401/403/404/429/5xx 保留状态码、JSON 错误和 Retry-After；超时映射 504，
    连接失败映射 502。禁止静默改成 200。
-14. 不把 API Key、Authorization、完整 prompt 或隐私写入日志/响应。日志只写 stderr。
-15. 不修改网关代码、不新增第五种 Protocol；所有私有协议细节只存在于脚本内。
-16. 优先 Python 标准库；若必须第三方依赖，明确列出 requirements.txt，并说明安装方式。
-17. 处理 SIGTERM/SIGINT，停止接收新请求并优雅退出。
-18. 代码中不要硬编码 URL、Key、模型名或端口；必须从环境变量或集中常量读取。
+15. 不把 API Key、Authorization、完整 prompt 或隐私写入日志/响应。日志只写 stderr。
+16. 不修改网关代码、不新增第五种 Protocol；所有私有协议细节只存在于脚本内。
+17. 优先 Python 标准库；若必须第三方依赖，明确列出 requirements.txt，并说明安装方式。
+18. 处理 SIGTERM/SIGINT，停止接收新请求并优雅退出。
+19. 代码中不要硬编码 URL、Key、模型名或端口；必须从环境变量或集中常量读取。
 
 【交付物】
 1. adapter.py 完整代码。
 2. requirements.txt（如有）。
 3. 本地启动命令和 3 条自测 curl：/health、/v1/models、非流式推理。
 4. 一段流式 curl 自测命令，并说明如何确认收到结束帧。
-5. 简短列出你做了哪些协议映射，以及还有哪些信息不足/需要我补充。
+5. 如声明 quotaPath，附 /script/quota 的 curl、标准 JSON 样例和失败行为说明。
+6. 简短列出你做了哪些协议映射，以及还有哪些信息不足/需要我补充。
 
 请先检查资料是否足够；缺少关键 URL、鉴权或请求/响应样例时，先列出最少问题，不要凭空猜测。`
 }

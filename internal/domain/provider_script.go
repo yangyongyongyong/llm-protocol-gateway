@@ -26,6 +26,10 @@ type ProviderScript struct {
 	StartCommand string `json:"startCommand,omitempty"`
 	// HealthPath 是脚本健康检查路径，默认 /health。
 	HealthPath string `json:"healthPath,omitempty"`
+	// QuotaPath 可选：脚本提供只读额度查询的路径，必须是以 / 开头的进程内路径
+	// （例如 /v1/quota）。为空表示不提供额度能力；网关与 UI 都不发额度请求，
+	// 旧连接器因此保持完全兼容。响应格式见 ProviderScriptQuotaReport。
+	QuotaPath string `json:"quotaPath,omitempty"`
 	// MaxConcurrentRequests 是脚本自身声明的并发上限；网关也会用 Provider
 	// 的并发旋钮做第二层准入，二者取小。
 	MaxConcurrentRequests int `json:"maxConcurrentRequests,omitempty"`

@@ -24,10 +24,40 @@ JSON，因此 connector 采用：
 - `response.completed` / `response.incomplete` 使用紧凑 response 对象，不重复整份
   `output`，避免终态事件本身再次超过网关的流式判断窗口。
 - `GET /v1/models` 直接代理上游模型目录。
+- `GET /v1/quota`（或 `/quota`）代理上游 `GET /v1/quota`，返回网关标准额度报表。
 - `GET /health` 返回本地 connector 健康状态。
 - 支持文本、reasoning item、function call、custom tool call 和并行 tool args。
 - 非流式请求原样返回上游完整 JSON。
 - usage、工具调用参数和 reasoning 内容不写入日志。
+
+## 额度接口
+
+连接器通过 `ProviderScript.quotaPath: "/v1/quota"` 声明只读额度能力，网关会据此
+在 Provider 卡片和编辑弹窗显示额度；未声明 `quotaPath` 的其它连接器不显示、也不会
+被探测。
+
+```http
+GET /v1/quota
+```
+
+返回标准字段（缺省表示上游未提供，0 表示真实零值）：
+
+```json
+{
+  "available": true,
+  "title": "公司月度 API 额度",
+  "currency": "USD",
+  "total": 100.0,
+  "used": 89.849036,
+  "remaining": 10.150964,
+  "usedPercent": 89.849036,
+  "remainingPercent": 10.150964
+}
+```
+
+上游失败时保留对应 HTTP 状态，并返回 `available: false` 与结构化 `error`；密钥和
+上游原始错误体不写入日志或响应。网关以 15 秒超时读取该接口，并对成功报表做 3 分钟
+内存缓存；UI 的“刷新”按钮会强制刷新。
 
 ## 导入和实例配置
 

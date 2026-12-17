@@ -581,6 +581,37 @@ export type CommandCodeUsageReport = {
   monthly?: CommandCodeUsageBucket;
 };
 
+/** 自定义连接器的单个标准额度窗口；缺省表示未知，0 是真实零值。 */
+export type ProviderScriptQuotaWindow = {
+  id?: string;
+  label?: string;
+  currency?: string;
+  total?: number;
+  used?: number;
+  remaining?: number;
+  usedPercent?: number;
+  remainingPercent?: number;
+  resetsAt?: string;
+};
+
+/** GET /__providers/{id}/script/quota 的统一响应；只有连接器声明 quotaPath 才有数据。 */
+export type ProviderScriptQuotaReport = {
+  available: boolean;
+  error?: string;
+  fetchedAt?: string;
+  title?: string;
+  plan?: string;
+  message?: string;
+  currency?: string;
+  total?: number;
+  used?: number;
+  remaining?: number;
+  usedPercent?: number;
+  remainingPercent?: number;
+  resetsAt?: string;
+  windows?: ProviderScriptQuotaWindow[];
+};
+
 /** DeepSeek 余额：金额为十进制字符串，保持原样不转 number 以免丢精度。 */
 export type DeepSeekBalanceInfo = {
   currency: string;
@@ -668,6 +699,8 @@ export type ProviderScript = {
   listenPort?: number;
   startCommand?: string;
   healthPath?: string;
+  /** 可选：连接器提供只读额度查询时声明的脚本内路径，例如 /v1/quota。 */
+  quotaPath?: string;
   maxConcurrentRequests?: number;
   requestTimeoutSec?: number;
 };

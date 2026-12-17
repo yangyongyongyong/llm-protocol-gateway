@@ -45,6 +45,7 @@ import {
     OpenCodeGoUsageReport,
     PeerProviderUsage,
     Provider,
+    ProviderScriptQuotaReport,
     SubscriptionCheckin,
     TimeHint,
     WorkBuddyUsage,
@@ -54,6 +55,7 @@ import {
 import {SubscriptionUsagePanel} from './subscription';
 import {Badge, BrandIcon, MoreMenu} from './ui';
 import {confirmDialog} from '../dialogs';
+import {buildScriptQuotaRows, formatScriptQuotaAmount, scriptQuotaAmountNote, scriptQuotaUsedPercent} from '../script_quota';
 import {WorkBuddyTaskPanel} from './workbuddy_tasks';
 
 /** 最早到期的重置卡时间；无效时间为空串。 */
@@ -779,6 +781,83 @@ export function CommandCodeUsagePanel({ providerId, accountKey, compact, subtitl
   );
 }
 
+/**
+ * 自定义连接器额度面板：父组件只在 ProviderScript.quotaPath 非空时挂载；
+ * 未声明接口的连接器不发请求、不显示面板。标准金额、百分比与多个 windows
+ * 都由这个通用组件渲染，新增连接器不再需要改网关或前端专属代码。
+ */
+export function ProviderScriptQuotaPanel({ providerId, accountKey, quotaPath, compact, subtitle }: {
+  providerId: string;
+  accountKey?: string;
+  quotaPath?: string;
+  compact?: boolean;
+  subtitle?: string;
+}) {
+  const enabled = Boolean((quotaPath || '').trim());
+  const request = React.useMemo(() => usageAccountRequest(`/__providers/${encodeURIComponent(providerId)}/script/quota`), [providerId]);
+  // quotaPath 进入客户端缓存账号键：连接器换了额度路径后不会复用旧面板数据。
+  const cacheKey = accountUsageKey('provider-script', `${accountKey || providerId}:${quotaPath || ''}`, providerId);
+  const {report, loading, refresh} = useAccountUsageReport<ProviderScriptQuotaReport>(enabled, cacheKey, request);
+  if (!enabled) return null;
+
+  const rows = buildScriptQuotaRows(report);
+  const title = (report?.title || '').trim() || '自定义连接器额度';
+  return (
+    <UsagePanelShell
+      panelClass="provider-script-quota-panel"
+      compact={compact}
+      subtitle={subtitle}
+      title={title}
+      planName={report?.plan}
+      loading={loading}
+      fetchedAt={report?.fetchedAt}
+      onRefresh={refresh}
+    >
+      {!report ? (
+        <div className="claude-usage-empty">{loading ? '正在拉取额度…' : '暂无额度数据'}</div>
+      ) : !report.available ? (
+        <div className="claude-usage-empty error">{report.error || report.message || '额度不可用'}</div>
+      ) : rows.length === 0 ? (
+        <div className="claude-usage-empty">{report.message || '未返回额度数据'}</div>
+      ) : (
+        <div className="claude-usage-grid">
+          {rows.map((row) => {
+            const percent = scriptQuotaUsedPercent(row);
+            const note = scriptQuotaAmountNote(row);
+            const reset = row.resetsAt ? resetHint(row.resetsAt) : null;
+            if (percent != null) {
+              return (
+                <UsageBucketRow
+                  key={row.key}
+                  label={row.label}
+                  percent={Math.min(100, Math.max(0, percent))}
+                  note={note}
+                  reset={reset}
+                  compact={compact}
+                />
+              );
+            }
+            const primary = formatScriptQuotaAmount(row.remaining ?? row.used ?? row.total, row.currency);
+            return (
+              <div className="claude-usage-row" key={row.key} title={`${row.label}${note ? ` · ${note}` : ''}`}>
+                <div className="claude-usage-head">
+                  <span>{row.label}</span>
+                  <span>{primary || '—'}</span>
+                </div>
+                {note ? <div className="claude-usage-reset">{note}</div> : null}
+                {reset ? <TimeLine hint={reset} compact={compact} /> : null}
+              </div>
+            );
+          })}
+        </div>
+      )}
+      {report?.available && rows.length > 0 && report.message ? (
+        <div className="claude-usage-reset">{report.message}</div>
+      ) : null}
+    </UsagePanelShell>
+  );
+}
+
 /** DeepSeek 账户余额面板。与 Zhipu 同为 api_key provider，复用同一套额度面板样式；
  *  但展示的是金额而非百分比进度条，故不渲染 usage-track。 */
 export function DeepSeekBalancePanel({ providerId, accountKey, compact, subtitle }: { accountKey?: string; providerId: string; compact?: boolean; subtitle?: string }) {
@@ -1132,6 +1211,7 @@ export function ProviderCard({ active, selected, name, providerId, protocol, ton
       {!providerDisabled && !isClaudeOAuth && !isCursorOAuth && !isChatGPTOAuth && !isQoderPAT && !isWorkBuddy && /deepseek\.com/i.test(url) ? <DeepSeekBalancePanel providerId={providerId} accountKey={usageAccountKeyFor(providerId)} compact subtitle={subtitle} /> : null}
       {!providerDisabled && !isClaudeOAuth && !isCursorOAuth && !isChatGPTOAuth && !isQoderPAT && !isWorkBuddy && isOpenCodeGoBaseURL(url) ? <OpenCodeGoUsagePanel providerId={providerId} accountKey={usageAccountKeyFor(providerId)} compact subtitle={subtitle} /> : null}
       {!providerDisabled && !isClaudeOAuth && !isCursorOAuth && !isChatGPTOAuth && !isQoderPAT && !isWorkBuddy && isCommandCodeBaseURL(url) ? <CommandCodeUsagePanel providerId={providerId} accountKey={usageAccountKeyFor(providerId)} compact subtitle={subtitle} /> : null}
+      {!providerDisabled && provider?.providerScript?.quotaPath ? <ProviderScriptQuotaPanel providerId={providerId} accountKey={usageAccountKeyFor(providerId)} quotaPath={provider.providerScript.quotaPath} compact subtitle={subtitle} /> : null}
       {connectKind === 'peer' && inheritedCard?.usage ? <PeerInheritedUsagePanel usage={inheritedCard.usage} compact subtitle={subtitle} /> : null}
     </>
   );

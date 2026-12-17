@@ -15,7 +15,7 @@ connector = {
     "customProvider": {
         "id": "company-monthly-api",
         "name": "公司月度 API",
-        "description": "公司月度 API 的 Responses + Claude 兼容连接器；Responses 内部使用上游非流式响应合成 SSE，Claude 原样透传。",
+        "description": "公司月度 API 的 Responses + Claude 兼容连接器；Responses 内部使用上游非流式响应合成 SSE，Claude 原样透传，并提供只读额度查询。",
         "protocol": "openai_responses",
         "authHeader": "Authorization",
         "defaultModel": "deepseek-v4.1-flash",
@@ -24,6 +24,7 @@ connector = {
             "entrypoint": "adapter.py",
             "source": ADAPTER.read_text(encoding="utf-8"),
             "healthPath": "/health",
+            "quotaPath": "/v1/quota",
             "maxConcurrentRequests": 4,
             "requestTimeoutSec": 300,
         },

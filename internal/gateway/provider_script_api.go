@@ -106,6 +106,16 @@ func validateProviderScript(script domain.ProviderScript, protocol domain.Protoc
 	if !strings.HasPrefix(healthPath, "/") {
 		result.Errors = append(result.Errors, "healthPath 必须以 / 开头")
 	}
+	quotaPath := strings.TrimSpace(script.QuotaPath)
+	if quotaPath != "" {
+		parsed, err := url.Parse(quotaPath)
+		if err != nil || parsed.IsAbs() || parsed.Host != "" || parsed.Fragment != "" ||
+			!strings.HasPrefix(quotaPath, "/") || strings.HasPrefix(quotaPath, "//") || strings.ContainsAny(quotaPath, " \t\r\n") {
+			result.Errors = append(result.Errors, "quotaPath 必须是以 / 开头的脚本内路径（可带查询串），不能包含协议、主机或片段")
+		} else if source != "" && !strings.Contains(source, parsed.Path) && !strings.Contains(source, "PROVIDER_SCRIPT_QUOTA_PATH") {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("脚本正文未出现声明的 quotaPath %s 或 PROVIDER_SCRIPT_QUOTA_PATH；如果由路由变量动态注册，可忽略此提示", parsed.Path))
+		}
+	}
 	if upstream := strings.TrimSpace(script.UpstreamBaseURL); upstream != "" {
 		parsed, err := url.Parse(upstream)
 		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
@@ -228,6 +238,7 @@ func (s *Server) handleProviderScriptABI(w http.ResponseWriter, r *http.Request)
 			"UPSTREAM_API_KEY",
 			"UPSTREAM_AUTH_HEADER",
 		},
+		"optionalEnv": []string{"UPSTREAM_IMAGE_URL", "PROVIDER_SCRIPT_QUOTA_PATH"},
 	})
 }
 

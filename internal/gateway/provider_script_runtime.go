@@ -171,6 +171,7 @@ func (r *ProviderScriptRuntime) start(ctx context.Context, provider domain.Provi
 		"PROVIDER_SCRIPT_PROVIDER_ID=" + provider.ID,
 		"PROVIDER_SCRIPT_PROTOCOL=" + string(provider.Protocol),
 		"PROVIDER_SCRIPT_HEALTH_PATH=" + firstNonEmpty(script.HealthPath, "/health"),
+		"PROVIDER_SCRIPT_QUOTA_PATH=" + strings.TrimSpace(script.QuotaPath),
 		"PROVIDER_SCRIPT_MAX_CONCURRENCY=" + strconv.Itoa(max(script.MaxConcurrentRequests, 0)),
 		"PROVIDER_SCRIPT_REQUEST_TIMEOUT_SEC=" + strconv.Itoa(max(script.RequestTimeoutSec, 0)),
 		"PROVIDER_SCRIPT_ENTRYPOINT=" + entry,

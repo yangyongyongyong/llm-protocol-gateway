@@ -408,8 +408,9 @@ func subscriptionPausableFamily(family string) bool {
 	return false
 }
 
-// isUserProviderUsagePath matches GET /__providers/{id}/(claude|cursor|chatgpt)-oauth/usage
-// and the API-key usage readers (zhipu / deepseek / opencode-go / command-code).
+// isUserProviderUsagePath matches GET /__providers/{id}/(claude|cursor|chatgpt)-oauth/usage,
+// the API-key usage readers (zhipu / deepseek / opencode-go / command-code), and
+// the optional custom-provider script quota endpoint.
 func isUserProviderUsagePath(path string) bool {
 	if !strings.HasPrefix(path, "/__providers/") {
 		return false
@@ -417,6 +418,9 @@ func isUserProviderUsagePath(path string) bool {
 	parts := strings.Split(strings.TrimPrefix(path, "/__providers/"), "/")
 	if len(parts) != 3 || strings.TrimSpace(parts[0]) == "" {
 		return false
+	}
+	if parts[1] == "script" {
+		return parts[2] == "quota"
 	}
 	switch parts[1] {
 	case "claude-oauth", "cursor-oauth", "chatgpt-oauth", "workbuddy-oauth", "qoder-oauth", "zcode-oauth", "trae-oauth", "zhipu", "deepseek", "opencode-go", "command-code":

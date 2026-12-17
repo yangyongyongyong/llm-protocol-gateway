@@ -26,6 +26,8 @@ class FakeUpstream(BaseHTTPRequestHandler):
     body = b""
     seen_payload: dict | None = None
     seen_models = False
+    seen_quota = False
+    quota_status = 200
     seen_paths: list[str] = []
     seen_claude_payload: dict | None = None
     seen_claude_headers: dict[str, str] = {}
@@ -36,8 +38,22 @@ class FakeUpstream(BaseHTTPRequestHandler):
         return
 
     def do_GET(self) -> None:
-        """响应模型目录，供 connector 的 models 代理测试使用。"""
-        if self.path.rstrip("/").endswith("/models"):
+        """响应模型目录与额度接口，供 connector 的只读代理测试使用。"""
+        path = self.path.split("?", 1)[0].rstrip("/")
+        if path in ("/v1/quota", "/quota"):
+            type(self).seen_quota = True
+            if type(self).quota_status != 200:
+                body = b'{"error":{"message":"quota token invalid"}}'
+                self.send_response(type(self).quota_status)
+            else:
+                body = b'{"data":{"total":100.0,"usage":89.849036,"remaining":10.150964,"currency":"USD"}}'
+                self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path.endswith("/models"):
             type(self).seen_models = True
             body = b'{"data":[{"id":"deepseek-v4.1-flash","object":"model"}]}'
             self.send_response(200)
@@ -180,6 +196,11 @@ def parse_sse(body: bytes) -> list[dict]:
 
 class ConnectorTest(unittest.TestCase):
     """验证 connector 的请求改写、SSE 终态和模型目录代理。"""
+
+    def setUp(self) -> None:
+        """每项测试从成功额度响应开始，避免错误用例影响后续断言。"""
+        FakeUpstream.seen_quota = False
+        FakeUpstream.quota_status = 200
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -339,6 +360,40 @@ class ConnectorTest(unittest.TestCase):
         root = Path(__file__).resolve().parent
         bundle = json.loads((root / "company-monthly-api.custom-connector.json").read_text(encoding="utf-8"))
         self.assertEqual(bundle["customProvider"]["script"]["source"], (root / "adapter.py").read_text(encoding="utf-8"))
+        self.assertEqual(bundle["customProvider"]["script"]["quotaPath"], "/v1/quota")
+
+    def test_quota_proxy_returns_standard_report(self) -> None:
+        """额度接口必须透传只读上游数据并归一化成网关标准金额字段。"""
+        conn = http.client.HTTPConnection("127.0.0.1", self.connector_port, timeout=10)
+        conn.request("GET", "/v1/quota")
+        response = conn.getresponse()
+        report = json.loads(response.read())
+        conn.close()
+        self.assertEqual(response.status, 200)
+        self.assertTrue(FakeUpstream.seen_quota)
+        self.assertTrue(report["available"])
+        self.assertEqual(report["title"], "公司月度 API 额度")
+        self.assertEqual(report["currency"], "USD")
+        self.assertAlmostEqual(report["total"], 100.0)
+        self.assertAlmostEqual(report["used"], 89.849036)
+        self.assertAlmostEqual(report["remaining"], 10.150964)
+        self.assertAlmostEqual(report["usedPercent"], 89.849036, places=5)
+        self.assertAlmostEqual(report["remainingPercent"], 10.150964, places=5)
+
+    def test_quota_proxy_preserves_upstream_error_as_unavailable(self) -> None:
+        """上游额度失败应保留状态并返回 available=false，不泄漏原始响应体。"""
+        FakeUpstream.quota_status = 401
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", self.connector_port, timeout=10)
+            conn.request("GET", "/v1/quota")
+            response = conn.getresponse()
+            report = json.loads(response.read())
+            conn.close()
+            self.assertEqual(response.status, 401)
+            self.assertFalse(report["available"])
+            self.assertIn("quota token invalid", report["error"])
+        finally:
+            FakeUpstream.quota_status = 200
 
     def test_nonstream_passthrough_and_models_proxy(self) -> None:
         """非流式请求应保留完整 JSON，模型目录也应能正常代理。"""

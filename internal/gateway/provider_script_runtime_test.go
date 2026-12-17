@@ -24,6 +24,9 @@ func TestProviderScriptABIValidation(t *testing.T) {
 	if valid.ABIVersion != providerScriptABIVersion || !strings.Contains(valid.ABI, "PROVIDER_SCRIPT_MAX_CONCURRENCY") || !strings.Contains(valid.ABI, "Retry-After") {
 		t.Fatalf("ABI contract is incomplete: %+v", valid)
 	}
+	if !strings.Contains(valid.ABI, "ProviderScript.quotaPath") || !strings.Contains(valid.ABI, "PROVIDER_SCRIPT_QUOTA_PATH") || !strings.Contains(valid.ABI, `"available"`) || !strings.Contains(valid.ABI, `"windows"`) {
+		t.Fatalf("ABI quota contract is incomplete: %+v", valid)
+	}
 	empty := scriptIsValid(domain.ProviderScript{})
 	if empty.Valid || len(empty.Errors) == 0 {
 		t.Fatalf("empty script accepted: %+v", empty)
@@ -77,6 +80,9 @@ func TestProviderScriptPromptCoversOperationalContract(t *testing.T) {
 		"禁止删除签名",
 		"/v1/models/{model}:generateContent",
 		"SIGTERM",
+		"PROVIDER_SCRIPT_QUOTA_PATH",
+		"quotaPath",
+		"available:false",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("provider script prompt missing %q", want)
@@ -84,6 +90,25 @@ func TestProviderScriptPromptCoversOperationalContract(t *testing.T) {
 	}
 	if providerScriptABIVersion != "2" || !strings.Contains(providerScriptABI, "Provider Script ABI v2") {
 		t.Fatalf("native model protocol contract must be ABI v2, got %q", providerScriptABIVersion)
+	}
+}
+
+// 验证 quotaPath 只接受脚本内绝对路径；无协议/主机/片段，且可选查询串合法。
+func TestProviderScriptQuotaPathValidation(t *testing.T) {
+	base := domain.ProviderScript{
+		Language: "python", Entrypoint: "adapter.py", Source: "print('/v1/quota')",
+		UpstreamBaseURL: "https://vendor.example",
+	}
+	base.QuotaPath = "/v1/quota?scope=monthly"
+	if result := validateProviderScript(base, domain.ProtocolOpenAIResponses); !result.Valid {
+		t.Fatalf("valid quotaPath rejected: %+v", result)
+	}
+	for _, quotaPath := range []string{"v1/quota", "https://evil.example/v1/quota", "//evil.example/v1/quota", "/v1/quota#frag", "/v1 quota"} {
+		script := base
+		script.QuotaPath = quotaPath
+		if result := validateProviderScript(script, domain.ProtocolOpenAIResponses); result.Valid {
+			t.Fatalf("invalid quotaPath %q accepted: %+v", quotaPath, result)
+		}
 	}
 }
 

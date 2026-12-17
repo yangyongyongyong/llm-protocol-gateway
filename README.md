@@ -134,6 +134,8 @@ OpenAI Chat、OpenAI Responses、Claude、Gemini 四个端点集中展示，附�
 
 API Key Provider 不再要求手选「默认协议」：预设会带出已知的多协议端点，网关按 Base URL、端点和保存后的真实探测自动维护兜底协议与 `protocolSupport`。客户端使用哪种协议仍由 API Key/路由的「输出协议」决定。Command Code 预设会直接填入官方 `/provider/v1/chat/completions`、`/provider/v1/responses`、`/provider/v1/messages` 三条入口；官方没有 Gemini 端点，Claude 型号会自动约束到 Messages。 Provider 卡片还会从 Command Code `/alpha` 控制面读取并展示 5 小时、周、月套餐额度。
 
+自定义连接器可通过 `ProviderScript.quotaPath` 声明只读额度接口（标准字段含总额、已用、剩余、百分比、币种、重置时间和可选 `windows`）。网关据此自动在 Provider 卡片和编辑弹窗显示额度；未声明 `quotaPath` 的连接器不探测、不显示，保持旧连接器兼容。详见 [Provider 脚本文档](docs/provider-script.md#可选额度接口quotapath)。
+
 Base URL 支持 `{model}` 占位符（例如 Azure OpenAI 的
 `/openai/deployments/{model}/chat/completions?api-version=...`）。deployment 路径本身
 不能直接枚举，网关会继续探测同主机的 `/v1/models`、前缀 `/models` 等候选目录；

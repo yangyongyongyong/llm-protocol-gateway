@@ -316,6 +316,15 @@ func (m *monitoringSource) quotaForProvider(ctx context.Context, p domain.Provid
 			return nil, errors.New(firstNonEmpty(report.Error, "Command Code 额度不可用"))
 		}
 		return commandCodeQuotaSnapshot(report, now), nil
+	case providerScriptHasQuota(p):
+		if p.Disabled {
+			return nil, errors.New("provider disabled")
+		}
+		report, err := m.server.fetchProviderScriptQuota(ctx, p)
+		if err != nil {
+			return nil, err
+		}
+		return providerScriptQuotaSnapshot(report, firstNonEmpty(p.CustomProviderID, "provider-script"), now), nil
 	default:
 		return nil, nil
 	}
@@ -674,7 +683,8 @@ func providerHasQuotaHandler(p domain.Provider) bool {
 	return p.ClaudeOAuth != nil || p.ChatGPTOAuth != nil || p.CursorOAuth != nil ||
 		p.QoderPAT != nil || p.WorkBuddy != nil ||
 		(isOpenCodeGoProvider(p) && strings.TrimSpace(resolveProviderAuth(p)) != "") ||
-		(isCommandCodeProvider(p) && strings.TrimSpace(resolveProviderAuth(p)) != "")
+		(isCommandCodeProvider(p) && strings.TrimSpace(resolveProviderAuth(p)) != "") ||
+		providerScriptHasQuota(p)
 }
 
 func providerHasModelSync(p domain.Provider) bool {

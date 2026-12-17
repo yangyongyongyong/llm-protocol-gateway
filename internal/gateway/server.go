@@ -767,6 +767,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /__providers/{id}/script/stop", s.handleProviderScriptStop)
 	mux.HandleFunc("GET /__providers/{id}/script/status", s.handleProviderScriptStatus)
 	mux.HandleFunc("GET /__providers/{id}/script/logs", s.handleProviderScriptLogs)
+	mux.HandleFunc("GET /__providers/{id}/script/quota", s.handleProviderScriptQuota)
 	mux.HandleFunc("POST /__providers/{id}/script/test", s.handleProviderScriptTest)
 	mux.HandleFunc("GET /__apikeys", s.handleListAPIKeys)
 	mux.HandleFunc("POST /__apikeys", s.handleCreateAPIKey)

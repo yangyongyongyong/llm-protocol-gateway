@@ -14,6 +14,7 @@ SSE。网关仍然只看到标准 Responses 事件，不需要知道厂商的 SS
 from __future__ import annotations
 
 import json
+import math
 import os
 import signal
 import sys
@@ -35,6 +36,8 @@ UPSTREAM_API_KEY = (os.environ.get("UPSTREAM_API_KEY", "") or "").strip()
 UPSTREAM_AUTH_HEADER = (os.environ.get("UPSTREAM_AUTH_HEADER", "Authorization") or "Authorization").strip()
 MAX_CONCURRENCY = max(0, int(os.environ.get("PROVIDER_SCRIPT_MAX_CONCURRENCY", "0") or 0))
 REQUEST_TIMEOUT = max(0, int(os.environ.get("PROVIDER_SCRIPT_REQUEST_TIMEOUT_SEC", "0") or 0))
+# 网关按 ProviderScript.quotaPath 注入同一路径；缺省 /v1/quota 方便手工探活。
+QUOTA_PATH = (os.environ.get("PROVIDER_SCRIPT_QUOTA_PATH", "") or "/v1/quota").strip().rstrip("/") or "/v1/quota"
 DEFAULT_TIMEOUT = REQUEST_TIMEOUT or 300
 SLOTS = threading.BoundedSemaphore(MAX_CONCURRENCY) if MAX_CONCURRENCY > 0 else None
 LOG_LOCK = threading.Lock()
@@ -179,6 +182,124 @@ def chunk_text(value: str, size: int = 512) -> list[str]:
     if not chars:
         return [""]
     return ["".join(chars[index:index + size]) for index in range(0, len(chars), size)]
+
+
+def quota_number(value: Any) -> float | None:
+    """把上游额度数字规范成有限 float；布尔、空值和 NaN/Inf 都按未知处理。"""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    elif isinstance(value, str):
+        try:
+            number = float(value.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def quota_error_text(value: Any) -> str:
+    """只从结构化错误值提取单行短文本，不返回原始响应体或密钥。"""
+    if isinstance(value, str):
+        return " ".join(value.split())[:300]
+    if isinstance(value, dict):
+        for key in ("message", "error", "detail", "description"):
+            text = quota_error_text(value.get(key))
+            if text:
+                return text
+    return ""
+
+
+def quota_upstream_error(body: bytes, status: int) -> str:
+    """优先取上游 JSON 的结构化错误消息，解析失败只保留状态码。"""
+    fallback = f"upstream quota endpoint returned HTTP {status}"
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except Exception:
+        return fallback
+    if isinstance(payload, dict):
+        for key in ("error", "message", "messages", "detail"):
+            text = quota_error_text(payload.get(key))
+            if text:
+                return text
+    return fallback
+
+
+def normalize_quota_payload(payload: Any) -> dict[str, Any]:
+    """把公司月度上游的 /v1/quota 响应转成网关标准额度报表。
+
+    上游示例为 {"data":{"total":100.0,"usage":89.849036,"remaining":10.150964,
+    "currency":"USD"}}。缺失的数字保持缺省，不把它们伪装成 0；只补数学上唯一
+    可推导的剩余金额与百分比，便于网关 UI 与监控复用同一份标准结构。
+    """
+    if not isinstance(payload, dict):
+        return {"available": False, "error": "upstream quota response must be a JSON object"}
+    if payload.get("error") is not None:
+        message = quota_error_text(payload.get("error")) or "upstream quota endpoint returned an error"
+        return {"available": False, "error": message}
+    raw = payload.get("data")
+    if not isinstance(raw, dict):
+        raw = payload if any(key in payload for key in ("total", "limit", "usage", "used", "remaining", "balance")) else {}
+    if not raw:
+        return {"available": False, "error": "upstream quota response missing data object"}
+
+    def number(*keys: str) -> float | None:
+        for key in keys:
+            value = quota_number(raw.get(key))
+            if value is not None:
+                return value
+        return None
+
+    total = number("total", "limit")
+    used = number("usage", "used", "consumed")
+    remaining = number("remaining", "balance", "available")
+    used_percent = number("usedPercent", "used_percent", "utilization")
+    remaining_percent = number("remainingPercent", "remaining_percent")
+    # 某些兼容上游可能把百分比放在顶层，和 data 分开返回。
+    if used_percent is None and payload is not raw:
+        used_percent = quota_number(payload.get("usedPercent") if "usedPercent" in payload else payload.get("used_percent"))
+    if remaining_percent is None and payload is not raw:
+        remaining_percent = quota_number(payload.get("remainingPercent") if "remainingPercent" in payload else payload.get("remaining_percent"))
+    if total is not None:
+        if used is None and remaining is not None:
+            used = total - remaining
+        elif remaining is None and used is not None:
+            remaining = total - used
+        if total > 0:
+            if used_percent is None and used is not None:
+                used_percent = used / total * 100
+            if remaining_percent is None and remaining is not None:
+                remaining_percent = remaining / total * 100
+    if used_percent is None and remaining_percent is not None:
+        used_percent = 100 - remaining_percent
+    if remaining_percent is None and used_percent is not None:
+        remaining_percent = 100 - used_percent
+    if all(value is None for value in (total, used, remaining, used_percent, remaining_percent)):
+        return {"available": False, "error": "upstream quota response has no numeric quota fields"}
+
+    report: dict[str, Any] = {
+        "available": True,
+        "title": "公司月度 API 额度",
+    }
+    for source_key in ("title", "plan", "message", "currency", "currencyCode"):
+        value = raw.get(source_key)
+        if value is None and payload is not raw:
+            value = payload.get(source_key)
+        if isinstance(value, str) and value.strip():
+            key = "currency" if source_key == "currencyCode" else source_key
+            report[key] = " ".join(value.split())[:500 if key == "message" else 120]
+    for key, value in (
+        ("total", total),
+        ("used", used),
+        ("remaining", remaining),
+        ("usedPercent", used_percent),
+        ("remainingPercent", remaining_percent),
+    ):
+        if value is not None:
+            report[key] = value
+    return report
 
 
 def compact_response(response: dict[str, Any], status: str, include_output_text: bool = False) -> dict[str, Any]:
@@ -366,11 +487,15 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
     def do_GET(self) -> None:
-        """提供健康检查和模型目录。"""
-        if self.path.rstrip("/") == "/health":
+        """提供健康检查、模型目录、标准额度接口以及模型目录代理。"""
+        request_path = self.path.split("?", 1)[0].rstrip("/") or "/"
+        if request_path == "/health":
             self.send_json(200, {"ok": True, "provider": "company-monthly-api", "protocols": ["openai_responses", "claude"]})
             return
-        if self.path.rstrip("/") in ("/v1/models", "/models"):
+        if request_path in {QUOTA_PATH, "/quota", "/v1/quota"}:
+            self.handle_quota()
+            return
+        if request_path in ("/v1/models", "/models"):
             status, body, _ = upstream_request("GET", "models")
             if status < 200 or status >= 300:
                 self.send_json(status, {"error": {"message": body.decode("utf-8", "replace"), "type": "provider_connector_error"}})
@@ -384,6 +509,26 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return
         self.send_json(404, {"error": {"message": "not found", "type": "provider_connector_error"}})
+
+    def handle_quota(self) -> None:
+        """代理上游只读额度接口并返回网关标准格式；失败不泄漏响应体或密钥。"""
+        status, body, _ = upstream_request("GET", "quota")
+        if status < 200 or status >= 300:
+            self.send_json(status if 400 <= status < 600 else 502, {
+                "available": False,
+                "error": quota_upstream_error(body, status),
+            })
+            return
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except Exception:
+            self.send_json(502, {"available": False, "error": "upstream quota returned invalid JSON"})
+            return
+        report = normalize_quota_payload(payload)
+        if not report.get("available"):
+            self.send_json(502, report)
+            return
+        self.send_json(200, report)
 
     def write_raw(self, status: int, body: bytes, content_type: str = "") -> None:
         """原样写出上游 JSON/SSE 响应。"""

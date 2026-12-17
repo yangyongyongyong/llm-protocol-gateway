@@ -371,6 +371,7 @@ func providerRoutePermission(method, path string) *domain.Permission {
 		{"/credentials", domain.PermProvidersSecret},
 		{"/auth-preview", domain.PermProvidersSecret},
 		{"/chat-test", domain.PermProvidersTest},
+		{"/script/quota", domain.PermProvidersView},
 		{"/script/start", domain.PermProvidersTest},
 		{"/script/restart", domain.PermProvidersTest},
 		{"/script/stop", domain.PermProvidersTest},

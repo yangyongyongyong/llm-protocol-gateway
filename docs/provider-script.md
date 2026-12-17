@@ -93,6 +93,7 @@ GET  /__providers/{id}/script/logs
 | `PROVIDER_SCRIPT_PROVIDER_ID` | Provider ID |
 | `PROVIDER_SCRIPT_PROTOCOL` | `openai_chat` / `openai_responses` / `claude` / `gemini` |
 | `PROVIDER_SCRIPT_HEALTH_PATH` | 健康检查路径，默认 `/health` |
+| `PROVIDER_SCRIPT_QUOTA_PATH` | 可选额度接口路径；未声明 `quotaPath` 时为空 |
 | `PROVIDER_SCRIPT_MAX_CONCURRENCY` | 网关并发上限，`0` 表示未配置 |
 | `PROVIDER_SCRIPT_REQUEST_TIMEOUT_SEC` | 单次请求超时，`0` 表示未配置 |
 | `PROVIDER_SCRIPT_ENTRYPOINT` | 入口文件名，通常 `adapter.py` |
@@ -117,6 +118,7 @@ GATEWAY_PROVIDER_SCRIPT_PYTHON=/absolute/path/to/python3
 ```text
 GET  /health
 GET  /v1/models
+GET  <quotaPath>              可选；仅 ProviderScript.quotaPath 非空时
 POST /v1/chat/completions     Provider.Protocol=openai_chat
 POST /v1/responses            Provider.Protocol=openai_responses
 POST /v1/messages             Provider.Protocol=claude
@@ -147,6 +149,61 @@ Route 输出协议直通；Gemini 与 GPT/o 型号则先走各自原生 Gemini /
 不要在脚本里再实现 Responses/Chat/Claude→Gemini。工具历史不得删除 `thoughtSignature`、
 重写真实 `functionCall.id` 或展平成普通文本。需要签名/缓存后端粘滞时，读取
 `X-Gateway-Session-Id`，把同一会话固定到同一后端；后端不可用就返回真实错误。
+
+## 可选额度接口（quotaPath）
+
+ProviderScript 新增可选字段 `quotaPath`，用于声明连接器的只读额度查询入口：
+
+- 未配置 `quotaPath`：网关不探测、不调用，控制台不渲染额度面板；旧连接器保持完全兼容。
+- 配置 `quotaPath`：必须是以 `/` 开头的脚本内路径（可带查询串），不能包含协议、主机、
+  片段或空白；脚本应实现 `GET <quotaPath>`，且通过 `PROVIDER_SCRIPT_QUOTA_PATH` 也能读到
+  同一路径。网关只访问 `127.0.0.1`，不会把该路径拼到外部上游地址。
+- 额度接口只读，不消耗推理额度。脚本可以代理上游厂商接口并归一化；
+  网关只接受公开标准字段，不把厂商私有结构带进 Go 或前端。
+
+标准 `2xx` 响应示例：
+
+```json
+{
+  "available": true,
+  "title": "公司月度 API 额度",
+  "plan": "可选套餐名",
+  "currency": "USD",
+  "total": 100.0,
+  "used": 89.849036,
+  "remaining": 10.150964,
+  "usedPercent": 89.849036,
+  "remainingPercent": 10.150964,
+  "resetsAt": "2026-12-31T00:00:00Z",
+  "message": "可选说明",
+  "windows": [
+    {
+      "id": "monthly",
+      "label": "月度额度",
+      "currency": "USD",
+      "total": 100.0,
+      "used": 89.849036,
+      "remaining": 10.150964,
+      "usedPercent": 89.849036,
+      "remainingPercent": 10.150964,
+      "resetsAt": "2026-12-31T00:00:00Z"
+    }
+  ]
+}
+```
+
+- 数值字段都可选：缺省表示未知，`0` 表示真实零值；网关只在数学上唯一时由
+  `total` / `used` / `remaining` 推导缺省的金额或百分比，不编造 0。
+- `windows` 可表达多个额度窗口；单额度连接器只需返回顶层字段。UI 会自动选择
+  顶层或窗口布局，并显示货币、剩余/已用/总额与重置时间。
+- 暂时读不到额度时返回 `available: false` + `error`（可使用 `2xx` 或保留上游错误状态）；
+  网关会统一转为 `available: false` 报表，不把错误伪装成可用。不得在额度响应或日志
+  中写入 API Key、Authorization、上游原始错误体或隐私。
+- 网关 `GET /__providers/{id}/script/quota` 每次最多等待 15 秒、响应上限 256 KiB，
+  成功结果在内存缓存 3 分钟（`?refresh=1` 强制刷新）。未配置 `quotaPath` 的 Provider
+  调用该接口返回 `404`，不会发出任何上游请求。
+- 当前方案还支持监控中心读取该额度（`providerHasQuotaHandler`），因此自定义连接器
+  不需要改网关代码就能参与额度不足告警和 `quota` 调度模式。
 
 ## 并发、超时与取消
 
@@ -262,6 +319,7 @@ POST /__providers/{id}/script/restart
 POST /__providers/{id}/script/stop
 GET  /__providers/{id}/script/status
 GET  /__providers/{id}/script/logs
+GET  /__providers/{id}/script/quota
 POST /__providers/{id}/script/test
 POST /__providers/{id}/model-protocol
 ```
@@ -277,7 +335,7 @@ DELETE /__providers/{id}/purge
 ```
 
 `GET /__provider-script/abi` 同时返回 `version`、`abi`、`examplePrompt`、
-`requiredEnv` 和 `protocols`，外部 AI/自动化应以它为唯一契约来源。
+`requiredEnv`、`optionalEnv` 和 `protocols`，外部 AI/自动化应以它为唯一契约来源。
 
 创建自定义连接器：
 
@@ -292,6 +350,7 @@ DELETE /__providers/{id}/purge
     "language": "python",
     "entrypoint": "adapter.py",
     "source": "...adapter.py contents...",
+    "quotaPath": "/v1/quota",
     "maxConcurrentRequests": 4,
     "requestTimeoutSec": 120
   }
@@ -361,6 +420,7 @@ curl -sS -X POST http://127.0.0.1:18093/__providers/<id>/script/restart
 curl -sS -X POST http://127.0.0.1:18093/__providers/<id>/script/test
 curl -sS http://127.0.0.1:18093/__providers/<id>/script/status
 curl -sS http://127.0.0.1:18093/__providers/<id>/script/logs
+curl -sS http://127.0.0.1:18093/__providers/<id>/script/quota
 ```
 
 清空脚本并改回普通 Provider：
@@ -376,7 +436,9 @@ curl -sS -X PATCH http://127.0.0.1:18093/__providers/<id> \
 `connectors/company-monthly-api/` 同时提供 Responses / Claude 入口；Responses 针对公司月度 API `/v1/responses` 大流截断
 的上游适配示例。该上游原生 SSE 在长工具调用时可能不返回 `response.completed`；
 connector 改为向上游发送 `stream:false`，收到完整 JSON 后再在本地合成 Responses
-SSE，并保持终态事件紧凑。它只修改连接器，不修改网关通用流式处理。
+SSE，并保持终态事件紧凑。连接器还声明 `quotaPath: "/v1/quota"`，代理上游
+`GET /v1/quota` 并返回标准额度报表；网关按通用能力自动在 UI 显示，未声明
+`quotaPath` 的连接器不显示额度面板。
 
 导入 bundle：
 

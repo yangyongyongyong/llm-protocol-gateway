@@ -185,6 +185,7 @@ import {
     isPageVisible,
     OpenCodeGoUsagePanel,
     ProviderCard,
+    ProviderScriptQuotaPanel,
     WorkBuddyUsagePanel,
     ZhipuUsagePanel
 } from './components/panels';
@@ -9011,30 +9012,52 @@ function App() {
             })()}
           </div>
           <div className="claude-oauth-panel">
-          {editingProviderID && providerDraft.authType === 'api_key' && /(?:bigmodel\.cn|z\.ai)/i.test(providerDraft.baseUrl) && (
-            <div className="provider-account-block">
-              <div className="hint-text">{`智谱编程套餐额度${providerDraft.teamOrganizationId.trim() && providerDraft.teamProjectId.trim() ? '（团队版 · 需先保存组织/项目 ID）' : '（个人版）'}`}</div>
-              <ZhipuUsagePanel providerId={editingProviderID} accountKey={`provider:${editingProviderID}`} />
-            </div>
-          )}
-          {editingProviderID && providerDraft.authType === 'api_key' && /deepseek\.com/i.test(providerDraft.baseUrl) && (
-            <div className="claude-oauth-panel">
-              <div className="hint-text">DeepSeek 账户余额（来自官方 /user/balance 接口）</div>
-              <DeepSeekBalancePanel providerId={editingProviderID} accountKey={`provider:${editingProviderID}`} />
-            </div>
-          )}
-          {editingProviderID && providerDraft.authType === 'api_key' && isOpenCodeGoBaseURL(providerDraft.baseUrl) && (
-            <div className="claude-oauth-panel">
-              <div className="hint-text">OpenCode Go 套餐额度（5 小时 / 周 / 月）</div>
-              <OpenCodeGoUsagePanel providerId={editingProviderID} accountKey={`provider:${editingProviderID}`} />
-            </div>
-          )}
-          {editingProviderID && providerDraft.authType === 'api_key' && isCommandCodeBaseURL(providerDraft.baseUrl) && (
-            <div className="claude-oauth-panel">
-              <div className="hint-text">Command Code 套餐额度（5 小时 / 周 / 月）</div>
-              <CommandCodeUsagePanel providerId={editingProviderID} accountKey={`provider:${editingProviderID}`} />
-            </div>
-          )}
+          {editingProviderID && (() => {
+            const editingProvider = state.providers.find((item) => item.id === editingProviderID);
+            const scriptQuotaPath = editingProvider?.providerScript?.quotaPath?.trim();
+            // 自定义连接器已经声明额度接口时以它为准，避免上游地址恰好匹配到
+            // 内置厂商标识时同时出现两张额度卡；未声明时沿用原有厂商面板。
+            if (scriptQuotaPath) {
+              return (
+                <div className="provider-account-block">
+                  <div className="hint-text">自定义连接器额度</div>
+                  <ProviderScriptQuotaPanel
+                    providerId={editingProviderID}
+                    accountKey={`provider:${editingProviderID}`}
+                    quotaPath={scriptQuotaPath}
+                  />
+                </div>
+              );
+            }
+            return (
+              <>
+                {providerDraft.authType === 'api_key' && /(?:bigmodel\.cn|z\.ai)/i.test(providerDraft.baseUrl) && (
+                  <div className="provider-account-block">
+                    <div className="hint-text">{`智谱编程套餐额度${providerDraft.teamOrganizationId.trim() && providerDraft.teamProjectId.trim() ? '（团队版 · 需先保存组织/项目 ID）' : '（个人版）'}`}</div>
+                    <ZhipuUsagePanel providerId={editingProviderID} accountKey={`provider:${editingProviderID}`} />
+                  </div>
+                )}
+                {providerDraft.authType === 'api_key' && /deepseek\.com/i.test(providerDraft.baseUrl) && (
+                  <div className="claude-oauth-panel">
+                    <div className="hint-text">DeepSeek 账户余额（来自官方 /user/balance 接口）</div>
+                    <DeepSeekBalancePanel providerId={editingProviderID} accountKey={`provider:${editingProviderID}`} />
+                  </div>
+                )}
+                {providerDraft.authType === 'api_key' && isOpenCodeGoBaseURL(providerDraft.baseUrl) && (
+                  <div className="claude-oauth-panel">
+                    <div className="hint-text">OpenCode Go 套餐额度（5 小时 / 周 / 月）</div>
+                    <OpenCodeGoUsagePanel providerId={editingProviderID} accountKey={`provider:${editingProviderID}`} />
+                  </div>
+                )}
+                {providerDraft.authType === 'api_key' && isCommandCodeBaseURL(providerDraft.baseUrl) && (
+                  <div className="claude-oauth-panel">
+                    <div className="hint-text">Command Code 套餐额度（5 小时 / 周 / 月）</div>
+                    <CommandCodeUsagePanel providerId={editingProviderID} accountKey={`provider:${editingProviderID}`} />
+                  </div>
+                )}
+              </>
+            );
+          })()}
           {providerDraft.protocol === 'claude' && providerDraft.authType === 'claude_oauth' && (
             <div className="claude-oauth-panel">
               {!editingProviderID ? (
