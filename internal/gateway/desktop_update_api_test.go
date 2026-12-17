@@ -127,7 +127,7 @@ func TestDesktopUpdateAPIReadsAndStartsActions(t *testing.T) {
 	}
 }
 
-func TestDesktopUpdateAPIRejectsRemoteRequests(t *testing.T) {
+func TestDesktopUpdateAPIRejectsUnauthenticatedRemoteRequests(t *testing.T) {
 	server := NewServer(NewRouter(domain.GatewayState{}), monitor.NewStore())
 	server.desktopUpdater = &fakeDesktopUpdater{status: desktopupdate.Status{Available: true}}
 	req := httptest.NewRequest(http.MethodPost, "/__desktop/update/check", nil)
@@ -135,8 +135,59 @@ func TestDesktopUpdateAPIRejectsRemoteRequests(t *testing.T) {
 	req.Host = "gateway.example.com"
 	rec := httptest.NewRecorder()
 	server.handleDesktopUpdateCheck(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated remote check = %d %s, want 401", rec.Code, rec.Body.String())
+	}
+}
+
+// 网页端登录的内置管理员也必须能看到并操作「App 自动更新」模块；
+// 本机直连仍通过 isLocalAdminBypass 放行，不依赖会话上下文。
+func TestDesktopUpdateAPIAllowsAuthenticatedRemoteAdmin(t *testing.T) {
+	server := NewServer(NewRouter(domain.GatewayState{}), monitor.NewStore())
+	fake := &fakeDesktopUpdater{status: desktopupdate.Status{
+		Available: true,
+		State:     desktopupdate.StateUpToDate,
+		Current:   "1.0.0",
+		Settings:  desktopupdate.DefaultSettings(),
+	}}
+	server.desktopUpdater = fake
+	admin := sessionIdentity{UserID: "admin", Username: "admin", Role: domain.UserRoleAdmin}
+	authenticated := func(method, target, body string) *http.Request {
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		req.RemoteAddr = "203.0.113.9:443"
+		req.Host = "gateway.example.com"
+		return withPrincipal(req, admin, server.principalFor(admin))
+	}
+
+	rec := httptest.NewRecorder()
+	server.handleDesktopUpdate(rec, authenticated(http.MethodGet, "/__desktop/update", ""))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("authenticated remote GET = %d %s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	server.handleDesktopUpdateCheck(rec, authenticated(http.MethodPost, "/__desktop/update/check", ""))
+	if rec.Code != http.StatusAccepted || fake.check != 1 {
+		t.Fatalf("authenticated remote check = %d %s calls=%d", rec.Code, rec.Body.String(), fake.check)
+	}
+	rec = httptest.NewRecorder()
+	server.handleDesktopUpdateSettings(rec, authenticated(http.MethodPatch, "/__desktop/update/settings", `{"autoCheck":false}`))
+	if rec.Code != http.StatusOK || fake.settings.AutoCheck {
+		t.Fatalf("authenticated remote settings = %d %s settings=%+v", rec.Code, rec.Body.String(), fake.settings)
+	}
+}
+
+func TestDesktopUpdateAPIRejectsRemoteNonAdmin(t *testing.T) {
+	server := NewServer(NewRouter(domain.GatewayState{}), monitor.NewStore())
+	server.desktopUpdater = &fakeDesktopUpdater{status: desktopupdate.Status{Available: true}}
+	user := sessionIdentity{UserID: "u1", Username: "u1", Role: domain.UserRoleUser}
+	req := httptest.NewRequest(http.MethodGet, "/__desktop/update", nil)
+	req.RemoteAddr = "203.0.113.9:443"
+	req.Host = "gateway.example.com"
+	req = withPrincipal(req, user, server.principalFor(user))
+	rec := httptest.NewRecorder()
+	server.handleDesktopUpdate(rec, req)
 	if rec.Code != http.StatusForbidden {
-		t.Fatalf("remote check = %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("remote non-admin GET = %d %s, want 403", rec.Code, rec.Body.String())
 	}
 }
 

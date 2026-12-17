@@ -11,8 +11,8 @@ import (
 )
 
 // desktopUpdater is intentionally a small interface: the desktop shell owns
-// the updater, while the gateway only exposes its state to the locally opened
-// console. Headless servers leave it nil.
+// the updater, while the gateway exposes its state to the local console and
+// authenticated administrators. Headless servers leave it nil.
 type desktopUpdater interface {
 	Status() desktopupdate.Status
 	CheckNow() bool
@@ -50,15 +50,14 @@ func (s *Server) desktopUpdateStatus() desktopupdate.Status {
 }
 
 func (s *Server) handleDesktopUpdate(w http.ResponseWriter, r *http.Request) {
-	if !isLocalAdminBypass(r) {
-		writeOpenAIError(w, http.StatusForbidden, "自动更新只能在本机 App 中管理")
+	if !s.requireDesktopUpdateAccess(w, r) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.desktopUpdateStatus())
 }
 
 func (s *Server) handleDesktopUpdateCheck(w http.ResponseWriter, r *http.Request) {
-	if !s.requireLocalDesktopUpdate(w, r) {
+	if !s.requireDesktopUpdate(w, r) {
 		return
 	}
 	if !s.desktopUpdater.CheckNow() {
@@ -69,7 +68,7 @@ func (s *Server) handleDesktopUpdateCheck(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleDesktopUpdateDownload(w http.ResponseWriter, r *http.Request) {
-	if !s.requireLocalDesktopUpdate(w, r) {
+	if !s.requireDesktopUpdate(w, r) {
 		return
 	}
 	if !s.desktopUpdater.DownloadNow() {
@@ -80,7 +79,7 @@ func (s *Server) handleDesktopUpdateDownload(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handleDesktopUpdateInstall(w http.ResponseWriter, r *http.Request) {
-	if !s.requireLocalDesktopUpdate(w, r) {
+	if !s.requireDesktopUpdate(w, r) {
 		return
 	}
 	if !s.desktopUpdater.InstallNow() {
@@ -94,7 +93,7 @@ func (s *Server) handleDesktopUpdateInstall(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleDesktopUpdateRollback(w http.ResponseWriter, r *http.Request) {
-	if !s.requireLocalDesktopUpdate(w, r) {
+	if !s.requireDesktopUpdate(w, r) {
 		return
 	}
 	if !s.desktopUpdater.RollbackNow() {
@@ -111,7 +110,7 @@ func (s *Server) handleDesktopUpdateRollback(w http.ResponseWriter, r *http.Requ
 // browser. It deliberately accepts no URL from the caller: the URL comes from
 // the updater's own status and must belong to this repository's GitHub Releases.
 func (s *Server) handleDesktopUpdateOpenRelease(w http.ResponseWriter, r *http.Request) {
-	if !s.requireLocalDesktopUpdate(w, r) {
+	if !s.requireDesktopUpdate(w, r) {
 		return
 	}
 	raw := strings.TrimSpace(s.desktopUpdater.Status().ReleaseURL)
@@ -137,7 +136,7 @@ func (s *Server) handleDesktopUpdateOpenRelease(w http.ResponseWriter, r *http.R
 }
 
 func (s *Server) handleDesktopUpdateSettings(w http.ResponseWriter, r *http.Request) {
-	if !s.requireLocalDesktopUpdate(w, r) {
+	if !s.requireDesktopUpdate(w, r) {
 		return
 	}
 	current := s.desktopUpdater.Status().Settings
@@ -189,9 +188,26 @@ func (s *Server) handleDesktopUpdateSettings(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, status)
 }
 
-func (s *Server) requireLocalDesktopUpdate(w http.ResponseWriter, r *http.Request) bool {
-	if !isLocalAdminBypass(r) {
-		writeOpenAIError(w, http.StatusForbidden, "自动更新只能在本机 App 中操作")
+// requireDesktopUpdateAccess 允许本机管理员直连，也允许通过公网管理页
+// 登录的内置管理员操作同一台桌面 App。非管理员和未登录的公网请求仍然拒绝；
+// 安装包本身还会经过 GitHub Release 清单签名与 SHA256 校验。
+func (s *Server) requireDesktopUpdateAccess(w http.ResponseWriter, r *http.Request) bool {
+	if isLocalAdminBypass(r) {
+		return true
+	}
+	if _, ok := identityFromRequest(r); !ok {
+		writeOpenAIError(w, http.StatusUnauthorized, "authentication required")
+		return false
+	}
+	if !s.requestPrincipal(r).IsAdmin {
+		writeOpenAIError(w, http.StatusForbidden, "admin permission required")
+		return false
+	}
+	return true
+}
+
+func (s *Server) requireDesktopUpdate(w http.ResponseWriter, r *http.Request) bool {
+	if !s.requireDesktopUpdateAccess(w, r) {
 		return false
 	}
 	if s.desktopUpdater == nil {

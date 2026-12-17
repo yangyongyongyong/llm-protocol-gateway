@@ -329,7 +329,9 @@ html[data-theme="dark"] *:hover::-webkit-scrollbar-thumb { background: rgba(152,
    侧栏不会再随页面滚走。left 用百分比而不是 100vw 计算，避免 Windows
    纵向滚动条占宽时和 .shell 的左边缘错开。 */
 @media (min-width: 901px) {
-  .shell { --sidebar-w: 224px; padding: 0 16px; }
+  /* PWA 安装入口出现时品牌行有三个操作按钮；224px 会把标题和版本号挤成省略号。
+     240px 让“协议网关 + vX.Y.Z”完整显示。 */
+  .shell { --sidebar-w: 240px; padding: 0 16px; }
   .shell.sidebar-collapsed { --sidebar-w: 76px; }
   .sidebar {
     position: fixed;
@@ -444,7 +446,7 @@ html[data-theme="dark"] *:hover::-webkit-scrollbar-thumb { background: rgba(152,
 }
 .brand-github:hover { background: var(--sidebar-hover); color: var(--sidebar-text); text-decoration: none; }
 .brand-actions {
-  display: flex; align-items: center; gap: 2px; flex-shrink: 0;
+  display: flex; align-items: center; gap: 0; flex-shrink: 0;
 }
 
 /* 状态胶囊 / 通用 badge */
