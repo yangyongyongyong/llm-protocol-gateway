@@ -1760,6 +1760,12 @@ test('providerAuthHeaderForProtocols：单协议走原生头，多协议走 Auth
   assert.equal(lib.providerAuthHeaderForProtocols(['openai_chat', 'openai_responses', 'claude']), 'Authorization');
 });
 
+test('providerAuthTypeParam：编辑 peer 记录时保留 peer，未知值仍回落 api_key', () => {
+  assert.equal(lib.providerAuthTypeParam('peer'), 'peer');
+  assert.equal(lib.providerAuthTypeParam('api_key'), 'api_key');
+  assert.equal(lib.providerAuthTypeParam('not-a-real-auth-type'), 'api_key');
+});
+
 test('providerPresetProtocolEndpoints：Command Code 预设自动带出三条官方端点且不伪造 Gemini', () => {
   const endpoints = lib.providerPresetProtocolEndpoints({
     protocol: 'openai_chat',

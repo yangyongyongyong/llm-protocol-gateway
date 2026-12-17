@@ -81,6 +81,76 @@ func TestModelProtocolFallbackLearnsStableInterface(t *testing.T) {
 	}
 }
 
+// TestModelProtocolHealthRemembersOrdinaryModelFallback 验证普通模型（非
+// Gemini/GPT）同样会记住直通失败：第一次 Responses 因 tools 参数契约返 400，
+// 回退 Chat 成功后，第二次请求不再先撞 Responses。
+func TestModelProtocolHealthRemembersOrdinaryModelFallback(t *testing.T) {
+	t.Parallel()
+	var responsesHits, chatHits int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/responses"):
+			atomic.AddInt32(&responsesHits, 1)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"The provider rejected this request (type: invalid_request_error, param: tools).","type":"invalid_request_error"}}`))
+		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			atomic.AddInt32(&chatHits, 1)
+			_, _ = w.Write([]byte(`{"id":"chatcmpl-ok","object":"chat.completion","created":1,"model":"deepseek/deepseek-v4.1-flash","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"message":"unexpected path"}}`))
+		}
+	}))
+	defer upstream.Close()
+
+	const model = "deepseek/deepseek-v4.1-flash"
+	provider := domain.Provider{
+		ID: "command-code-test", Name: "command-code-test",
+		Protocol:        domain.ProtocolOpenAIChat,
+		ProtocolSupport: []string{"openai_chat", "openai_responses", "claude"},
+		BaseURL:         upstream.URL, AuthType: domain.AuthTypeAPIKey, APIKeySource: "literal:test",
+		Models:       []domain.Model{{ID: model, ProviderID: "command-code-test", Protocol: domain.ProtocolOpenAIChat}},
+		DefaultModel: model,
+	}
+	route := domain.Route{ID: "route-ordinary", Name: "route-ordinary", ProviderID: provider.ID, OutputProtocol: domain.ProtocolOpenAIResponses, Enabled: true}
+	server := NewServer(NewRouter(domain.GatewayState{Providers: []domain.Provider{provider}, Routes: []domain.Route{route}}), monitor.NewStore())
+	key := domain.APIKey{ID: "key-ordinary", RouteID: route.ID}
+	body := map[string]any{"model": model, "input": "hi", "stream": false}
+
+	run := func() (int, []byte, domain.RouteDecision, error) {
+		request := httptest.NewRequest(http.MethodPost, "/openai/v1/responses", nil)
+		recorder := httptest.NewRecorder()
+		status, _, responseBody, decision, _, err := server.executeProtocolFlowWithFailover(
+			recorder, request, route, domain.RouteDecision{RouteID: route.ID, ProviderID: provider.ID},
+			model, cloneRequestMap(body), domain.ProtocolOpenAIResponses, true, key, true,
+		)
+		return status, responseBody, decision, err
+	}
+
+	status, responseBody, decision, err := run()
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("first request status=%d err=%v body=%s", status, err, responseBody)
+	}
+	if decision.InputProtocol != domain.ProtocolOpenAIChat || decision.Action != "convert" {
+		t.Fatalf("first decision = %#v, want Responses -> Chat conversion fallback", decision)
+	}
+	if atomic.LoadInt32(&responsesHits) != 1 || atomic.LoadInt32(&chatHits) != 1 {
+		t.Fatalf("first hits responses=%d chat=%d, want one failure then Chat success", responsesHits, chatHits)
+	}
+
+	status, responseBody, decision, err = run()
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("second request status=%d err=%v body=%s", status, err, responseBody)
+	}
+	if decision.InputProtocol != domain.ProtocolOpenAIChat || decision.Action != "convert" {
+		t.Fatalf("second decision = %#v, want learned Chat conversion", decision)
+	}
+	if atomic.LoadInt32(&responsesHits) != 1 || atomic.LoadInt32(&chatHits) != 2 {
+		t.Fatalf("second hits responses=%d chat=%d, want no Responses retry after learned failure", responsesHits, chatHits)
+	}
+}
+
 // TestModelProtocolAuthFailureDoesNotSwitchProtocol 验证 401 不会被误判为
 // 协议问题，也不会把请求从 Gemini 端点改发到 Responses 端点。
 func TestModelProtocolAuthFailureDoesNotSwitchProtocol(t *testing.T) {

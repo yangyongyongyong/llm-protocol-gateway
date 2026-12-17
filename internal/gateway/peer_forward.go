@@ -113,9 +113,7 @@ func (s *Server) handlePeerProviders(w http.ResponseWriter, r *http.Request) {
 		view := peerProviderView{ID: provider.ID, Name: provider.Name, Protocol: string(provider.Protocol), Models: []string{}, ManagementURL: &managementURL}
 		total := todayTokens[provider.ID]
 		view.Card = s.peerProviderCardFor(provider, &total)
-		if len(provider.ProtocolSupport) > 0 {
-			view.ProtocolSupport = append([]string(nil), provider.ProtocolSupport...)
-		}
+		view.ProtocolSupport = supportedPeerProtocols(provider.ProtocolSupport, provider.Protocol)
 		for _, model := range state.Models {
 			if model.ProviderID == provider.ID && strings.TrimSpace(model.ID) != "" {
 				view.Models = append(view.Models, model.ID)
@@ -230,6 +228,10 @@ func applyPeerRequestOverrides(r *http.Request, payload []byte, protocol domain.
 
 // forwardPeerRequest 在授权集内挑一个 provider（或套用上游对下游的覆盖参数）并把请求打过去。
 func (s *Server) forwardPeerRequest(w http.ResponseWriter, r *http.Request, account peerAccount, requestedProviderID string, protocol domain.Protocol, model string, payload []byte) {
+	if protocol != "" && !peerWireProtocolSupported(protocol) {
+		writeOpenAIError(w, http.StatusBadRequest, fmt.Sprintf("unsupported peer protocol %q; supported: openai_chat / openai_responses / claude", protocol))
+		return
+	}
 	p := s.principalForUserID(account.User.ID)
 	allowed := s.allowedProviderIDsForPrincipal(p)
 	if len(allowed) == 0 {

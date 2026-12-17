@@ -107,6 +107,39 @@ func peerProtocolChoices() []domain.Protocol {
 	return []domain.Protocol{domain.ProtocolOpenAIChat, domain.ProtocolOpenAIResponses, domain.ProtocolClaude}
 }
 
+// peerWireProtocolSupported 报告父子网关的对端门是否能承载该协议。
+// 当前对端门只实现 OpenAI Chat / OpenAI Responses / Claude 三种线协议；
+// Gemini 只能由本机直连 Provider 使用，不能因为上游 Provider 的
+// ProtocolSupport 里带 gemini 就透传给对端门。
+func peerWireProtocolSupported(protocol domain.Protocol) bool {
+	for _, choice := range peerProtocolChoices() {
+		if protocol == choice {
+			return true
+		}
+	}
+	return false
+}
+
+// supportedPeerProtocols 只保留对端门真正能承载的协议，去空去重；声明协议
+// 若在支持集合里会被放到第一位，方便下游继续把它作为成员 Provider 的默认协议。
+func supportedPeerProtocols(raw []string, declared domain.Protocol) []string {
+	seen := make(map[string]bool, len(raw)+1)
+	out := make([]string, 0, len(raw)+1)
+	add := func(value string) {
+		protocol := domain.Protocol(strings.TrimSpace(value))
+		if protocol == "" || seen[string(protocol)] || !peerWireProtocolSupported(protocol) {
+			return
+		}
+		seen[string(protocol)] = true
+		out = append(out, string(protocol))
+	}
+	add(string(declared))
+	for _, value := range raw {
+		add(value)
+	}
+	return out
+}
+
 // normalizePeerProtocol 校验并归一化协议。
 //
 // 空值取 OpenAI Chat：它是绝大多数上游和客户端说的那种，作为默认不会让人
@@ -511,10 +544,23 @@ func peerProviderPlans(name string, protocol domain.Protocol, granted []peerProv
 		}
 		seen[id] = true
 		memberProtocol := protocol
-		if declared := strings.TrimSpace(view.Protocol); declared != "" {
-			memberProtocol = domain.Protocol(declared)
+		declared := domain.Protocol(strings.TrimSpace(view.Protocol))
+		if declared != "" && peerWireProtocolSupported(declared) {
+			memberProtocol = declared
+		} else {
+			// 上游 Provider 的主协议可能是 Gemini，但同时支持 Responses/Chat/Claude。
+			// 对端门不能传 Gemini 时，选用上游声明的第一条可用线协议，而不是把
+			// 一个必然 404 的 Gemini 成员行落下来。
+			for _, candidate := range view.ProtocolSupport {
+				if p := domain.Protocol(strings.TrimSpace(candidate)); peerWireProtocolSupported(p) {
+					memberProtocol = p
+					break
+				}
+			}
 		}
-		models := peerModelsForProtocol(memberProtocol, []peerProviderView{view})
+		modelView := view
+		modelView.Protocol = string(memberProtocol)
+		models := peerModelsForProtocol(memberProtocol, []peerProviderView{modelView})
 		label := strings.TrimSpace(view.Name)
 		if label == "" {
 			label = id
@@ -542,24 +588,10 @@ func peerProviderPlans(name string, protocol domain.Protocol, granted []peerProv
 	}}
 }
 
-// peerProtocolSupport 归一化上游的多协议清单：去空、去重，并保证声明协议
-// 一定在清单里（老版本上游不带这个字段时，至少还能按声明协议直通）。
+// peerProtocolSupport 归一化上游的多协议清单：去空、去重，并只保留对端门
+// 真正能承载的三种线协议（老版本上游不带该字段时用 declared 兜底）。
 func peerProtocolSupport(raw []string, declared domain.Protocol) []string {
-	seen := make(map[string]bool, len(raw)+1)
-	out := make([]string, 0, len(raw)+1)
-	add := func(value string) {
-		value = strings.TrimSpace(value)
-		if value == "" || seen[value] {
-			return
-		}
-		seen[value] = true
-		out = append(out, value)
-	}
-	add(string(declared))
-	for _, value := range raw {
-		add(value)
-	}
-	return out
+	return supportedPeerProtocols(raw, declared)
 }
 
 // peerMemberProviderName 是一条成员 provider 在子网关里的名字。

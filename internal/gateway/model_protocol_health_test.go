@@ -76,6 +76,80 @@ func TestProtocolPlanUsesLearnedPreference(t *testing.T) {
 	}
 }
 
+// TestProtocolPlanCoversOrdinaryModels 验证非 Gemini/GPT 模型也使用同一份
+// 协议健康记忆：客户端协议先直通，返回 tools 契约 400 后学习 Chat，下一轮
+// 不再先撞 Responses。
+func TestProtocolPlanCoversOrdinaryModels(t *testing.T) {
+	t.Parallel()
+	provider := domain.Provider{
+		ID:              "command",
+		Name:            "command",
+		AuthType:        domain.AuthTypeAPIKey,
+		Protocol:        domain.ProtocolOpenAIChat,
+		ProtocolSupport: []string{"openai_chat", "openai_responses", "claude"},
+		BaseURL:         "https://relay.example/v1",
+		APIKeySource:    "test",
+	}
+	registry := newModelProtocolRegistry()
+	capability := modelProtocolCapabilityForRequest(map[string]any{
+		"stream": true,
+		"tools":  []any{map[string]any{"type": "function"}},
+	})
+	const model = "deepseek/deepseek-v4.1-flash"
+
+	plan, cooling := registry.protocolPlanForAttempt(provider, model, domain.ProtocolOpenAIResponses, capability, "")
+	if cooling || len(plan) != 2 {
+		t.Fatalf("ordinary plan = %#v cooling=%v, want two candidates", plan, cooling)
+	}
+	if plan[0].protocol != domain.ProtocolOpenAIResponses || plan[0].source != "client" {
+		t.Fatalf("ordinary primary = %#v, want client Responses direct attempt", plan[0])
+	}
+	if plan[1].protocol != domain.ProtocolOpenAIChat || plan[1].source != "provider_default" {
+		t.Fatalf("ordinary fallback = %#v, want provider default Chat", plan[1])
+	}
+
+	registry.recordProtocolFailure(provider, model, domain.ProtocolOpenAIResponses, domain.ProtocolOpenAIResponses, capability, protocolFailureSchema)
+	plan, cooling = registry.protocolPlanForAttempt(provider, model, domain.ProtocolOpenAIResponses, capability, "")
+	if cooling || len(plan) == 0 || plan[0].protocol != domain.ProtocolOpenAIChat {
+		t.Fatalf("plan after Responses failure = %#v cooling=%v, want Chat first", plan, cooling)
+	}
+	for _, candidate := range plan {
+		if candidate.protocol == domain.ProtocolOpenAIResponses {
+			t.Fatalf("cooling Responses was selected again: %#v", plan)
+		}
+	}
+
+	registry.recordProtocolSuccess(provider, model, domain.ProtocolOpenAIResponses, domain.ProtocolOpenAIChat, capability, "")
+	plan, cooling = registry.protocolPlanForAttempt(provider, model, domain.ProtocolOpenAIResponses, capability, "")
+	if cooling || len(plan) == 0 || plan[0].protocol != domain.ProtocolOpenAIChat || plan[0].source != "preference" {
+		t.Fatalf("plan after learned Chat success = %#v cooling=%v, want Chat preference", plan, cooling)
+	}
+}
+
+// TestProtocolPlanHonorsRequiredModelProtocol 验证 Command Code Claude 这类
+// 由 Provider 规则强制限定协议的模型，不会被通用“客户端协议优先”改走 Responses。
+func TestProtocolPlanHonorsRequiredModelProtocol(t *testing.T) {
+	t.Parallel()
+	provider := domain.Provider{
+		ID:              "command",
+		Name:            "command",
+		AuthType:        domain.AuthTypeAPIKey,
+		Protocol:        domain.ProtocolOpenAIChat,
+		ProtocolSupport: []string{"openai_chat", "openai_responses", "claude"},
+		BaseURL:         "https://api.commandcode.ai/provider/v1",
+		APIKeySource:    "test",
+	}
+	registry := newModelProtocolRegistry()
+	capability := modelProtocolCapabilityForRequest(map[string]any{"stream": true})
+	plan, cooling := registry.protocolPlanForAttempt(provider, "claude-sonnet-5-5", domain.ProtocolOpenAIResponses, capability, "")
+	if cooling || len(plan) != 1 {
+		t.Fatalf("required-protocol plan = %#v cooling=%v, want one hard candidate", plan, cooling)
+	}
+	if plan[0].protocol != domain.ProtocolClaude || plan[0].source != "model_required" {
+		t.Fatalf("required-protocol candidate = %#v, want Claude model_required", plan[0])
+	}
+}
+
 // TestProtocolPlanSkipsCoolingProtocol 验证协议失败后的短期冷却会跳过该协议，
 // 并在冷却到期后重新允许它作为自然探针。
 func TestProtocolPlanSkipsCoolingProtocol(t *testing.T) {
@@ -144,6 +218,9 @@ func TestProtocolFailureClassification(t *testing.T) {
 		{"model not on endpoint", http.StatusBadRequest, `{"error":"model gpt-x is not supported on this endpoint"}`, nil, protocolFailureModel},
 		{"protocol route hint", http.StatusBadRequest, `{"error":"must use the native generateContent endpoint"}`, nil, protocolFailureModel},
 		{"schema mismatch", http.StatusUnprocessableEntity, `{"error":"functionDeclarations schema is invalid"}`, nil, protocolFailureSchema},
+		{"tools param mismatch", http.StatusBadRequest, `{"error":{"message":"The provider rejected this request (type: invalid_request_error, param: tools).","type":"invalid_request_error"}}`, nil, protocolFailureSchema},
+		{"compact tools param mismatch", http.StatusBadRequest, `{"error":{"message":"invalid parameter","param":"tools"}}`, nil, protocolFailureSchema},
+		{"text.format param mismatch", http.StatusBadRequest, `{"error":{"message":"unsupported value","param": "text.format"}}`, nil, protocolFailureSchema},
 		{"auth", http.StatusUnauthorized, `{"error":"bad key"}`, nil, protocolFailureAuth},
 		{"rate limit", http.StatusTooManyRequests, `{"error":"rate limit"}`, nil, protocolFailureRateLimit},
 		{"transient", http.StatusBadGateway, `bad gateway`, nil, protocolFailureTransient},
@@ -155,6 +232,19 @@ func TestProtocolFailureClassification(t *testing.T) {
 		if got := classifyProtocolAttemptResult(tc.status, []byte(tc.body), tc.err); got != tc.want {
 			t.Fatalf("%s: class = %q, want %q", tc.name, got, tc.want)
 		}
+	}
+}
+
+// TestProtocolConfigRevisionTracksAuthType 验证 authType 修复后旧协议冷却
+// 自动失效，不会继续把已经恢复成 peer 的 Provider 当成坏记录跳过。
+func TestProtocolConfigRevisionTracksAuthType(t *testing.T) {
+	t.Parallel()
+	provider := modelProtocolHealthTestProvider()
+	before := providerProtocolConfigRevision(provider)
+	provider.AuthType = domain.AuthTypePeer
+	after := providerProtocolConfigRevision(provider)
+	if before == after {
+		t.Fatalf("config revision did not change with authType: %q", before)
 	}
 }
 

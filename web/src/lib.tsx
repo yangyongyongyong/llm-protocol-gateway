@@ -2400,8 +2400,9 @@ export function isSubscriptionConnectKind(kind: ProviderConnectKind): kind is Su
 }
 
 // PROVIDER_AUTH_TYPES 是表单可以提交给后端的全部连接方式：白名单之外一律退回
-// api_key，避免前端多出一个 authType 时把它原样写进 Provider。
-export const PROVIDER_AUTH_TYPES = ['api_key', 'claude_oauth', 'cursor_oauth', 'chatgpt_oauth', 'qoder_pat', 'qoder_cn', 'workbuddy', 'workbuddy_ai', 'zcode', 'zcode_bigmodel', 'trae_cn', 'trae_global', 'opencode_zen_free', 'self_register'] as const;
+// api_key，避免前端多出一个 authType 时把它原样写进 Provider。peer 不会出现在
+// 新建入口里，但编辑既有对端 Provider 时必须原样回传，不能降级成 api_key。
+export const PROVIDER_AUTH_TYPES = ['api_key', 'claude_oauth', 'cursor_oauth', 'chatgpt_oauth', 'qoder_pat', 'qoder_cn', 'workbuddy', 'workbuddy_ai', 'zcode', 'zcode_bigmodel', 'trae_cn', 'trae_global', 'opencode_zen_free', 'self_register', 'peer'] as const;
 
 export function providerAuthTypeParam(value: string): string {
   return (PROVIDER_AUTH_TYPES as readonly string[]).includes(value) ? value : 'api_key';

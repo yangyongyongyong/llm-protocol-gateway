@@ -738,6 +738,9 @@ func (r *Router) updateProviderWithScript(providerID string, patch domain.Provid
 		if r.state.Providers[index].ID != providerID {
 			continue
 		}
+		if r.state.Providers[index].AuthType == domain.AuthTypePeer && strings.TrimSpace(patch.AuthType) != "" && strings.TrimSpace(patch.AuthType) != domain.AuthTypePeer {
+			return domain.Provider{}, fmt.Errorf("peer provider %q cannot change authType to %q; reconnect it from the peer upstream page instead", providerID, strings.TrimSpace(patch.AuthType))
+		}
 		updated := r.state.Providers[index]
 		if strings.TrimSpace(patch.Name) != "" {
 			updated.Name = strings.TrimSpace(patch.Name)

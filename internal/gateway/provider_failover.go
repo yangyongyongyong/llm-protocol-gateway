@@ -1801,6 +1801,19 @@ func (s *Server) executeProtocolFlowWithFailover(
 		}
 		attemptDecision = routeDecisionForModel(attemptDecision, attemptProvider, clientProtocol, attemptModel)
 		lastDecision = attemptDecision
+		if nextRetry, blocked := s.modelUnavailableForRequest(providerID, attemptModel, time.Now()); blocked {
+			lastStatus = http.StatusTooManyRequests
+			lastErr = &modelUnavailableError{providerID: providerID, model: attemptModel, retryAt: nextRetry}
+			state, _ := s.modelUnavailableSnapshot(providerID, attemptModel)
+			s.logs.AddApp("info", "model unavailable, next account tried", fmt.Sprintf(
+				"key=%s provider=%s model=%s scope=model reason=%s next_probe=%s",
+				matchedKey.ID, providerID, attemptModel, state.reason, nextRetry.Format(time.RFC3339)))
+			noteScheduleAttempt(r.Context(), monitor.RequestAttempt{
+				ProviderID: providerID, Model: attemptModel, Status: http.StatusTooManyRequests,
+				Reason: attemptReasonModelUnavailable, Skipped: true,
+			})
+			continue
+		}
 		protocolPlan, protocolCooling := s.modelProtocols.protocolPlanForAttempt(
 			attemptProvider, attemptModel, clientProtocol, protocolCapability, protocolSessionID,
 		)
@@ -1818,19 +1831,6 @@ func (s *Server) executeProtocolFlowWithFailover(
 		if len(protocolPlan) > 0 {
 			attemptDecision = decisionForUpstreamProtocol(attemptDecision, clientProtocol, protocolPlan[0].protocol)
 			lastDecision = attemptDecision
-		}
-		if nextRetry, blocked := s.modelUnavailableForRequest(providerID, attemptModel, time.Now()); blocked {
-			lastStatus = http.StatusTooManyRequests
-			lastErr = &modelUnavailableError{providerID: providerID, model: attemptModel, retryAt: nextRetry}
-			state, _ := s.modelUnavailableSnapshot(providerID, attemptModel)
-			s.logs.AddApp("info", "model unavailable, next account tried", fmt.Sprintf(
-				"key=%s provider=%s model=%s scope=model reason=%s next_probe=%s",
-				matchedKey.ID, providerID, attemptModel, state.reason, nextRetry.Format(time.RFC3339)))
-			noteScheduleAttempt(r.Context(), monitor.RequestAttempt{
-				ProviderID: providerID, Model: attemptModel, Status: http.StatusTooManyRequests,
-				Reason: attemptReasonModelUnavailable, Skipped: true,
-			})
-			continue
 		}
 		attemptReq := cloneRequestMap(req)
 		attemptReq["model"] = attemptModel
@@ -1858,6 +1858,13 @@ func (s *Server) executeProtocolFlowWithFailover(
 					// below. Clear the exact model here; do not touch any other
 					// model's ledger entry.
 					s.applyProviderFailoverOutcomeForModelCtx(r.Context(), providerID, attemptModel, status, body, nativeWriter.UpstreamHeader("Retry-After"), nil)
+					if providerUsesModelProtocolHealth(attemptProvider) {
+						changed := s.modelProtocols.recordProtocolSuccess(attemptProvider, attemptModel, clientProtocol, nativeProtocol, protocolCapability, protocolSessionID)
+						if changed {
+							s.logs.AddApp("info", "model protocol stabilized", fmt.Sprintf(
+								"key=%s provider=%s model=%s protocol=%s capability=%s", matchedKey.ID, providerID, attemptModel, nativeProtocol, protocolCapability))
+						}
+					}
 					if !nativeWriter.passthrough {
 						nativeWriter.FlushError()
 					}
@@ -1887,6 +1894,14 @@ func (s *Server) executeProtocolFlowWithFailover(
 					}
 					noteScheduleAttempt(r.Context(), monitor.RequestAttempt{ProviderID: providerID, Model: attemptModel, Status: status, Ms: elapsed, Reason: attemptReasonClientGone, Error: truncateReason(nativeErr.Error())})
 					return status, usage, body, nativeDecision, attemptModel, nativeErr
+				}
+				if providerUsesModelProtocolHealth(attemptProvider) {
+					if failureClass := classifyProtocolAttemptResult(status, body, nativeErr); protocolFailureSwitchable(failureClass) {
+						nextRetry, streak := s.modelProtocols.recordProtocolFailure(attemptProvider, attemptModel, clientProtocol, nativeProtocol, protocolCapability, failureClass)
+						s.logs.AddApp("warn", "model protocol marked unhealthy", fmt.Sprintf(
+							"key=%s provider=%s model=%s protocol=%s class=%s streak=%d next_probe=%s",
+							matchedKey.ID, providerID, attemptModel, nativeProtocol, failureClass, streak, nextRetry.Format(time.RFC3339)))
+					}
 				}
 				if nativeWriter.deferring() {
 					nativeWriter.Discard()
@@ -1939,12 +1954,12 @@ func (s *Server) executeProtocolFlowWithFailover(
 		canDefer := i < len(attempts)-1 || autoCompactAvailable || hasProtocolFallback
 		writer := newFailoverResponseWriter(w, canDefer)
 		activeProtocol := domain.Protocol("")
+		executeR := r
 		if len(protocolPlan) > 0 {
 			activeProtocol = protocolPlan[0].protocol
-		}
-		executeR := r
-		if activeProtocol != "" {
 			executeR = r.WithContext(withForcedUpstreamProtocol(r.Context(), activeProtocol))
+		} else {
+			activeProtocol = attemptDecision.InputProtocol
 		}
 		timer := startAttempt()
 		status, usage, body, execErr := s.executeProtocolFlow(writer, executeR, route, attemptDecision, attemptModel, attemptReq, clientProtocol, skipIncomingAuth)
@@ -1952,8 +1967,9 @@ func (s *Server) executeProtocolFlowWithFailover(
 		firstProtocol := activeProtocol
 		firstStatus := status
 		firstElapsed := elapsed
+		firstErrorText := firstNonEmpty(errText(execErr), string(body))
 		protocolFallbackUsed := false
-		if len(protocolPlan) > 0 && (execErr != nil || status >= http.StatusBadRequest) {
+		if len(protocolPlan) > 0 && providerUsesModelProtocolHealth(attemptProvider) && (execErr != nil || status >= http.StatusBadRequest) {
 			failureClass := classifyProtocolAttemptResult(status, body, execErr)
 			if protocolFailureSwitchable(failureClass) {
 				nextRetry, streak := s.modelProtocols.recordProtocolFailure(attemptProvider, attemptModel, clientProtocol, activeProtocol, protocolCapability, failureClass)
@@ -1995,13 +2011,28 @@ func (s *Server) executeProtocolFlowWithFailover(
 					}
 					s.logs.AddApp("info", "model protocol fallback", fmt.Sprintf(
 						"key=%s provider=%s model=%s from=%s to=%s class=%s", matchedKey.ID, providerID, attemptModel, firstProtocol, nextProtocol, failureClass))
+					if len(protocolPlan) > 0 && protocolPlan[0].source == "client" && nextProtocol != firstProtocol {
+						// 保持旧直通分支的日志与调度原因：客户端协议直通失败后正在
+						// 回退到 Provider 默认协议做转换，排查时能直接看出这条链路
+						// 为什么多了一次被丢弃的尝试；下面同时保留协议健康记录。
+						s.logs.AddApp("warn", "native protocol pass-through failed, retrying conversion", fmt.Sprintf(
+							"key=%s provider=%s client=%s %s", matchedKey.ID, providerID, clientProtocol, "status="+strconv.Itoa(firstStatus)+" err="+truncateReason(firstErrorText)))
+					}
 					// 轨迹记录的是被丢弃的第一次协议尝试；第二次尝试若成功会在本循环末尾
 					// 记为 served，若失败则由常规失效转移逻辑继续记录。
-					noteScheduleAttempt(r.Context(), monitor.RequestAttempt{
-						ProviderID: providerID, Model: attemptModel, Status: firstStatus, Ms: firstElapsed,
-						Reason: attemptReasonProtocolFallback, Deferred: true,
-						Error: truncateReason(fmt.Sprintf("switched %s -> %s after %s", firstProtocol, nextProtocol, failureClass)),
-					})
+					if len(protocolPlan) > 0 && protocolPlan[0].source == "client" && nextProtocol != firstProtocol {
+						noteScheduleAttempt(r.Context(), monitor.RequestAttempt{
+							ProviderID: providerID, Model: attemptModel, Status: firstStatus, Ms: firstElapsed,
+							Reason: attemptReasonNativePassthroughFail, Deferred: true,
+							Error: truncateReason(firstNonEmpty(firstErrorText, fmt.Sprintf("switched %s -> %s after %s", firstProtocol, nextProtocol, failureClass))),
+						})
+					} else {
+						noteScheduleAttempt(r.Context(), monitor.RequestAttempt{
+							ProviderID: providerID, Model: attemptModel, Status: firstStatus, Ms: firstElapsed,
+							Reason: attemptReasonProtocolFallback, Deferred: true,
+							Error: truncateReason(fmt.Sprintf("switched %s -> %s after %s", firstProtocol, nextProtocol, failureClass)),
+						})
+					}
 				}
 			}
 		}
@@ -2264,7 +2295,7 @@ func (s *Server) executeProtocolFlowWithFailover(
 		// not an answer: pinning the conversation to it would keep sending the
 		// next turns to an account that just refused this one.
 		if !attemptFailoverWorthy {
-			if len(protocolPlan) > 0 && activeProtocol != "" && status >= http.StatusOK && status < http.StatusMultipleChoices {
+			if len(protocolPlan) > 0 && activeProtocol != "" && providerUsesModelProtocolHealth(attemptProvider) && status >= http.StatusOK && status < http.StatusMultipleChoices {
 				changed := s.modelProtocols.recordProtocolSuccess(attemptProvider, attemptModel, clientProtocol, activeProtocol, protocolCapability, protocolSessionID)
 				if changed {
 					s.logs.AddApp("info", "model protocol stabilized", fmt.Sprintf(

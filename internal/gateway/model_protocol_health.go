@@ -57,6 +57,13 @@ func protocolFailureSwitchable(class protocolFailureClass) bool {
 	}
 }
 
+// providerUsesModelProtocolHealth 判断 Provider 是否参与模型级协议记忆。
+// API Key 与网关互联都可能在同一 Provider 下声明多条协议；OAuth 订阅的
+// 线协议由账号适配器固定，不能按协议切换。
+func providerUsesModelProtocolHealth(provider domain.Provider) bool {
+	return provider.AuthType == "" || provider.AuthType == domain.AuthTypeAPIKey || provider.AuthType == domain.AuthTypePeer
+}
+
 // modelProtocolCapabilityProfile 把一次请求需要的协议能力压成短字符串。
 // 同一模型在纯文本和带 tools 的请求上可能表现不同，不能共用一个健康结论。
 type modelProtocolCapabilityProfile string
@@ -307,26 +314,67 @@ func modelProtocolFailureBackoff(class protocolFailureClass, streak int) time.Du
 	return ttl
 }
 
-// protocolPlanForAttempt 生成单 Provider 的协议候选。它只对 Gemini/GPT
-// 两个模型族生效，返回最多两个候选，避免四协议盲目轮询。
+// providerDeclaredProtocolsForAttempt 按实际优先顺序返回 Provider 已声明的
+// 协议：客户端协议在前（能直通就先直通），其次是 Provider 默认协议，再是
+// 探测清单与端点覆盖。只返回声明过的协议，避免把未探测的路径当成可用能力。
+func providerDeclaredProtocolsForAttempt(provider domain.Provider, clientProtocol domain.Protocol) []domain.Protocol {
+	ordered := make([]domain.Protocol, 0, 5)
+	seen := make(map[domain.Protocol]bool, 5)
+	add := func(protocol domain.Protocol) {
+		protocol = domain.Protocol(strings.TrimSpace(string(protocol)))
+		if protocol == "" || seen[protocol] || !providerDeclaresProtocol(provider, protocol) {
+			return
+		}
+		seen[protocol] = true
+		ordered = append(ordered, protocol)
+	}
+	add(clientProtocol)
+	add(provider.Protocol)
+	for _, raw := range provider.ProtocolSupport {
+		add(domain.Protocol(raw))
+	}
+	// ProtocolEndpoints 是 map，排序后遍历保证候选顺序稳定、日志可复现。
+	keys := make([]string, 0, len(provider.ProtocolEndpoints))
+	for key := range provider.ProtocolEndpoints {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		add(domain.Protocol(key))
+	}
+	return ordered
+}
+
+// protocolPlanForAttempt 生成单 Provider 的协议候选。Gemini/GPT 仍优先模型
+// 原生协议；其它模型也使用 Provider 声明的协议清单与健康记忆（先试客户端
+// 协议直通，再回退到 Provider 默认协议），避免所有模型每轮重复撞同一个失败
+// 接口。最多返回两个候选，避免四协议盲目轮询。
 func (r *modelProtocolRegistry) protocolPlanForAttempt(provider domain.Provider, model string, clientProtocol domain.Protocol, capability modelProtocolCapabilityProfile, sessionKey string) ([]modelProtocolCandidate, bool) {
 	if r == nil {
 		return nil, false
 	}
-	if provider.AuthType != "" && provider.AuthType != domain.AuthTypeAPIKey && provider.AuthType != domain.AuthTypePeer {
+	if !providerUsesModelProtocolHealth(provider) {
 		return nil, false
 	}
 	model = normalizeModelAvailabilityName(model)
 	pinnedProtocol, pinned := explicitModelNativeProtocol(provider, model)
-	if pinned && !providerDeclaresProtocol(provider, pinnedProtocol) {
-		// 显式注册冲突时宁可跳过这个 Provider，也不能悄悄换到另一条协议。
-		return nil, true
-	}
+	pinnedSource := "model_registration"
 	familyOrder := modelProtocolFamilyOrder(model)
 	if !pinned && len(familyOrder) == 0 {
-		return nil, false
+		// Command Code 的 Claude 型号、OpenCode Go 的 SubQ 等由 Provider 规则
+		// 强制指定线协议；它们不是“模型原生优先”，而是不能改投另一条协议。
+		if required := modelRequiredProtocol(provider, model); required != "" {
+			pinnedProtocol, pinned, pinnedSource = required, true, "model_required"
+		}
 	}
-	supported := make([]domain.Protocol, 0, len(familyOrder))
+	if pinned && !providerDeclaresProtocol(provider, pinnedProtocol) {
+		if pinnedSource == "model_registration" {
+			// 显式注册冲突时宁可跳过这个 Provider，也不能悄悄换到另一条协议。
+			return nil, true
+		}
+	}
+	supported := make([]domain.Protocol, 0, 4)
+	familyNative := len(familyOrder) > 0
 	if !pinned {
 		for _, protocol := range familyOrder {
 			if providerDeclaresProtocol(provider, protocol) {
@@ -334,6 +382,18 @@ func (r *modelProtocolRegistry) protocolPlanForAttempt(provider domain.Provider,
 			}
 		}
 		if len(supported) == 0 {
+			// Provider 没有声明这类模型的原生协议时，仍按它实际声明的协议
+			// 建立健康记忆；否则该模型会永久退回无记忆的旧直通分支。
+			supported = providerDeclaredProtocolsForAttempt(provider, clientProtocol)
+			familyNative = false
+		}
+		if len(supported) == 0 {
+			return nil, false
+		}
+		// 协议健康记忆的用途是“同一 Provider 换协议”。只声明一条协议的
+		// Provider 没有可切换的候选，失败应继续交给模型/Provider 冷却处理，
+		// 否则会把模型级 429 盖成“所有协议冷却”的 503。
+		if !familyNative && len(supported) < 2 {
 			return nil, false
 		}
 	}
@@ -360,12 +420,12 @@ func (r *modelProtocolRegistry) protocolPlanForAttempt(provider domain.Provider,
 		return false
 	}
 	if pinned {
-		// 模型注册是硬绑定：只保留这一条协议候选。失败后由上层换 Provider，
-		// 不在同一个 Provider 内降级到 Chat/Responses。
+		// 硬绑定只保留这一条协议候选。失败后由上层换 Provider，不在同一个
+		// Provider 内降级到 Chat/Responses。
 		if !available(pinnedProtocol) {
 			return nil, true
 		}
-		return []modelProtocolCandidate{{protocol: pinnedProtocol, source: "model_registration"}}, false
+		return []modelProtocolCandidate{{protocol: pinnedProtocol, source: pinnedSource}}, false
 	}
 	order := make([]modelProtocolCandidate, 0, len(supported))
 	add := func(protocol domain.Protocol, source string) {
@@ -390,8 +450,11 @@ func (r *modelProtocolRegistry) protocolPlanForAttempt(provider domain.Provider,
 	if pref, ok := r.preferences[modelProtocolPreferenceKey{providerID: provider.ID, model: model, client: clientProtocol, capability: capability}]; ok && (pref.configRevision == "" || pref.configRevision == revision) {
 		add(pref.protocol, "preference")
 	}
-	add(familyOrder[0], "model_native")
+	if familyNative && len(familyOrder) > 0 {
+		add(familyOrder[0], "model_native")
+	}
 	add(clientProtocol, "client")
+	add(provider.Protocol, "provider_default")
 	for _, protocol := range supported {
 		add(protocol, "fallback")
 	}
@@ -564,6 +627,7 @@ func providerProtocolConfigRevision(provider domain.Provider) string {
 	payload := struct {
 		BaseURL           string              `json:"baseUrl"`
 		Protocol          domain.Protocol     `json:"protocol"`
+		AuthType          string              `json:"authType"`
 		AuthHeader        string              `json:"authHeader"`
 		ProtocolSupport   []string            `json:"protocolSupport"`
 		ProtocolEndpoints map[string]string   `json:"protocolEndpoints"`
@@ -571,6 +635,7 @@ func providerProtocolConfigRevision(provider domain.Provider) string {
 		ModelBindings     []map[string]string `json:"modelBindings,omitempty"`
 	}{
 		BaseURL: provider.BaseURL, Protocol: provider.Protocol, AuthHeader: provider.AuthHeader,
+		AuthType:        provider.AuthType,
 		ProtocolSupport: provider.ProtocolSupport, ProtocolEndpoints: provider.ProtocolEndpoints,
 		Script: provider.ProviderScript, ModelBindings: modelBindings,
 	}
@@ -599,6 +664,15 @@ func classifyProtocolAttemptResult(status int, body []byte, err error) protocolF
 	}
 	text := strings.ToLower(string(body) + " " + errText(err))
 	if status == http.StatusBadRequest || status == http.StatusUnprocessableEntity {
+		// 不同兼容上游对同一协议形状问题给出的 param 位置不同：
+		// Command Code 对 tools、Responses 一些中转对 text.format 都报 400。
+		// 先认这些明确的结构字段，避免 "unsupported" 宽词把它们盖成模型不支持。
+		if containsAny(text,
+			"param: tools", `"param":"tools"`, `"param": "tools"`,
+			"param: text.format", `"param":"text.format"`, `"param": "text.format"`,
+		) {
+			return protocolFailureSchema
+		}
 		switch {
 		case containsAny(text, "not supported", "unsupported", "unknown model", "model not found", "no such model", "must be called via", "native protocol routing", "use the native", "endpoint only", "invalid model"):
 			return protocolFailureModel

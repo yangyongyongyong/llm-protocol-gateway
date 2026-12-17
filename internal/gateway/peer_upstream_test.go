@@ -800,6 +800,54 @@ func TestPeerUpstreamUpdateKeepsExistingPeerProvider(t *testing.T) {
 	if updated.Name != "vps1-改名后" || updated.AuthType != domain.AuthTypePeer {
 		t.Fatalf("updated = %+v", updated)
 	}
+
+	// 反向保护：旧版控制台曾把表单识别出的 api_key 回传，导致一条有效 peer
+	// 记录被降级并绕开 /__peer 信封。后端必须拒绝，且原记录保持不变。
+	demoteBody, _ := json.Marshal(map[string]any{
+		"name":     "不应生效",
+		"authType": "api_key",
+	})
+	demoteRequest := httptest.NewRequest(http.MethodPatch, "/__providers/"+created.ID, strings.NewReader(string(demoteBody)))
+	demoteRequest.Header.Set("Content-Type", "application/json")
+	demoteRequest.Host = "127.0.0.1"
+	demoteRequest.RemoteAddr = "127.0.0.1:40000"
+	demoteRecorder := httptest.NewRecorder()
+	child.Handler().ServeHTTP(demoteRecorder, demoteRequest)
+	if demoteRecorder.Code != http.StatusBadRequest {
+		t.Fatalf("status=%d body=%s，peer 记录不能被降级成 api_key", demoteRecorder.Code, demoteRecorder.Body.String())
+	}
+	afterDemote, err := child.router.ProviderByID(created.ID)
+	if err != nil {
+		t.Fatalf("provider 应当还在：%v", err)
+	}
+	if afterDemote.AuthType != domain.AuthTypePeer || afterDemote.Name != "vps1-改名后" {
+		t.Fatalf("demote request changed provider: %+v", afterDemote)
+	}
+}
+
+// TestRouterRejectsPeerProviderDemotion 固定 Router 这一层的防线，覆盖不经过
+// handleUpdateProvider 的内部更新路径。
+func TestRouterRejectsPeerProviderDemotion(t *testing.T) {
+	t.Parallel()
+	router := NewRouter(domain.GatewayState{Providers: []domain.Provider{{
+		ID: "peer-row", Name: "peer-row", Protocol: domain.ProtocolOpenAIChat,
+		AuthType: domain.AuthTypePeer, BaseURL: "https://parent.example.com",
+		APIKeySource: "literal:gwpeer-test",
+	}}})
+	if _, err := router.UpdateProvider("peer-row", domain.Provider{AuthType: domain.AuthTypeAPIKey}); err == nil || !strings.Contains(err.Error(), "cannot change authType") {
+		t.Fatalf("demote error = %v, want authType rejection", err)
+	}
+	updated, err := router.ProviderByID("peer-row")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.AuthType != domain.AuthTypePeer {
+		t.Fatalf("authType = %q, want peer", updated.AuthType)
+	}
+	// 内部增量更新不携带 authType 时必须继续允许，否则模型刷新会失败。
+	if _, err := router.UpdateProvider("peer-row", domain.Provider{Name: "renamed"}); err != nil {
+		t.Fatalf("partial update without authType failed: %v", err)
+	}
 }
 
 // 表单上的「测试连接」：只探连通性与注册来源限制，不建账号、不换凭据。
@@ -1229,6 +1277,58 @@ func TestPeerProviderPlansCarryProtocolSupport(t *testing.T) {
 	got := strings.Join(plans[0].ProtocolSupport, ",")
 	if got != "openai_chat,openai_responses,claude" {
 		t.Fatalf("protocolSupport = %q", got)
+	}
+}
+
+// 对端门只承载 Chat / Responses / Claude；上游 Provider 列表里带 gemini
+// 时不能把它抄成 peer 能力，否则下游每次都先选 Gemini，父端按 Chat 路径转发 404。
+func TestPeerProviderPlansFilterGeminiFromWireSupport(t *testing.T) {
+	plans := peerProviderPlans("up", domain.ProtocolOpenAIResponses, []peerProviderView{{
+		ID: "p1", Name: "p1", Protocol: "gemini",
+		ProtocolSupport: []string{"gemini", "openai_responses", "openai_chat", "claude"},
+		Models:          []string{"gemini-4-hydrogen"},
+	}})
+	if len(plans) != 1 {
+		t.Fatalf("plans = %d, want 1", len(plans))
+	}
+	if plans[0].Protocol != domain.ProtocolOpenAIResponses {
+		t.Fatalf("member protocol = %q, want wire-supported Responses", plans[0].Protocol)
+	}
+	if got := strings.Join(plans[0].ProtocolSupport, ","); got != "openai_responses,openai_chat,claude" {
+		t.Fatalf("peer protocolSupport = %q, want gemini filtered out", got)
+	}
+	if len(plans[0].Models) != 1 || plans[0].Models[0].ID != "gemini-4-hydrogen" {
+		t.Fatalf("models = %+v, want model kept under Responses peer row", plans[0].Models)
+	}
+	peerProvider := domain.Provider{
+		ID: "p1", Name: "p1", AuthType: domain.AuthTypePeer,
+		Protocol: plans[0].Protocol, ProtocolSupport: plans[0].ProtocolSupport,
+	}
+	protocolPlan, cooling := newModelProtocolRegistry().protocolPlanForAttempt(
+		peerProvider, "gemini-4-hydrogen", domain.ProtocolOpenAIResponses,
+		modelProtocolCapabilityForRequest(map[string]any{"stream": true}), "",
+	)
+	if cooling || len(protocolPlan) == 0 || protocolPlan[0].protocol != domain.ProtocolOpenAIResponses {
+		t.Fatalf("peer Gemini-model plan = %+v cooling=%v, want Responses over peer wire", protocolPlan, cooling)
+	}
+}
+
+// 父网关的 /__peer/providers 也不能把 Gemini 广告成对端门能力。
+func TestPeerProvidersHideUnsupportedGeminiWireProtocol(t *testing.T) {
+	server := newPeerTestServer(t, domain.Provider{
+		ID: "p1", Name: "p1", Protocol: domain.ProtocolOpenAIResponses,
+		AuthType: domain.AuthTypeAPIKey, APIKeySource: "literal:sk-upstream",
+		BaseURL: "https://upstream.example", ProtocolSupport: []string{"openai_responses", "openai_chat", "claude", "gemini"},
+		Models: []domain.Model{{ID: "gemini-4-hydrogen", ProviderID: "p1", Protocol: domain.ProtocolOpenAIResponses, InMenu: true}},
+	})
+	server.router.SetPeerRegistrationAllowCIDRs("127.0.0.1/32")
+	_, registration := peerRegister(t, server, peerRegisterPayload(map[string]any{"requestedProviderIds": []string{"p1"}}))
+	views := peerProviders(t, server, registration.Token)
+	if len(views) != 1 {
+		t.Fatalf("views = %+v, want one provider", views)
+	}
+	if got := strings.Join(views[0].ProtocolSupport, ","); got != "openai_responses,openai_chat,claude" {
+		t.Fatalf("advertised protocolSupport = %q, want gemini filtered out", got)
 	}
 }
 

@@ -8746,8 +8746,12 @@ function App() {
             ) : (() => {
               // 连接方式与它的展示文案都取自 lib 里的那一张表：目录磁贴、筛选条与
               // 这个下拉框共用同一份标签，新增一种订阅不用再改这里。
-              const connectChoices = PROVIDER_CONNECT_CHOICES;
               const connectValue = providerDraft.authType;
+              // peer 只在编辑既有对端记录时作为当前值展示，不能从新建表单里选；
+              // 否则下拉框找不到当前项，会把连接方式显示成空白。
+              const connectChoices = connectValue === 'peer'
+                ? [...PROVIDER_CONNECT_CHOICES, {value: 'peer' as const, label: providerConnectLabel('peer'), icon: providerConnectIcon('peer')}]
+                : PROVIDER_CONNECT_CHOICES;
               // 只有自助注册需要显式声明本地服务实现哪一种协议；普通 API Key
               // Provider 的兜底协议由网关按 URL、端点和探测结果自动维护。
               const selfRegisterProtocolHint = '选你的本地服务实际实现的那一种协议：网关按它原样透传、不做协议转换，客户端和你的服务说的是同一种格式。选 Claude 就实现 /v1/messages，选 Responses 就实现 /v1/responses，选 OpenAI Chat 就实现 /v1/chat/completions，选 Gemini 就实现 /v1beta/models/{model}:generateContent —— 与本地模型原生支持的格式对齐最稳。';

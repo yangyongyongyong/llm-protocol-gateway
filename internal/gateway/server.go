@@ -3269,6 +3269,12 @@ func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 	// 的 providerConnectKind）。那不是"创建一个 peer"，只是"还是那条记录"，
 	// 所以这里不能一刀切拒绝；真正要拦的是「把一条普通 provider 改成 peer」，
 	// 那会得到一条手工伪造的对端门，凭据与地址都对不上。
+	// 反方向同样要保护：对端记录一旦被改成 api_key，请求就会绕过 /__peer
+	// 信封直接打父网关根地址，并丢掉续签凭据；这是旧版表单曾造成的真实故障。
+	if existing.AuthType == domain.AuthTypePeer && strings.TrimSpace(provider.AuthType) != "" && strings.TrimSpace(provider.AuthType) != domain.AuthTypePeer {
+		writeOpenAIError(w, http.StatusBadRequest, "网关互联生成的 Provider 不能改为其它连接方式；请在「网关互联」页刷新或重新连接上游")
+		return
+	}
 	if provider.AuthType == domain.AuthTypePeer {
 		if existing.AuthType != domain.AuthTypePeer {
 			writeOpenAIError(w, http.StatusBadRequest, "只有「网关互联」注册生成的对端记录才能是 authType=peer；请到该页面重新注册，不要手改连接方式")

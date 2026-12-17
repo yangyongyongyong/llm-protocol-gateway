@@ -128,6 +128,39 @@ func TestPeerChatIgnoresProviderOutsideGrants(t *testing.T) {
 	}
 }
 
+// 旧版或恶意下游即使发来 protocol=gemini，父端也不能把它误交给 Chat 透传
+// 路径去打错地址；直接 400 并说明对端门支持的三种协议。
+func TestPeerChatRejectsUnsupportedWireProtocol(t *testing.T) {
+	var hits int
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+
+	server, token := peerForwardServer(t, upstream)
+	body, _ := json.Marshal(map[string]any{
+		"providerId": "hj-claude",
+		"protocol":   "gemini",
+		"payload":    map[string]any{"model": "claude-sonnet-4-5", "contents": []any{}},
+	})
+	request := httptest.NewRequest(http.MethodPost, peerEndpointPrefix+"chat/completions", bytes.NewReader(body))
+	request.Header.Set("Authorization", "Bearer "+token)
+	request.Header.Set("Content-Type", "application/json")
+	request.RemoteAddr = "127.0.0.1:40000"
+	recorder := httptest.NewRecorder()
+	server.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("status=%d body=%s, want 400 unsupported peer protocol", recorder.Code, recorder.Body.String())
+	}
+	if !strings.Contains(recorder.Body.String(), "unsupported peer protocol") {
+		t.Fatalf("body=%s, want unsupported peer protocol message", recorder.Body.String())
+	}
+	if hits != 0 {
+		t.Fatalf("upstream was hit %d times, want 0", hits)
+	}
+}
+
 // 授权集为空要给出与"凭据无效"不同的错误：下游据此去要授权，而不是去重注册。
 func TestPeerChatWithoutGrantsSaysSo(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
