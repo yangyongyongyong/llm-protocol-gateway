@@ -1,6 +1,8 @@
 package gateway
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -40,13 +42,51 @@ func TestWebDistIfPresent(t *testing.T) {
 func TestPwaInstallPathsStayFetchable(t *testing.T) {
 	// manifest / service worker 被 SPA 兜底成 index.html 时浏览器判定不可安装；
 	// 被登录拦截时未登录页也装不上，两白名单必须同时放行。
-	for _, path := range []string{"/manifest.webmanifest", "/sw.js", "/registerSW.js"} {
+	for _, path := range []string{"/manifest.webmanifest", "/sw-1.0.123.js", "/registerSW.js"} {
 		if !shouldServeUIFallback(path) {
 			t.Errorf("shouldServeUIFallback(%q) = false, want true", path)
 		}
 		if !isAdminAuthPublicPath(path) {
 			t.Errorf("isAdminAuthPublicPath(%q) = false, want true", path)
 		}
+	}
+}
+
+// PWA 的 /sw.js 与 /manifest.webmanifest 没有内容 hash；没有显式 no-store
+// 时 Cloudflare 会按 .js 静态扩展名缓存 4 小时，已安装 PWA 会一直使用旧前端。
+func TestUIHandlerKeepsPWAFilesRevalidated(t *testing.T) {
+	dist := t.TempDir()
+	for name, body := range map[string]string{
+		"index.html":           "<!doctype html><title>gateway</title>",
+		"sw-1.0.124.js":        "self.addEventListener('install', () => {});",
+		"registerSW.js":        "console.log('register');",
+		"manifest.webmanifest": `{"name":"gateway"}`,
+	} {
+		if err := os.WriteFile(filepath.Join(dist, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(dist, "assets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dist, "assets", "index-abc.js"), []byte("console.log(1)"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	handler := newUIHandler(dist)
+	for _, path := range []string{"/sw-1.0.124.js", "/registerSW.js", "/manifest.webmanifest"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status = %d, want 200", path, rec.Code)
+		}
+		if got := rec.Header().Get("Cache-Control"); !strings.Contains(got, "no-store") {
+			t.Fatalf("%s Cache-Control = %q, want no-store", path, got)
+		}
+	}
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/assets/index-abc.js", nil))
+	if got := rec.Header().Get("Cache-Control"); !strings.Contains(got, "immutable") {
+		t.Fatalf("hashed asset Cache-Control = %q, want immutable", got)
 	}
 }
 

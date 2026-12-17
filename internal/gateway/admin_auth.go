@@ -439,6 +439,9 @@ func (s *Server) denyAdminAuth(w http.ResponseWriter, r *http.Request, message s
 }
 
 func isAdminAuthPublicPath(path string) bool {
+	if isVersionedServiceWorkerPath(path) {
+		return true
+	}
 	switch path {
 	// The running build's version is public like /__health: a tab still on the
 	// login screen must also be able to learn that a release is live.
@@ -446,7 +449,7 @@ func isAdminAuthPublicPath(path string) bool {
 		return true
 	case "/login", "/favicon.ico", "/favicon.svg", "/apple-touch-icon.png",
 		// 未登录也要能取到 manifest/sw，否则浏览器判定应用不可安装。
-		"/manifest.webmanifest", "/sw.js", "/registerSW.js":
+		"/manifest.webmanifest", "/registerSW.js":
 		return true
 	}
 	return strings.HasPrefix(path, "/assets/")

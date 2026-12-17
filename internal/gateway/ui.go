@@ -132,6 +132,9 @@ func shouldServeUIFallback(path string) bool {
 	if isGatewayAPIPath(path) {
 		return false
 	}
+	if isVersionedServiceWorkerPath(path) {
+		return true
+	}
 	if strings.HasPrefix(path, "/assets/") {
 		return false
 	}
@@ -142,11 +145,22 @@ func shouldServeUIFallback(path string) bool {
 	case "/index.html", "/favicon.ico", "/favicon.svg", "/apple-touch-icon.png",
 		// PWA 安装（「安装到桌面」）必需的三个入口：manifest 与 service worker
 		// 被当成 SPA 路由兜底成 index.html 的话，浏览器会判定应用不可安装。
-		"/manifest.webmanifest", "/sw.js", "/registerSW.js":
+		"/manifest.webmanifest", "/registerSW.js":
 		return true
 	default:
 		return false
 	}
+}
+
+// isVersionedServiceWorkerPath 识别 VitePWA 生成的 /sw-<version>.js。
+// 每个发布版本的文件名都不同，避免旧 /sw.js 被 CDN 缓存后锁死 PWA 升级。
+func isVersionedServiceWorkerPath(path string) bool {
+	name := strings.TrimPrefix(strings.TrimSpace(path), "/")
+	if !strings.HasPrefix(name, "sw-") || !strings.HasSuffix(name, ".js") || strings.Contains(name, "/") || strings.Contains(name, "..") {
+		return false
+	}
+	version := strings.TrimSuffix(strings.TrimPrefix(name, "sw-"), ".js")
+	return version != ""
 }
 
 func newUIHandler(distDir string) http.Handler {
@@ -181,6 +195,15 @@ func newUIHandler(distDir string) http.Handler {
 			return
 		}
 		if candidate := filepath.Join(distDir, strings.TrimPrefix(path, "/")); fileExists(candidate) {
+			// PWA 更新链路依赖浏览器能拿到最新的 Service Worker 脚本与清单。
+			// 这两个文件没有带 hash 的文件名，若只让静态文件服务器按 Last-Modified
+			// 回包，Cloudflare 等代理会按扩展名套上数小时缓存，已安装的 PWA 就会
+			// 长期运行旧 JS。显式 no-store 让每次更新检查都穿透到源站。
+			if isPWARevalidationPath(path) {
+				w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+				w.Header().Set("Pragma", "no-cache")
+				w.Header().Set("Expires", "0")
+			}
 			http.ServeFile(w, r, candidate)
 			return
 		}
@@ -190,6 +213,11 @@ func newUIHandler(distDir string) http.Handler {
 		}
 		http.NotFound(w, r)
 	})
+}
+
+// isPWARevalidationPath 是 PWA 升级时必须穿透缓存的无 hash 文件。
+func isPWARevalidationPath(path string) bool {
+	return isVersionedServiceWorkerPath(path) || path == "/registerSW.js" || path == "/manifest.webmanifest"
 }
 
 func fileExists(path string) bool {

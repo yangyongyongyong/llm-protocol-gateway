@@ -110,6 +110,9 @@ function gatewayDevPlugin(): Plugin {
 // 版本号由 scripts/build-version.sh 通过 GATEWAY_APP_VERSION 注入；未设置时为空串，
 // 前端据此判定为开发构建，不提示升级。
 const appVersion = (process.env.GATEWAY_APP_VERSION ?? '').trim();
+// Service Worker 文件名带版本：无 hash 的 /sw.js 在公网会被 CDN 按静态 JS 缓存
+// 数小时，已安装的 PWA 因此持续运行旧前端。版本化文件名让每次发布都换新 URL。
+const swFilename = appVersion ? `sw-${appVersion}.js` : 'sw.js';
 
 export default defineConfig({
   plugins: [
@@ -118,6 +121,7 @@ export default defineConfig({
     VitePWA({
       registerType: 'autoUpdate',
       injectRegister: false,
+      filename: swFilename,
       devOptions: { enabled: false },
       manifest: {
         name: 'LLM 协议网关',

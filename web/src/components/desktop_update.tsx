@@ -2,6 +2,7 @@
 // 进程里完成；页面只读 /__desktop/update，因此刷新页面不会中断下载。
 import React, {useCallback, useEffect, useMemo, useState} from 'react';
 import {API_BASE, formatBytes} from '../lib';
+import {isNewerVersion} from '../app_version';
 import {Badge, Switch} from './ui';
 import './desktop_update.css';
 
@@ -175,7 +176,9 @@ export function DesktopUpdateCard({onToast}: {onToast: (message: string) => void
     const percent = status.total && status.total > 0
         ? Math.min(100, Math.round((status.progress || 0) * 100 / status.total))
         : 0;
-    const hasNewer = Boolean(status.latest && status.latest !== status.current);
+    // Compare semver rather than string inequality: after a local build is newer than
+    // the cached release manifest, '1.0.123' !== '1.0.122' must not offer a downgrade.
+    const hasNewer = Boolean(status.latest && isNewerVersion(status.latest, status.current || ''));
 
     return (
         <div className="card panel desktop-update-card">
