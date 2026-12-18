@@ -528,11 +528,7 @@ func (s *chatToResponsesStreamState) finalize() error {
 		"status":      "completed",
 		"output_text": text,
 		"output":      output,
-		"usage": map[string]any{
-			"input_tokens":  s.usage.InputTokens,
-			"output_tokens": s.usage.OutputTokens,
-			"total_tokens":  s.usage.InputTokens + s.usage.OutputTokens,
-		},
+		"usage":       responsesUsagePayload(s.usage),
 	}
 	// A Chat finish_reason of "length" means the answer was cut by the token
 	// budget. Reporting "completed" hid that from Responses clients, which then
@@ -646,7 +642,7 @@ func streamOpenAIChatToResponsesEventsWithOptions(w http.ResponseWriter, reader 
 		if value, ok := chunk["model"].(string); ok && strings.TrimSpace(value) != "" {
 			state.model = value
 		}
-		if chunkUsage := ParseOpenAIUsage([]byte(payload)); chunkUsage.InputTokens > 0 || chunkUsage.OutputTokens > 0 || chunkUsage.CacheTokens > 0 {
+		if chunkUsage := ParseOpenAIUsage([]byte(payload)); chunkUsage.InputTokens > 0 || chunkUsage.OutputTokens > 0 || chunkUsage.CacheTokens > 0 || chunkUsage.CacheWriteTokens > 0 {
 			state.usage = chunkUsage
 		}
 
@@ -899,17 +895,18 @@ func streamResponsesToOpenAIChatEvents(w http.ResponseWriter, reader io.Reader, 
 		if eventName == "" {
 			eventName = strings.TrimSpace(stringValue(chunk["type"]))
 		}
-		if chunkUsage := ParseResponsesUsage([]byte(payload)); chunkUsage.InputTokens > 0 || chunkUsage.OutputTokens > 0 || chunkUsage.CacheTokens > 0 {
+		if chunkUsage := ParseResponsesUsage([]byte(payload)); chunkUsage.InputTokens > 0 || chunkUsage.OutputTokens > 0 || chunkUsage.CacheTokens > 0 || chunkUsage.CacheWriteTokens > 0 {
 			usage = chunkUsage
 		}
 		if response, ok := chunk["response"].(map[string]any); ok {
 			if value, ok := response["model"].(string); ok && strings.TrimSpace(value) != "" {
 				resolvedModel = value
 			}
-			if chunkUsage := ParseResponsesUsage([]byte(payload)); chunkUsage.InputTokens == 0 && chunkUsage.OutputTokens == 0 {
+			if chunkUsage := ParseResponsesUsage([]byte(payload)); chunkUsage.InputTokens == 0 && chunkUsage.OutputTokens == 0 && chunkUsage.CacheTokens == 0 && chunkUsage.CacheWriteTokens == 0 {
 				if usageMap, ok := response["usage"].(map[string]any); ok {
-					usage.InputTokens = int64FromAny(usageMap["input_tokens"])
-					usage.OutputTokens = int64FromAny(usageMap["output_tokens"])
+					if parsed := responsesUsageFromUsageMap(usageMap); parsed.hasReportedTokens() {
+						usage = parsed
+					}
 				}
 			}
 		}
@@ -1062,12 +1059,8 @@ func streamResponsesToOpenAIChatEvents(w http.ResponseWriter, reader io.Reader, 
 		"model":   firstNonEmpty(resolvedModel, model),
 		"choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": finishReason}},
 	}
-	if usage.InputTokens > 0 || usage.OutputTokens > 0 {
-		finalChunk["usage"] = map[string]any{
-			"prompt_tokens":     usage.InputTokens,
-			"completion_tokens": usage.OutputTokens,
-			"total_tokens":      usage.InputTokens + usage.OutputTokens,
-		}
+	if usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.CacheTokens > 0 || usage.CacheWriteTokens > 0 {
+		finalChunk["usage"] = openAIChatUsagePayload(usage)
 	}
 	if err := writeOpenAISSEChunk(w, finalChunk); err != nil {
 		return usage, err

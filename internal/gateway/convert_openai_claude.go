@@ -346,6 +346,10 @@ func usageMapToClaudeUsage(usage TokenUsage, usageMap map[string]any) map[string
 		cacheRead = usage.CacheTokens
 		claudeUsage["cache_read_input_tokens"] = usage.CacheTokens
 	}
+	if _, exists := claudeUsage["cache_creation_input_tokens"]; !exists && usage.CacheWriteTokens > 0 {
+		cacheCreation = usage.CacheWriteTokens
+		claudeUsage["cache_creation_input_tokens"] = usage.CacheWriteTokens
+	}
 	// Anthropic clients expect input_tokens to exclude cache read/creation.
 	claudeUsage["input_tokens"] = claudeExclusiveInputTokens(TokenUsage{
 		InputTokens: usage.InputTokens,

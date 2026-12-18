@@ -92,6 +92,9 @@ func resolveModelContextLength(modelID string, reported int) int {
 // （把 1000000 打成 1000000000），不是一个有依据的容量上限。
 const maxModelContextOverride = 10_000_000
 
+// maxModelOutputOverride 是运维能声明的最大输出上限（用于挡手滑输错位数，0 = 自动）。
+const maxModelOutputOverride = 1_000_000
+
 // modelWindow 是一个模型最终对外宣称的上下文窗口：运维显式设过就按他的，
 // 否则按厂商已知值 / 上游声明值算。
 //
@@ -116,20 +119,73 @@ func modelWindow(model domain.Model) int {
 // 默认的 128K，于是 Claude Desktop / Claude Code 那边也永远按 128K 压缩上下文。
 // 这里让运维直接说一句话把这件事定下来（magpie 的 provider.SetContext 同一个
 // 意思），定完窗口就按它算，目录同步也不会冲掉。
+// modelMaxOutputTokens 返回模型最终对外宣称的最大输出上限：运维显式覆盖优先，
+// 其次使用上游目录声明值，最后按模型家族/上下文窗口自动推算。
+func modelMaxOutputTokens(model domain.Model) int {
+	if model.MaxOutputTokensOverride > 0 {
+		return model.MaxOutputTokensOverride
+	}
+	if model.MaxOutputTokens > 0 {
+		return model.MaxOutputTokens
+	}
+	return resolveModelMaxOutputTokens(model.ID, modelWindow(model))
+}
+
+// findProviderModel 在 Provider 目录中按模型 ID（忽略大小写和前后空白）查找模型项。
+func findProviderModel(provider domain.Provider, modelID string) (domain.Model, bool) {
+	want := strings.TrimSpace(modelID)
+	if want == "" {
+		return domain.Model{}, false
+	}
+	for _, item := range provider.Models {
+		if strings.EqualFold(strings.TrimSpace(item.ID), want) {
+			return item, true
+		}
+	}
+	return domain.Model{}, false
+}
+
+// modelMaxOutputOverrideFor 返回该 Provider 模型上运维显式设置的最大输出覆盖值；0 表示未覆盖。
+func modelMaxOutputOverrideFor(provider domain.Provider, modelID string) int {
+	if item, ok := findProviderModel(provider, modelID); ok && item.MaxOutputTokensOverride > 0 {
+		return item.MaxOutputTokensOverride
+	}
+	return 0
+}
+
+// effectiveClaudeMaxTokensForProviderModel 解析 Claude 上游最终使用的 max_tokens 预算：
+// 密钥级覆盖 > 模型级手动覆盖 > 上游声明的 MaxOutputTokens > 按模型家族自动推算。
+func effectiveClaudeMaxTokensForProviderModel(provider domain.Provider, modelID string, keyOverride int) int {
+	if keyOverride > 0 {
+		return keyOverride
+	}
+	if item, ok := findProviderModel(provider, modelID); ok {
+		if item.MaxOutputTokensOverride > 0 {
+			return item.MaxOutputTokensOverride
+		}
+		if item.MaxOutputTokens > 0 {
+			return item.MaxOutputTokens
+		}
+	}
+	return defaultClaudeMaxTokens(modelID)
+}
+
 func (s *Server) handleSetProviderModelContext(w http.ResponseWriter, r *http.Request) {
 	if !s.requireProviderOwnerForUser(w, r, r.PathValue("id")) {
 		return
 	}
 	var payload struct {
 		Model string `json:"model"`
-		// ContextLength 是新的窗口；0 = 退回自动（按厂商/上游算）。
+		// ContextLength 是新的上下文窗口；0 = 退回自动（按厂商/上游算）；nil = 保持不变。
 		ContextLength *int `json:"contextLength"`
+		// MaxOutputTokens 是新的最大输出上限；0 = 退回自动（按上游声明/模型算）；nil = 保持不变。
+		MaxOutputTokens *int `json:"maxOutputTokens"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload.ContextLength == nil {
-		writeOpenAIError(w, http.StatusBadRequest, `body must be {"model": "id", "contextLength": N}`)
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || (payload.ContextLength == nil && payload.MaxOutputTokens == nil) {
+		writeOpenAIError(w, http.StatusBadRequest, `body must include "model" and "contextLength" and/or "maxOutputTokens"`)
 		return
 	}
-	updated, err := s.router.SetProviderModelContext(r.PathValue("id"), payload.Model, *payload.ContextLength)
+	updated, err := s.router.SetProviderModelBudgets(r.PathValue("id"), payload.Model, payload.ContextLength, payload.MaxOutputTokens)
 	if err != nil {
 		status := http.StatusBadRequest
 		if strings.Contains(err.Error(), "not found") || strings.Contains(err.Error(), "has no model") {
@@ -143,10 +199,19 @@ func (s *Server) handleSetProviderModelContext(w http.ResponseWriter, r *http.Re
 		return
 	}
 	model := strings.TrimSpace(payload.Model)
-	if *payload.ContextLength > 0 {
-		s.logs.AddApp("info", "model context window set", fmt.Sprintf("provider=%s model=%s window=%d", updated.ID, model, *payload.ContextLength))
-	} else {
-		s.logs.AddApp("info", "model context window cleared", fmt.Sprintf("provider=%s model=%s", updated.ID, model))
+	if payload.ContextLength != nil {
+		if *payload.ContextLength > 0 {
+			s.logs.AddApp("info", "model context window set", fmt.Sprintf("provider=%s model=%s window=%d", updated.ID, model, *payload.ContextLength))
+		} else {
+			s.logs.AddApp("info", "model context window cleared", fmt.Sprintf("provider=%s model=%s", updated.ID, model))
+		}
+	}
+	if payload.MaxOutputTokens != nil {
+		if *payload.MaxOutputTokens > 0 {
+			s.logs.AddApp("info", "model max output tokens set", fmt.Sprintf("provider=%s model=%s maxOutputTokens=%d", updated.ID, model, *payload.MaxOutputTokens))
+		} else {
+			s.logs.AddApp("info", "model max output tokens cleared", fmt.Sprintf("provider=%s model=%s", updated.ID, model))
+		}
 	}
 	writeJSON(w, http.StatusOK, redactProviderForClient(updated))
 }
@@ -396,5 +461,8 @@ func fillModelTokenBudgets(model *domain.Model) {
 	if model.ContextOverride <= 0 {
 		model.ContextLength = resolveModelContextLength(model.ID, model.ContextLength)
 	}
-	model.MaxOutputTokens = resolveModelMaxOutputTokens(model.ID, modelWindow(*model))
+	// 保留上游或适配器显式声明的输出上限，仅在缺失时按模型与上下文窗口兜底推算。
+	if model.MaxOutputTokens <= 0 {
+		model.MaxOutputTokens = resolveModelMaxOutputTokens(model.ID, modelWindow(*model))
+	}
 }

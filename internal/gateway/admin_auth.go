@@ -200,7 +200,7 @@ func (s *Server) withAdminAuth(next http.Handler) http.Handler {
 // Data-level isolation (own keys only) is enforced inside each handler.
 func isUserAllowedPath(method, path string) bool {
 	switch path {
-	case "/__state", "/__logs", "/__request-stats", "/__usage-analysis", "/__apikeys", "/__auth/password", "/__ui-log":
+	case "/__state", "/__logs", "/__logs/stream", "/__request-stats", "/__usage-analysis", "/__apikeys", "/__auth/password", "/__ui-log":
 		return true
 	case "/__profile", "/__profile/avatar":
 		return method == http.MethodGet || method == http.MethodPatch

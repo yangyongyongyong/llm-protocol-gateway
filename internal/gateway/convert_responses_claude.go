@@ -692,13 +692,11 @@ func claudeToResponsesResponseDirect(claudeBody []byte, model string, toolCtx *c
 		"status":     status,
 		"model":      firstNonEmpty(model, stringValue(payload["model"])),
 		"output":     output,
-		"usage": map[string]any{
-			"input_tokens":          usage.InputTokens,
-			"output_tokens":         usage.OutputTokens,
-			"total_tokens":          usage.InputTokens + usage.OutputTokens,
-			"input_tokens_details":  map[string]any{"cached_tokens": usage.CacheTokens},
-			"output_tokens_details": map[string]any{"reasoning_tokens": 0},
-		},
+		"usage": func() map[string]any {
+			u := responsesUsagePayload(usage)
+			u["output_tokens_details"] = map[string]any{"reasoning_tokens": 0}
+			return u
+		}(),
 	}
 	if incompleteReason != "" {
 		response["incomplete_details"] = map[string]any{"reason": incompleteReason}

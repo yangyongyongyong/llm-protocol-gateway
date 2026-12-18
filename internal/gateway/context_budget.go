@@ -44,7 +44,11 @@ func (s *Server) modelContextBudget(providerID, model string, req map[string]any
 		}
 	}
 	if reserve <= 0 {
-		reserve = resolveModelMaxOutputTokens(model, window)
+		if selected.ID != "" {
+			reserve = modelMaxOutputTokens(selected)
+		} else {
+			reserve = resolveModelMaxOutputTokens(model, window)
+		}
 	}
 	// A client-requested output larger than the window must not turn the input
 	// budget negative; the upstream will report that shape itself. Keep a small

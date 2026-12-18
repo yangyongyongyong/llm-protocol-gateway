@@ -58,7 +58,7 @@ func closeInterruptedChatStream(
 	// them keeps half a sentence. The usage the stream reported stays with the
 	// answer — a cut costs what it spent — and the turn then ends as the
 	// protocol's error frame, as magpie ends a severed reply.
-	if usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.CacheTokens > 0 {
+	if usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.CacheTokens > 0 || usage.CacheWriteTokens > 0 {
 		_ = writeOpenAISSEChunk(w, map[string]any{
 			"id":      chunkID,
 			"object":  "chat.completion.chunk",
@@ -196,18 +196,14 @@ func closeInterruptedResponsesToChatStream(w http.ResponseWriter, chunkID, model
 	// A cut turn is an error, not a finish reason: "length" plus [DONE] reads as
 	// the model having finished, and the half sentence becomes the answer. The
 	// usage the stream reported stays with it.
-	if usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.CacheTokens > 0 {
+	if usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.CacheTokens > 0 || usage.CacheWriteTokens > 0 {
 		_ = writeOpenAISSEChunk(w, map[string]any{
 			"id":      chunkID,
 			"object":  "chat.completion.chunk",
 			"created": time.Now().Unix(),
 			"model":   model,
 			"choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": nil}},
-			"usage": map[string]any{
-				"prompt_tokens":     usage.InputTokens,
-				"completion_tokens": usage.OutputTokens,
-				"total_tokens":      usage.InputTokens + usage.OutputTokens,
-			},
+			"usage":   openAIChatUsagePayload(usage),
 		})
 	}
 	writeChatStreamFailure(w, model, streamCutMessage)

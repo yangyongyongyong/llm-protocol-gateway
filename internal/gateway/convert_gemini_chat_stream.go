@@ -44,16 +44,14 @@ func (s *Server) proxyGeminiToOpenAIChat(w http.ResponseWriter, r *http.Request,
 	)
 }
 
-// geminiUsageFromChatUsage reads the Chat usage block for logging. The Gemini
-// body carries the same numbers under its own names.
+// geminiUsageFromChatUsage 从非流式 OpenAI Chat 响应的 usage 字段提取完整用量（含缓存读写），
+// 与流式分支保持同一口径，避免网关日志和计费漏记缓存命中。
 func geminiUsageFromChatUsage(chat map[string]any) TokenUsage {
 	usage, ok := chat["usage"].(map[string]any)
 	if !ok {
 		return TokenUsage{}
 	}
-	prompt, _ := intFromAny(usage["prompt_tokens"])
-	completion, _ := intFromAny(usage["completion_tokens"])
-	return TokenUsage{InputTokens: int64(prompt), OutputTokens: int64(completion)}
+	return openAIUsageFromMap(usage)
 }
 
 // streamOpenAIChatToGeminiEvents turns an OpenAI Chat SSE stream into the

@@ -42,6 +42,7 @@ import {
     buildCurlCommand,
     buildProviderChatCurl,
     buildRouteTestCurl,
+    buildLogsPageSizeLayoutKey,
     buildSelfRegistrationPrompt,
     can,
     chatgptAccountLabelFriendly,
@@ -96,12 +97,15 @@ import {
     isZCodeConnectKind,
     loadBootSession,
     localDateToRFC3339,
+    LogsPageSizeHistory,
+    LogsRefreshMode,
     localGatewayRoot,
     LOG_OWNER_FILTER_ADMIN,
     logLevelValues,
     LOGS_PAGE_SIZE,
     mapFromTrafficRanks,
-    declaredModelWindow,
+    declaredModelMaxOutputTokens,
+  declaredModelWindow,
     modelAlias,
     navIDFromPath,
     navItems,
@@ -142,12 +146,14 @@ import {
     publicStatusTone,
     qoderDefaultBaseURL,
     readConnectResponse,
+    readLogsRefreshMode,
     readStoredDecisionPanelOpen,
     readStoredNavCollapsed,
     readStoredProviderDensity,
     readStoredSidebarCollapsed,
     readUICache,
     reportIfLooksLikeAutofill,
+    resolveNextLogsPageSize,
     resolveProviderChatURL,
     resolveProviderTestModel,
     routeGatewayTestURL,
@@ -166,6 +172,7 @@ import {
     trafficRanksEqual,
     trafficRanksFromMap,
     uiCacheScope,
+    writeLogsRefreshMode,
     writeStoredDecisionPanelOpen,
     writeStoredNavCollapsed,
     writeStoredProviderDensity,
@@ -200,7 +207,7 @@ import {TrafficLogColumnSettings, useTrafficLogColumnLayout} from './components/
 import {IconSelect, SearchableModelSelect} from './components/selects';
 import {ProviderCatalogDialog} from './components/provider_catalog';
 import {ProviderGroupsDialog} from './components/provider_groups';
-import {ModelContextCell, ModelContextDialog} from './components/model_context';
+import {ModelContextCell, ModelContextDialog, ModelMaxOutputCell} from './components/model_context';
 import {PROVIDER_CONNECT_CHOICES, providerConnectIcon, resolveProviderIcon} from './provider_presets';
 import {
     AdminAuthStatus,
@@ -276,8 +283,14 @@ const ALL_PROVIDERS_VALUE = '__all_providers__';
 // Provider 分组筛选里的「未分组」哨兵；真实分组 ID 不会用双下划线开头。
 const UNGROUPED_PROVIDER_GROUP = '__ungrouped_provider_group__';
 
-// 日志第 1 页走增量追加（新行插到表头），所以单独用更短的节奏，不受面板轮询的 15 秒影响。
-const LOGS_LIVE_POLL_MS = 5000;
+// 日志第 1 页支持两种刷新模式：
+// 1. realtime（默认）：订阅 GET /__logs/stream SSE 唤醒，请求完成后 ~80ms 合并即刻增量拉取，
+//    无新请求时不产生额外刷盘与查询；流异常时短暂退化为 1.5s 轮询兜底。
+// 2. disk_saver：护盘节流模式，关闭 SSE 唤醒，每 5s 带 noFlush=1 轮询已落盘日志，保持 60s 攒批落库。
+const LOGS_LIVE_REALTIME_COALESCE_MS = 80;
+const LOGS_LIVE_FALLBACK_POLL_MS = 15000;
+const LOGS_LIVE_DISCONNECTED_POLL_MS = 1500;
+const LOGS_DISK_SAVER_POLL_MS = 5000;
 
 /** 请求量排名缓存的账号作用域：换用户就换一份，不把上一个用户的排名带过来。 */
 function trafficRankScopeOf(auth: AdminAuthStatus | null): string {
@@ -466,7 +479,13 @@ function App() {
   const logsAnchorRef = useRef<{ key: string; top: number } | null>(null);
   const logsFreshTimerRef = useRef(0);
   const logsPollInFlightRef = useRef(false);
+  const logsPollQueuedRef = useRef(false);
   const logsTotalRef = useRef(0);
+  const [logsRefreshMode, setLogsRefreshMode] = useState<LogsRefreshMode>(() => readLogsRefreshMode(uiCacheScope(bootSession.auth)));
+  const logsRefreshModeRef = useRef<LogsRefreshMode>(logsRefreshMode);
+  const [logsStreamStatus, setLogsStreamStatus] = useState<'connected' | 'reconnecting' | 'paused'>(() =>
+    readLogsRefreshMode(uiCacheScope(bootSession.auth)) === 'realtime' ? 'reconnecting' : 'paused'
+  );
   // 「跟随今天」：默认/点「今天」/点选当日时为 true。跨午夜后侧边栏再进本页会滚到新的今天，
   // 不必整页刷新。用户选了历史单日、多日区间或清除日期后为 false，不再自动改日期。
   const logsFollowTodayRef = useRef(true);
@@ -509,6 +528,12 @@ function App() {
   // 量页容量的函数：表格节点挂载时由 ref 回调触发（见 .log-table 的 ref）。
   const measureLogsPageSizeRef = useRef<(() => void) | null>(null);
   const logsTableRef = useRef<HTMLDivElement | null>(null);
+  // 记录当前外部容器尺寸下的页容量尝试历史，防止混合行高/滚动条触发 ResizeObserver 来回震荡。
+  const logsPageSizeHistoryRef = useRef<LogsPageSizeHistory>({ layoutKey: '', seen: [LOGS_PAGE_SIZE] });
+  const prevLogsFilterSigRef = useRef('');
+  useEffect(() => {
+    logsRefreshModeRef.current = logsRefreshMode;
+  }, [logsRefreshMode]);
   const [logsDateOpen, setLogsDateOpen] = useState(false);
   const [logsAdvancedOpen, setLogsAdvancedOpen] = useState(false);
   const logsDateRef = useRef<HTMLDivElement | null>(null);
@@ -623,6 +648,13 @@ function App() {
   const [backendReconnecting, setBackendReconnecting] = useState(false);
   const [authStatus, setAuthStatus] = useState<AdminAuthStatus | null>(() => bootSession.auth);
   const [logsColumnLayout, setLogsColumnLayout, logsColumnScope] = useTrafficLogColumnLayout(authStatus ? uiCacheScope(authStatus) : undefined);
+  // 登录态切换或刷新时同步对应账号的日志刷新模式偏好。
+  useEffect(() => {
+    const mode = readLogsRefreshMode(uiCacheScope(authStatus));
+    logsRefreshModeRef.current = mode;
+    setLogsRefreshMode(mode);
+    setLogsStreamStatus(mode === 'realtime' ? 'reconnecting' : 'paused');
+  }, [authStatus?.userId, authStatus?.username, authStatus?.authenticated]);
   // 角色判断只依赖 authStatus；提前声明，Provider 分组筛选的 useMemo 也要用。
   const isNormalUser = Boolean(authStatus?.authenticated && authStatus.role === 'user');
   const isAdminUser = Boolean(authStatus?.authenticated && authStatus.role === 'admin');
@@ -1908,7 +1940,9 @@ function App() {
   }, [activeNav, rtkStatsDays]);
 
   // 日志每页条数按可用高度算：拿不到表格（还没渲染）就沿用上次的值。
-  // 只在数值真的变了才 setState，避免 ResizeObserver 与重渲染互相触发。
+  // 用 rAF + 防抖合并 ResizeObserver，并结合外部容器布局签名做震荡守卫（resolveNextLogsPageSize），
+  // 彻底杜绝「页容量变化 -> 混合行高/滚动条/决策面板高度变化 -> 再次触发 ResizeObserver」的死循环抖动。
+  const logsColumnLayoutKey = logsColumnLayout.map((col) => `${col.id}:${col.visible ? 1 : 0}`).join(',');
   useEffect(() => {
     if (activeNav !== 'traffic-tokens') return;
     // 窄屏（<901px）不锁卡片高度，表体高度由内容决定——量它会越量越大，直接跳过。
@@ -1916,13 +1950,19 @@ function App() {
     let observer: ResizeObserver | null = null;
     let observed: Element[] = [];
     let retry = 0;
+    let debounceTimer = 0;
+    let rafId = 0;
     let tries = 0;
-    const measure = () => {
+    let disposed = false;
+
+    const runMeasure = () => {
+      if (disposed) return;
       const host = logsTableRef.current;
       if (!host) return;
-      observer ??= new ResizeObserver(() => measure());
-      // 表体高度变化（调度决策块出现、窗口缩放）要重新算：观察表格与滚动容器本身。
-      const targets = [host, host.querySelector('.tlog-scroll')].filter((el): el is Element => Boolean(el));
+      observer ??= new ResizeObserver(() => scheduleMeasure(true));
+      // 观察外层面板与表格宿主：避免因表格内容变动引起的滚动条瞬态变化反复触发。
+      const panel = host.closest('.traffic-panel');
+      const targets = [panel, host].filter((el): el is Element => Boolean(el));
       for (const el of observed) if (!targets.includes(el)) observer.unobserve(el);
       for (const el of targets) if (!observed.includes(el)) observer.observe(el);
       observed = targets;
@@ -1934,7 +1974,7 @@ function App() {
         // 首屏还在加载态、表体没铺开：稍后再量。空列表永远量不到行，重试要封顶。
         if (++tries > 20) return;
         window.clearTimeout(retry);
-        retry = window.setTimeout(measure, 400);
+        retry = window.setTimeout(() => scheduleMeasure(false), 400);
         return;
       }
       // 有新行还在进场动画时跳过重测，避免高度波动把正在进场的行整表替换掉。
@@ -1948,25 +1988,55 @@ function App() {
       const avail = scroller.clientHeight - headHeight;
       if (rowHeight <= 0 || avail <= 0) return;
       // 下限只保证表里有两三行，屏幕矮时宁可少几行也不能把行裁在卡片底部。
-      const next = Math.min(200, Math.max(5, Math.floor(avail / rowHeight)));
-      if (next === pageSizeRef.current) return;
-      pageSizeRef.current = next;
-      setLogsPageSize(next);
+      const candidate = Math.min(200, Math.max(5, Math.floor(avail / rowHeight)));
+      const panelRect = (panel || host).getBoundingClientRect();
+      const layoutKey = buildLogsPageSizeLayoutKey({
+        panelWidth: panelRect.width,
+        panelHeight: panelRect.height,
+        advancedOpen: logsAdvancedOpen,
+        decisionOpen: decisionPanelOpen,
+        columnsKey: logsColumnLayoutKey,
+      });
+      const resolved = resolveNextLogsPageSize({
+        current: pageSizeRef.current,
+        candidate,
+        layoutKey,
+        history: logsPageSizeHistoryRef.current,
+      });
+      logsPageSizeHistoryRef.current = resolved.history;
+      if (resolved.next === pageSizeRef.current) return;
+      pageSizeRef.current = resolved.next;
+      setLogsPageSize(resolved.next);
     };
-    measureLogsPageSizeRef.current = measure;
-    measure();
+
+    const scheduleMeasure = (debounced: boolean) => {
+      if (disposed) return;
+      window.clearTimeout(debounceTimer);
+      window.cancelAnimationFrame(rafId);
+      if (debounced) {
+        debounceTimer = window.setTimeout(() => {
+          rafId = window.requestAnimationFrame(runMeasure);
+        }, 120);
+      } else {
+        rafId = window.requestAnimationFrame(runMeasure);
+      }
+    };
+
+    measureLogsPageSizeRef.current = () => scheduleMeasure(false);
+    scheduleMeasure(false);
     return () => {
+      disposed = true;
       window.clearTimeout(retry);
+      window.clearTimeout(debounceTimer);
+      window.cancelAnimationFrame(rafId);
       observer?.disconnect();
       measureLogsPageSizeRef.current = null;
     };
     // 表格挂载由 ref 回调再量一次：直接打开 /traffic-tokens 时整页要先过启动闸，
     // 挂载发生在之后的某次提交里，只靠这里执行一次会错过。
-    // 注意不要把 logsPageSize 放进依赖：它会让「改了每页条数 → 重挂
-    // ResizeObserver → 立刻再量一次」形成反馈环。行高混合（单行/双行 Provider）
-    // 时两次中位数会来回翻转，pageSize 随之反复变、整表反复重取，肉眼就是
-    // 行疯狂抖动。容器尺寸变化交给下面的 ResizeObserver 即可。
-  }, [activeNav, logsAdvancedOpen, logsFetchedOnce]);
+    // 注意不要把 logsPageSize 放进依赖；同时借助 logsPageSizeHistoryRef 锁定同一外部尺寸下
+    // 已试过的条数，彻底避免行高混合或决策面板高度变化导致的疯狂抖动。
+  }, [activeNav, logsAdvancedOpen, decisionPanelOpen, logsFetchedOnce, logsColumnLayoutKey]);
 
   useEffect(() => {
     if (activeNav !== 'traffic-tokens') return;
@@ -1983,10 +2053,13 @@ function App() {
     // 按钮调用 refreshLogs(n)，避免 setLogsPage → effect → 再拉 的循环。
     logsSnapshotBeforeIdRef.current = 0;
     logsSnapshotBeforeTimeRef.current = '';
+    const filterSig = `${logsStatusFilter}|${effectiveFrom}|${effectiveTo}|${logsApiKeyName.trim()}|${logsProviderFilter}|${logsOwnerFilter}|${logsUsageTarget?.type || ''}:${logsUsageTarget?.value || ''}`;
+    const onlyPageSizeChanged = prevLogsFilterSigRef.current === filterSig && logsItemsRef.current.length > 0;
+    prevLogsFilterSigRef.current = filterSig;
     const scope = uiCacheScope(authStatusRef.current);
     const kind = `logs:p1:s${logsStatusFilter}:f${effectiveFrom}:t${effectiveTo}:k${logsApiKeyName.trim()}:pv${logsProviderFilter}:u${logsOwnerFilter}:target${logsUsageTarget?.type || ''}:${logsUsageTarget?.value || ''}`;
     const cached = readUICache<{ items: LogEntry[]; total: number; page: number; fetchedAt?: string }>(scope, kind);
-    if (cached?.items?.length) {
+    if (!onlyPageSizeChanged && cached?.items?.length) {
       setLogs(cached.items);
       setLogsTotal(cached.total || cached.items.length);
       setLogsFetchedOnce(true);
@@ -1996,35 +2069,92 @@ function App() {
       }
     }
     if (logsPageRef.current !== 1) setLogsPage(1);
-    void refreshLogs(1, effectiveFrom, effectiveTo, { silent: Boolean(cached?.items?.length) });
+    void refreshLogs(1, effectiveFrom, effectiveTo, { silent: onlyPageSizeChanged || Boolean(cached?.items?.length) });
   }, [activeNav, logsStatusFilter, logsFrom, logsTo, logsApiKeyName, logsProviderFilter, logsOwnerFilter, logsUsageTarget, logsPageSize]);
 
-  // 仅第 1 页自动轮询；翻到第 2 页及以后立刻停表，绝不自动刷新。
+  // 仅第 1 页实时更新；翻到第 2 页及以后立刻断开并停表，绝不自动刷新。
   // 第 1 页走增量追加（见 pollNewLogs）：新行插到表头，已有的行原地不动。
   //
-  // 这里刻意不做「页面是否可见/是否有焦点」的判断：document.hasFocus() 在副屏、
-  // 内嵌 Electron 浏览器里恒为 false，visibilityState 也可能在窗口被判定遮挡时
-  // 变 hidden（线上实测：页面明明开着，45 秒里一个 /__logs 都没发），实时日志
-  // 于是整个停摆，看着和没做实时一样。这条请求便宜（本地 SQLite 索引查询），
-  // 后台标签页浏览器本来就会把定时器节流到 1 次/分钟，不值得为省这点算力
-  // 再赌一个不可靠的环境信号。
+  // realtime 模式下优先订阅 GET /__logs/stream SSE 唤醒（请求一完成即刻增量拉取，
+  // 无新请求时不刷盘不查库），并保留宽松兜底定时器防止代理断流；
+  // disk_saver 模式下关闭 SSE 并以 5s + noFlush=1 轮询已落盘数据，保住 60s 攒批写盘健康。
   useEffect(() => {
     if (activeNav !== 'traffic-tokens') return;
-    if (logsPage !== 1) return;
-    const tick = () => {
-      if (logsPageRef.current !== 1) return;
+    if (logsPage !== 1) {
+      setLogsStreamStatus(logsRefreshMode === 'realtime' ? 'reconnecting' : 'paused');
+      return;
+    }
+
+    if (logsRefreshMode === 'disk_saver') {
+      setLogsStreamStatus('paused');
+      const tickDiskSaver = () => {
+        if (logsPageRef.current !== 1 || logsRefreshModeRef.current !== 'disk_saver') return;
+        void pollNewLogs(undefined, undefined, { noFlush: true });
+      };
+      const timer = window.setInterval(tickDiskSaver, LOGS_DISK_SAVER_POLL_MS);
+      window.addEventListener('focus', tickDiskSaver);
+      document.addEventListener('visibilitychange', tickDiskSaver);
+      return () => {
+        window.clearInterval(timer);
+        window.removeEventListener('focus', tickDiskSaver);
+        document.removeEventListener('visibilitychange', tickDiskSaver);
+      };
+    }
+
+    let source: EventSource | null = null;
+    let coalesceTimer = 0;
+    let fallbackTimer = 0;
+    let disposed = false;
+
+    const triggerImmediate = () => {
+      if (disposed || logsPageRef.current !== 1 || logsRefreshModeRef.current !== 'realtime') return;
       void pollNewLogs();
     };
-    const timer = window.setInterval(tick, LOGS_LIVE_POLL_MS);
-    // 切回本页立刻补一次，不用等下一个 5 秒周期，也补上后台期间空过的窗口。
-    window.addEventListener('focus', tick);
-    document.addEventListener('visibilitychange', tick);
-    return () => {
-      window.clearInterval(timer);
-      window.removeEventListener('focus', tick);
-      document.removeEventListener('visibilitychange', tick);
+
+    const scheduleCoalesced = () => {
+      if (disposed || coalesceTimer) return;
+      coalesceTimer = window.setTimeout(() => {
+        coalesceTimer = 0;
+        triggerImmediate();
+      }, LOGS_LIVE_REALTIME_COALESCE_MS);
     };
-  }, [activeNav, logsPage, logsStatusFilter, logsFrom, logsTo, logsApiKeyName, logsProviderFilter, logsOwnerFilter, logsUsageTarget]);
+
+    const armFallbackTimer = (ms: number) => {
+      window.clearInterval(fallbackTimer);
+      fallbackTimer = window.setInterval(triggerImmediate, ms);
+    };
+
+    setLogsStreamStatus('reconnecting');
+    armFallbackTimer(LOGS_LIVE_DISCONNECTED_POLL_MS);
+
+    if (typeof EventSource !== 'undefined') {
+      source = new EventSource(`${API_BASE}/__logs/stream`, { withCredentials: true });
+      source.onopen = () => {
+        if (disposed) return;
+        setLogsStreamStatus('connected');
+        armFallbackTimer(LOGS_LIVE_FALLBACK_POLL_MS);
+        triggerImmediate();
+      };
+      source.addEventListener('log', scheduleCoalesced);
+      source.onerror = () => {
+        if (disposed) return;
+        setLogsStreamStatus('reconnecting');
+        armFallbackTimer(LOGS_LIVE_DISCONNECTED_POLL_MS);
+      };
+    }
+
+    window.addEventListener('focus', triggerImmediate);
+    document.addEventListener('visibilitychange', triggerImmediate);
+    return () => {
+      disposed = true;
+      window.clearTimeout(coalesceTimer);
+      window.clearInterval(fallbackTimer);
+      source?.removeEventListener('log', scheduleCoalesced);
+      source?.close();
+      window.removeEventListener('focus', triggerImmediate);
+      document.removeEventListener('visibilitychange', triggerImmediate);
+    };
+  }, [activeNav, logsPage, logsRefreshMode, logsStatusFilter, logsFrom, logsTo, logsApiKeyName, logsProviderFilter, logsOwnerFilter, logsUsageTarget]);
 
   // 表里的行同步进 ref：增量轮询按它去重，不用等 React 状态落地。
   useEffect(() => {
@@ -2343,12 +2473,24 @@ function App() {
     }
   }
 
-  function buildLogsQueryParams(page: number, includeBodies = false, fromOverride?: string, toOverride?: string, apiKeyNameOverride?: string) {
+  /** 切换并持久化 API 日志刷新模式；切到实时低延迟时立即补拉并刷新缓冲日志。 */
+  function updateLogsRefreshMode(nextMode: LogsRefreshMode) {
+    writeLogsRefreshMode(nextMode, uiCacheScope(authStatusRef.current));
+    logsRefreshModeRef.current = nextMode;
+    setLogsRefreshMode(nextMode);
+    setLogsStreamStatus(nextMode === 'realtime' ? 'reconnecting' : 'paused');
+    if (nextMode === 'realtime' && activeNav === 'traffic-tokens' && logsPageRef.current === 1) {
+      void pollNewLogs();
+    }
+  }
+
+  function buildLogsQueryParams(page: number, includeBodies = false, fromOverride?: string, toOverride?: string, apiKeyNameOverride?: string, noFlush = false) {
     const params = new URLSearchParams();
     params.set('page', String(page));
     params.set('pageSize', String(pageSizeRef.current));
     params.set('status', logsStatusFilter);
     if (includeBodies) params.set('includeBodies', '1');
+    if (noFlush) params.set('noFlush', '1');
     // 日历选完立即刷新时 state 尚未生效，需显式传入新区间
     const from = fromOverride !== undefined ? fromOverride : logsFrom;
     const to = toOverride !== undefined ? toOverride : logsTo;
@@ -2457,11 +2599,15 @@ function App() {
     return () => window.clearTimeout(logsFreshTimerRef.current);
   }, [logsFreshAnimations]);
 
-  async function pollNewLogs(fromOverride?: string, toOverride?: string) {
-    if (logsPageRef.current !== 1 || logsPollInFlightRef.current) return;
+  async function pollNewLogs(fromOverride?: string, toOverride?: string, opts?: { noFlush?: boolean }) {
+    if (logsPageRef.current !== 1) return;
+    if (logsPollInFlightRef.current) {
+      if (!opts?.noFlush) logsPollQueuedRef.current = true;
+      return;
+    }
     logsPollInFlightRef.current = true;
     const gen = logsFetchGenRef.current;
-    const params = buildLogsQueryParams(1, false, fromOverride, toOverride);
+    const params = buildLogsQueryParams(1, false, fromOverride, toOverride, undefined, opts?.noFlush === true);
     // 多要一些：页面矮时一屏只有 5~10 行，一次来了几条也能全部接住。
     params.set('pageSize', String(Math.max(pageSizeRef.current, 25)));
     try {
@@ -2519,6 +2665,12 @@ function App() {
       /* 轮询失败保持现状，不打扰用户 */
     } finally {
       logsPollInFlightRef.current = false;
+      if (logsPollQueuedRef.current) {
+        logsPollQueuedRef.current = false;
+        if (logsPageRef.current === 1 && logsRefreshModeRef.current === 'realtime') {
+          void pollNewLogs(fromOverride, toOverride);
+        }
+      }
     }
   }
 
@@ -4726,23 +4878,32 @@ function App() {
   //
   // 走专用接口而不是 Provider 全量保存：那条路径是增量 PATCH，int 的零值分不清
   // 「没传」和「清空」，而清空恰恰是这里必须能表达的一件事。
-  async function saveModelContext(providerID: string, modelId: string, contextLength: number): Promise<boolean> {
+  async function saveModelBudgets(providerID: string, modelId: string, budgets: { contextLength?: number; maxOutputTokens?: number }): Promise<boolean> {
     setModelContextSaving(true);
     try {
       const response = await fetch(`${API_BASE}/__providers/${encodeURIComponent(providerID)}/model-context`, {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: modelId, contextLength }),
+        body: JSON.stringify({ model: modelId, ...budgets }),
       });
       if (!response.ok) throw new Error(await response.text());
-      showToast(contextLength > 0
-        ? `已把 ${modelId} 的上下文窗口设为 ${contextLength.toLocaleString()}`
-        : `已把 ${modelId} 的上下文窗口改回自动`);
+      const notices: string[] = [];
+      if (budgets.contextLength !== undefined) {
+        notices.push(budgets.contextLength > 0
+          ? `上下文窗口 ${budgets.contextLength.toLocaleString()}`
+          : '上下文窗口改回自动');
+      }
+      if (budgets.maxOutputTokens !== undefined) {
+        notices.push(budgets.maxOutputTokens > 0
+          ? `最大输出上限 ${budgets.maxOutputTokens.toLocaleString()}`
+          : '最大输出上限改回自动');
+      }
+      showToast(`已保存 ${modelId}：${notices.join('，')}`);
       await refreshState(false);
       return true;
     } catch (error) {
-      showToast(`保存上下文窗口失败：${String(error)}`);
+      showToast(`保存模型上限设置失败：${String(error)}`);
       return false;
     } finally {
       setModelContextSaving(false);
@@ -7356,6 +7517,7 @@ function App() {
                         <th>能力特性</th>
                         <th>协议类型</th>
                         <th>上下文长度</th>
+                        <th>最大输出</th>
                         <th>状态</th>
                         <th style={{ textAlign: 'right' }}>操作</th>
                       </tr>
@@ -7397,6 +7559,12 @@ function App() {
                             <td><Badge tone={model.nativeProtocol ? 'blue' : 'slate'} title={model.nativeProtocol ? '模型级原生协议硬绑定' : '按 Provider 与模型名自动选择'}>{protocolLabel(model.nativeProtocol || model.protocol)}</Badge></td>
                             <td className="model-ctx-cell">
                               <ModelContextCell
+                                model={model}
+                                onEdit={canDo('providers.edit') ? () => setModelContextTarget({providerId: model.providerId, modelId: model.id, mergedCount: (model as MergedModel).providers?.length || 1}) : undefined}
+                              />
+                            </td>
+                            <td className="model-ctx-cell">
+                              <ModelMaxOutputCell
                                 model={model}
                                 onEdit={canDo('providers.edit') ? () => setModelContextTarget({providerId: model.providerId, modelId: model.id, mergedCount: (model as MergedModel).providers?.length || 1}) : undefined}
                               />
@@ -7485,6 +7653,12 @@ function App() {
                                 onEdit={canDo('providers.edit') ? () => setModelContextTarget({providerId: model.providerId, modelId: model.id, mergedCount: (model as MergedModel).providers?.length || 1}) : undefined}
                               />
                             </span>
+                            <span>
+                              最大输出 <ModelMaxOutputCell
+                                model={model}
+                                onEdit={canDo('providers.edit') ? () => setModelContextTarget({providerId: model.providerId, modelId: model.id, mergedCount: (model as MergedModel).providers?.length || 1}) : undefined}
+                              />
+                            </span>
                             <span title={model.nativeProtocol ? '模型级原生协议硬绑定' : '按 Provider 与模型名自动选择'}>{protocolLabel(model.nativeProtocol || model.protocol)}</span>
                           </div>
                         </div>
@@ -7515,7 +7689,35 @@ function App() {
                     全链路请求追踪与流量审计：支持按时间段、状态码、密钥及 Provider 筛选；展示首字延迟（TTFT）与各阶段耗时。
                   </p>
                 </div>
-                <TrafficLogColumnSettings key={logsColumnScope} layout={logsColumnLayout} onChange={setLogsColumnLayout} />
+                <div className="panel-header-actions">
+                  <div className="usage-segmented-toggle traffic-live-mode-toggle" role="group" aria-label="日志刷新模式">
+                    <button
+                      type="button"
+                      className={logsRefreshMode === 'realtime' ? 'active' : ''}
+                      title="实时低延迟：订阅服务端日志唤醒流，请求完成即刻刷新显示（无新请求不写盘）"
+                      onClick={() => updateLogsRefreshMode('realtime')}
+                    >
+                      实时低延迟
+                    </button>
+                    <button
+                      type="button"
+                      className={logsRefreshMode === 'disk_saver' ? 'active' : ''}
+                      title="护盘节流：每 5 秒轮询已落盘日志且不强制刷盘，保留 60 秒攒批以减少磁盘写入"
+                      onClick={() => updateLogsRefreshMode('disk_saver')}
+                    >
+                      护盘节流
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    className="mini-btn"
+                    title="立即落盘并刷新当前页日志"
+                    onClick={() => void refreshLogs(logsPageRef.current)}
+                  >
+                    立即刷新
+                  </button>
+                  <TrafficLogColumnSettings key={logsColumnScope} layout={logsColumnLayout} onChange={setLogsColumnLayout} />
+                </div>
               </div>
 
               {/* 筛选条：日志页的主人是日志本身，所以这里只占两行——一行「搜索 + 日期
@@ -7683,6 +7885,20 @@ function App() {
                     ) : null}
                   </span>
                   <span className="traffic-status-meta">
+                    {logsPage === 1 ? (
+                      <>
+                        <i
+                          className={`traffic-live-dot${logsRefreshMode === 'disk_saver' ? ' paused' : logsStreamStatus === 'reconnecting' ? ' reconnecting' : ''}`}
+                          aria-hidden="true"
+                        />
+                        {logsRefreshMode === 'disk_saver'
+                          ? '护盘节流'
+                          : logsStreamStatus === 'connected'
+                            ? '实时推送'
+                            : '轮询兜底'}
+                        {' · '}
+                      </>
+                    ) : null}
                     {dataFetchedAt ? <>更新于 {dataFetchedAt.toLocaleTimeString()} · </> : null}
                     第 {logsPage} / {Math.max(1, Math.ceil(logsTotal / logsPageSize))} 页
                   </span>
@@ -7804,7 +8020,7 @@ function App() {
                   measureLogsPageSizeRef.current?.();
                 }}
               >
-                {logsLoading || !logsFetchedOnce ? (
+                {!logsFetchedOnce || (logsLoading && logs.length === 0) ? (
                   <div className="empty-state">加载流量日志中…</div>
                 ) : logs.length === 0 ? (
                   <div className="empty-state">暂无流量日志。运行路由测试或真实转发请求后会记录。</div>
@@ -9506,7 +9722,7 @@ function App() {
             isAdmin={!isNormalUser}
             mergedCount={modelContextTarget.mergedCount || 1}
             busy={modelContextSaving}
-            onSave={(contextLength) => saveModelContext(modelContextTarget.providerId, modelContextTarget.modelId, contextLength)}
+            onSave={(budgets) => saveModelBudgets(modelContextTarget.providerId, modelContextTarget.modelId, budgets)}
             onSaveNativeProtocol={(nativeProtocol) => saveModelNativeProtocol(modelContextTarget.providerId, modelContextTarget.modelId, nativeProtocol)}
             onPriceSaved={(message) => {
               showToast(message);
@@ -9571,16 +9787,16 @@ function App() {
                                   <span className="model-id-copy-hint" aria-hidden="true">📋</span>
                                 </div>
                                 {modelAlias(model) ? <span className="model-id-alias">{modelAlias(model)}</span> : null}
-                                {model.contextLength || model.maxOutputTokens ? (
+                                {model.contextLength || declaredModelMaxOutputTokens(model) ? (
                                   <span className="fetched-model-inline-meta">
                                     {model.contextLength ? <span>上下文 {model.contextLength.toLocaleString()}</span> : null}
-                                    {model.maxOutputTokens ? <span>输出 {model.maxOutputTokens.toLocaleString()}</span> : null}
+                                    {declaredModelMaxOutputTokens(model) ? <span>输出 {declaredModelMaxOutputTokens(model).toLocaleString()}</span> : null}
                                   </span>
                                 ) : null}
                               </td>
                               <td><div className="model-tags-row">{hasPrice ? <ModelPriceTags model={model} /> : <span className="fetched-model-empty">—</span>}</div></td>
                               <td className="model-ctx-cell">{model.contextLength ? model.contextLength.toLocaleString() : '—'}</td>
-                              <td className="model-ctx-cell">{model.maxOutputTokens ? model.maxOutputTokens.toLocaleString() : '—'}</td>
+                              <td className="model-ctx-cell">{declaredModelMaxOutputTokens(model) ? declaredModelMaxOutputTokens(model).toLocaleString() : '—'}</td>
                               <td style={{ textAlign: 'right' }}>
                                 <CopyButton value={model.id} label="复制" toastContent={`已复制模型 ID：${model.id}`} />
                               </td>

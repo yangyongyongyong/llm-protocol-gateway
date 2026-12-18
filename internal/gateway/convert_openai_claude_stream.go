@@ -176,7 +176,7 @@ func streamOpenAIChatToClaudeEvents(w http.ResponseWriter, reader io.Reader, mod
 		if value, ok := chunk["model"].(string); ok && strings.TrimSpace(value) != "" {
 			resolvedModel = value
 		}
-		if chunkUsage := ParseOpenAIUsage([]byte(payload)); chunkUsage.InputTokens > 0 || chunkUsage.OutputTokens > 0 {
+		if chunkUsage := ParseOpenAIUsage([]byte(payload)); chunkUsage.InputTokens > 0 || chunkUsage.OutputTokens > 0 || chunkUsage.CacheTokens > 0 || chunkUsage.CacheWriteTokens > 0 {
 			usage = chunkUsage
 		}
 
@@ -331,12 +331,15 @@ func streamOpenAIChatToClaudeEvents(w http.ResponseWriter, reader io.Reader, mod
 	var stopSequenceValue any
 	stopReason, stopSequenceValue = claudeStopReasonWithSequence(stopReason, visibleText, clientStopSequences)
 	claudeUsage := map[string]any{"output_tokens": usage.OutputTokens}
-	if usage.InputTokens > 0 || usage.CacheTokens > 0 {
-		// Anthropic clients expect input_tokens to exclude cache hits.
-		claudeUsage["input_tokens"] = claudeExclusiveInputTokens(usage, 0)
+	if usage.InputTokens > 0 || usage.CacheTokens > 0 || usage.CacheWriteTokens > 0 {
+		// Anthropic clients expect input_tokens to exclude cache hits and cache creation.
+		claudeUsage["input_tokens"] = claudeExclusiveInputTokens(usage, usage.CacheWriteTokens)
 	}
 	if usage.CacheTokens > 0 {
 		claudeUsage["cache_read_input_tokens"] = usage.CacheTokens
+	}
+	if usage.CacheWriteTokens > 0 {
+		claudeUsage["cache_creation_input_tokens"] = usage.CacheWriteTokens
 	}
 	if err := writeClaudeSSE(w, "message_delta", map[string]any{
 		"type":  "message_delta",

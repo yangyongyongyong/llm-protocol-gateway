@@ -1078,8 +1078,13 @@ func traeLimit(askedNew, askedOld *int, provider domain.Provider, model string) 
 
 func traeModelMaxOutput(provider domain.Provider, model string) int {
 	for _, item := range provider.Models {
-		if strings.EqualFold(item.ID, strings.TrimSpace(model)) && item.MaxOutputTokens > 0 {
-			return item.MaxOutputTokens
+		if strings.EqualFold(item.ID, strings.TrimSpace(model)) {
+			if item.MaxOutputTokensOverride > 0 {
+				return item.MaxOutputTokensOverride
+			}
+			if item.MaxOutputTokens > 0 {
+				return item.MaxOutputTokens
+			}
 		}
 	}
 	return 0

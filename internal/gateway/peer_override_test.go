@@ -312,6 +312,9 @@ func TestParseModelsResponseReadsOpenCodeLimitContext(t *testing.T) {
 	if models[1].ContextLength != 1050000 {
 		t.Fatalf("gpt-5.6-luna ContextLength = %d, want 1050000", models[1].ContextLength)
 	}
+	if models[0].MaxOutputTokens != 384000 || models[1].MaxOutputTokens != 128000 {
+		t.Fatalf("parsed MaxOutputTokens = (%d, %d), want (384000, 128000)", models[0].MaxOutputTokens, models[1].MaxOutputTokens)
+	}
 }
 
 // TestPeerOverrideFailureDoesNotPoisonDownstreamGateway 验证：

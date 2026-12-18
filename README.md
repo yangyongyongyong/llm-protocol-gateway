@@ -23,7 +23,7 @@
 
 ## 它解决什么问题
 
-- **协议对不上**：客户端只会说 OpenAI Chat，上游只给 Claude / Gemini / Responses —— 网关按协议矩阵做直转或两跳转换，转换逻辑统一沉淀在网关。
+- **协议对不上**：客户端只会说 OpenAI Chat，上游只给 Claude / Gemini / Responses —— 网关按 12 条协议矩阵全部做 1-hop 直接转换，转换逻辑统一沉淀在网关。
 - **账号很分散**：官方 API Key、Claude/ChatGPT/Cursor 订阅、Qoder/Trae/ZCode/WorkBuddy 等账号，统一成同一套 Provider 与密钥体系。
 - **总要手工切**：一个上游限流、封号、掉线，整条链路就断 —— 网关带备选链、冷却、回切探测与会话粘性。
 - **花了多少说不清**：按模型配置价格表，逐请求记账到微美元，配合每密钥额度与用量分析，把成本和配额都摊在明面上。
@@ -68,6 +68,8 @@ OpenAI Chat、OpenAI Responses、Claude、Gemini 四个端点集中展示，附�
 
 点右上角「列设置」可勾选要显示的列，拖动把手或点上下箭头调整表格从左到右的顺序；至少保留一列。「恢复默认」会还原全部列及其原始顺序。修改立即生效，同一账号在当前浏览器或桌面端刷新后仍保留，只影响列表展示，不改变请求日志内容和记录规则。
 
+右上角同时提供「实时低延迟 / 护盘节流」刷新模式切换与「立即刷新」按钮：默认「实时低延迟」通过 `GET /__logs/stream` SSE 在请求完成后立即增量显示新日志（无新请求时不产生刷盘与查询）；切换到「护盘节流」则改为低频轮询且后台轮询不强制刷盘（`noFlush=1`），保持 60 秒攒批落盘以减少磁盘写入。
+
 输入 Provider 支持管理员侧分组：分组只用于归类、筛选和批量移动，不影响 Provider 可见性或用户授权；普通用户仍由用户在「用户管理」中直接分配具体 Provider。详见 [Provider 分组](docs/provider-groups.md)。
 
 ![API 日志](docs/images/traffic-logs.png)
@@ -101,7 +103,7 @@ OpenAI Chat、OpenAI Responses、Claude、Gemini 四个端点集中展示，附�
 | **Claude** | 转换 | 转换 | 透传 | 转换 |
 | **Gemini** | 转换 | 转换 | 转换 | 透传 |
 
-- 协议相同直接透传，不同则按协议矩阵转换；Gemini 出站复用 Chat 中间表示，但工具调用、thinking signature、图像与流式终止帧都有回归测试覆盖。Responses→Gemini 的签名/工具元数据按 Provider + Session 保存，真实 Gemini `functionCall.id` 会逐字保留；`previous_response_id` 只带工具结果时会从 shadow 整组补回对应的并行 function call，避免跨会话签名复用、孤儿 tool result 和并行调用被拆散。
+- 协议相同直接透传，不同则按四协议矩阵全部走 1-hop 直接转换（含 `Chat ↔ Gemini`、`Claude ↔ Gemini`、`Responses ↔ Gemini` 及 `Claude ↔ Responses`），完整保留缓存读写、工具调用、thinking signature、图像与流式终止帧，并均有回归测试覆盖。Responses→Gemini 的签名/工具元数据按 Provider + Session 保存，真实 Gemini `functionCall.id` 会逐字保留；`previous_response_id` 只带工具结果时会从 shadow 整组补回对应的并行 function call，避免跨会话签名复用、孤儿 tool result 和并行调用被拆散。
 - 自定义/本机 Gemini Provider 会收到网关的 `X-Gateway-Session-Id`，用于把同一运行时会话粘滞到签发签名的原后端的 pod 与 api-key；该内部标识不会发往公网 Gemini。Provider 只负责 Ocean 传输兼容，不删除签名、不展平工具历史。
 - 原签名后端不可用时，网关只对已经登记为旧签名后端的 `functionCall` / `functionResponse` 做一次“已完成”文本化并重试一次；恢复边界按会话保存，新产生的工具调用仍以结构化、真实 id 和签名继续回放，避免全历史永久展平导致工具循环。
 - 模型目录支持 `nativeProtocol` 硬绑定（`POST /__providers/{id}/model-protocol`，模型设置里也可选）。例如非 `gemini-*` 名称的模型显式绑定 `gemini` 后，无论客户端发 Responses/Chat/Claude/Gemini，网关都只走 Gemini 原生入口；协议失败时不会在同一 Provider 内回退到 Responses/Chat。

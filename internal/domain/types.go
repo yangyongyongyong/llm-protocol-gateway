@@ -898,9 +898,13 @@ type Model struct {
 	// 有了它，一条实际上真有 1M 的中转模型才能在 Claude Desktop / Claude Code
 	// 里被当成 1M 模型列出去（对端认 max_input_tokens >= 1e6，见
 	// gateway.desktopModelView）。
-	ContextOverride int  `json:"contextOverride,omitempty"`
-	MaxOutputTokens int  `json:"maxOutputTokens,omitempty"`
-	InMenu          bool `json:"inMenu"`
+	ContextOverride int `json:"contextOverride,omitempty"`
+	// MaxOutputTokens 记录上游声明或按模型推算的默认最大输出上限。
+	MaxOutputTokens int `json:"maxOutputTokens,omitempty"`
+	// MaxOutputTokensOverride 是运维给这个模型单独定的最大输出上限；0 = 没定，
+	// 按上游声明或模型推算值算。和 MaxOutputTokens 分开存，防止目录同步冲掉手动设置。
+	MaxOutputTokensOverride int  `json:"maxOutputTokensOverride,omitempty"`
+	InMenu                  bool `json:"inMenu"`
 	// Free and Rate are what the upstream charges for this model, read from its
 	// own listing: Rate is the credits multiple a request costs, RateWas the
 	// price struck through beside it while a discount runs (0: none), and Free

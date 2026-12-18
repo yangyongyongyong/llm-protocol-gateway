@@ -415,7 +415,7 @@ func parseClaudeUsageFromSSE(body []byte) TokenUsage {
 		case "message_delta":
 			if usageValue, ok := event["usage"].(map[string]any); ok {
 				parsed := parseClaudeUsageMap(usageValue)
-				if parsed.InputTokens > 0 || parsed.CacheTokens > 0 {
+				if parsed.InputTokens > 0 || parsed.CacheTokens > 0 || parsed.CacheWriteTokens > 0 {
 					usage.InputTokens = parsed.InputTokens
 					usage.CacheTokens = parsed.CacheTokens
 					if parsed.CacheWriteTokens > 0 {
@@ -473,12 +473,12 @@ func responsesUsageFromUsageMap(usageValue map[string]any) TokenUsage {
 	if details, ok := usageValue["input_tokens_details"].(map[string]any); ok {
 		cacheTokens = int64FromAny(details["cached_tokens"])
 	}
-	cacheCreation := int64(0)
+	cacheCreation := int64FromAny(usageValue["cache_creation_input_tokens"])
 	openCodeRead, openCodeWrite := openCodeUsageTokenCache(usageValue)
 	if cacheTokens == 0 && openCodeRead > 0 {
 		cacheTokens = openCodeRead
 	}
-	if openCodeWrite > 0 {
+	if cacheCreation == 0 && openCodeWrite > 0 {
 		cacheCreation = openCodeWrite
 	}
 	return (TokenUsage{
@@ -487,6 +487,39 @@ func responsesUsageFromUsageMap(usageValue map[string]any) TokenUsage {
 		CacheTokens:      cacheTokens,
 		CacheWriteTokens: cacheCreation,
 	}).withReportedZero(usageValue, "input_tokens", "output_tokens")
+}
+
+// responsesUsagePayload 将内部 TokenUsage 转换为 OpenAI Responses 协议的 usage 对象，
+// 始终携带 input_tokens_details.cached_tokens（含 0），并在存在缓存写入时透传 cache_creation_input_tokens。
+func responsesUsagePayload(usage TokenUsage) map[string]any {
+	out := map[string]any{
+		"input_tokens":         usage.InputTokens,
+		"output_tokens":        usage.OutputTokens,
+		"total_tokens":         usage.InputTokens + usage.OutputTokens,
+		"input_tokens_details": map[string]any{"cached_tokens": usage.CacheTokens},
+	}
+	if usage.CacheWriteTokens > 0 {
+		out["cache_creation_input_tokens"] = usage.CacheWriteTokens
+	}
+	return out
+}
+
+// openAIChatUsagePayload 将内部 TokenUsage 转换为 OpenAI Chat 协议的 usage 对象，
+// 同时透传缓存读取（prompt_tokens_details.cached_tokens、prompt_cache_hit_tokens）与缓存写入（cache_creation_input_tokens）。
+func openAIChatUsagePayload(usage TokenUsage) map[string]any {
+	out := map[string]any{
+		"prompt_tokens":     usage.InputTokens,
+		"completion_tokens": usage.OutputTokens,
+		"total_tokens":      usage.InputTokens + usage.OutputTokens,
+	}
+	if usage.CacheTokens > 0 {
+		out["prompt_cache_hit_tokens"] = usage.CacheTokens
+		out["prompt_tokens_details"] = map[string]any{"cached_tokens": usage.CacheTokens}
+	}
+	if usage.CacheWriteTokens > 0 {
+		out["cache_creation_input_tokens"] = usage.CacheWriteTokens
+	}
+	return out
 }
 
 // parseResponsesUsageFromSSE 按增量解析器的终态规则读完整报文，避免拿开场用量作结算。

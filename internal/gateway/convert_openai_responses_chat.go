@@ -905,14 +905,7 @@ func responsesToOpenAIChatResponse(responsesBody []byte, model string) ([]byte, 
 		}
 	}
 	usage := ParseResponsesUsage(responsesBody)
-	openAIUsage := map[string]any{
-		"prompt_tokens":     usage.InputTokens,
-		"completion_tokens": usage.OutputTokens,
-		"total_tokens":      usage.InputTokens + usage.OutputTokens,
-	}
-	if usage.CacheTokens > 0 {
-		openAIUsage["prompt_cache_hit_tokens"] = usage.CacheTokens
-	}
+	openAIUsage := openAIChatUsagePayload(usage)
 
 	finishReason := "stop"
 	if _, ok := assistantMessage["tool_calls"]; ok {
@@ -1043,11 +1036,7 @@ func openAIChatToResponsesResponseWithTools(chatBody []byte, model string, toolC
 		"model":       firstNonEmpty(model, stringValue(payload["model"])),
 		"output_text": text,
 		"output":      output,
-		"usage": map[string]any{
-			"input_tokens":  usage.InputTokens,
-			"output_tokens": usage.OutputTokens,
-			"total_tokens":  usage.InputTokens + usage.OutputTokens,
-		},
+		"usage":       responsesUsagePayload(usage),
 	}
 	if incompleteReason != "" {
 		response["incomplete_details"] = map[string]any{"reason": incompleteReason}

@@ -280,3 +280,140 @@ func TestModelContextOverrideRejectsBadInput(t *testing.T) {
 		t.Fatalf("a rejected request still wrote %d", got)
 	}
 }
+
+func setModelMaxOutput(t *testing.T, server *Server, providerID, model string, n int) *httptest.ResponseRecorder {
+	t.Helper()
+	body, _ := json.Marshal(map[string]any{"model": model, "maxOutputTokens": n})
+	request := httptest.NewRequest(http.MethodPost, "/__providers/"+providerID+"/model-context", strings.NewReader(string(body)))
+	request.SetPathValue("id", providerID)
+	recorder := httptest.NewRecorder()
+	server.handleSetProviderModelContext(recorder, request)
+	return recorder
+}
+
+// TestModelMaxOutputTokensPreservedAndOverridable 验证上游声明的最大输出不被
+// fillModelTokenBudgets 抹掉，同时模型级手动覆盖可生效于目录、压缩预留、Claude 与 Trae 链路，并在目录同步后保留。
+func TestModelMaxOutputTokensPreservedAndOverridable(t *testing.T) {
+	server := contextOverrideServer(t,
+		domain.Model{ID: "m1", ProviderID: "p1", Protocol: domain.ProtocolOpenAIChat, InMenu: true},
+	)
+	// 上游显式声明 output=32000 时，UpdateProviderModels 不能用启发式 65536 覆盖它。
+	body := []byte(`{"object":"list","data":[{"id":"m1","context_length":200000,"max_output_tokens":32000},{"id":"m2","context_length":1000000,"max_tokens":16384}]}`)
+	parsed, err := parseModelsResponse(body, domain.Provider{ID: "p1", Protocol: domain.ProtocolOpenAIChat})
+	if err != nil {
+		t.Fatalf("parseModelsResponse: %v", err)
+	}
+	if _, err := server.router.UpdateProviderModels("p1", parsed, "healthy"); err != nil {
+		t.Fatalf("UpdateProviderModels: %v", err)
+	}
+	m1 := modelByID(t, server.router.State(), "m1")
+	m2 := modelByID(t, server.router.State(), "m2")
+	if m1.MaxOutputTokens != 32_000 || m2.MaxOutputTokens != 16_384 {
+		t.Fatalf("upstream MaxOutputTokens lost: m1=%d m2=%d", m1.MaxOutputTokens, m2.MaxOutputTokens)
+	}
+	// modelContextBudget 必须按真实声明值 32000 预留，而不是按 200K 猜成 64000。
+	if _, reserve, ok := server.modelContextBudget("p1", "m1", nil); !ok || reserve != 32_000 {
+		t.Fatalf("modelContextBudget reserve = %d (ok=%v), want 32000", reserve, ok)
+	}
+
+	// 手动设置模型级最大输出上限，压过上游声明值。
+	if rec := setModelMaxOutput(t, server, "p1", "m1", 24_576); rec.Code != http.StatusOK {
+		t.Fatalf("set max output status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	m1 = modelByID(t, server.router.State(), "m1")
+	if m1.MaxOutputTokensOverride != 24_576 || m1.MaxOutputTokens != 32_000 {
+		t.Fatalf("override=%d auto=%d, want 24576 / 32000", m1.MaxOutputTokensOverride, m1.MaxOutputTokens)
+	}
+	if got := modelMaxOutputTokens(m1); got != 24_576 {
+		t.Fatalf("modelMaxOutputTokens = %d, want 24576", got)
+	}
+
+	// /v1/models 与 /anthropic/v1/models 都应体现手动覆盖值。
+	oaiData := getModels(t, server, "sk-gw", "curl/8.7.1")
+	foundOAI := false
+	for _, entry := range oaiData {
+		if entry["id"] == "m1" {
+			foundOAI = true
+			if got, _ := entry["max_output_tokens"].(float64); got != 24_576 {
+				t.Fatalf("/v1/models max_output_tokens = %v, want 24576", got)
+			}
+		}
+	}
+	if !foundOAI {
+		t.Fatalf("m1 missing from /v1/models: %v", oaiData)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/anthropic/v1/models", nil)
+	req.Header.Set("x-api-key", "sk-gw")
+	rec := httptest.NewRecorder()
+	server.handleClaudeModels(rec, req)
+	var claudeCatalog struct {
+		Data []struct {
+			ID        string `json:"id"`
+			MaxTokens int    `json:"max_tokens"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &claudeCatalog); err != nil {
+		t.Fatalf("decode claude models: %v", err)
+	}
+	foundClaude := false
+	for _, entry := range claudeCatalog.Data {
+		if entry.ID == "m1" {
+			foundClaude = true
+			if entry.MaxTokens != 24_576 {
+				t.Fatalf("/anthropic/v1/models max_tokens = %d, want 24576", entry.MaxTokens)
+			}
+		}
+	}
+	if !foundClaude {
+		t.Fatalf("m1 missing from /anthropic/v1/models")
+	}
+
+	// 校验 Claude 透传与重写逻辑：密钥覆盖 > 模型覆盖 > 上游声明。
+	provider, _ := server.router.ProviderByID("p1")
+	if got := effectiveClaudeMaxTokensForProviderModel(provider, "m1", 0); got != 24_576 {
+		t.Fatalf("effectiveClaudeMaxTokensForProviderModel = %d, want 24576", got)
+	}
+	if got := effectiveClaudeMaxTokensForProviderModel(provider, "m1", 12_000); got != 12_000 {
+		t.Fatalf("key override = %d, want 12000", got)
+	}
+	if got := effectiveClaudeMaxTokensForProviderModel(provider, "m2", 0); got != 16_384 {
+		t.Fatalf("m2 upstream max output = %d, want 16384", got)
+	}
+	if got := traeModelMaxOutput(provider, "m1"); got != 24_576 {
+		t.Fatalf("traeModelMaxOutput = %d, want 24576", got)
+	}
+	passthrough := applyClaudeMaxTokensOverrideForProvider([]byte(`{"model":"m1","max_tokens":4096}`), provider, 0)
+	if !strings.Contains(string(passthrough), `"max_tokens":24576`) {
+		t.Fatalf("passthrough override not applied: %s", passthrough)
+	}
+	untouched := applyClaudeMaxTokensOverrideForProvider([]byte(`{"model":"m2","max_tokens":4096}`), provider, 0)
+	if !strings.Contains(string(untouched), `"max_tokens":4096`) {
+		t.Fatalf("passthrough without override should stay untouched: %s", untouched)
+	}
+
+	// 再次同步目录：手动 MaxOutputTokensOverride 必须存活。
+	if _, err := server.router.UpdateProviderModels("p1", []domain.Model{{ID: "m1", ContextLength: 200_000, MaxOutputTokens: 65_536}}, "healthy"); err != nil {
+		t.Fatalf("re-sync: %v", err)
+	}
+	m1 = modelByID(t, server.router.State(), "m1")
+	if m1.MaxOutputTokensOverride != 24_576 || m1.MaxOutputTokens != 65_536 {
+		t.Fatalf("after sync override=%d auto=%d, want 24576 / 65536", m1.MaxOutputTokensOverride, m1.MaxOutputTokens)
+	}
+
+	// 清空为 0 后退回上游声明值 65536。
+	if rec := setModelMaxOutput(t, server, "p1", "m1", 0); rec.Code != http.StatusOK {
+		t.Fatalf("clear max output status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	m1 = modelByID(t, server.router.State(), "m1")
+	if m1.MaxOutputTokensOverride != 0 || modelMaxOutputTokens(m1) != 65_536 {
+		t.Fatalf("after clear override=%d effective=%d, want 0 / 65536", m1.MaxOutputTokensOverride, modelMaxOutputTokens(m1))
+	}
+
+	// 非法范围必须拒绝。
+	for _, bad := range []int{-1, maxModelOutputOverride + 1} {
+		if rec := setModelMaxOutput(t, server, "p1", "m1", bad); rec.Code != http.StatusBadRequest {
+			t.Fatalf("bad max output %d status = %d, want 400", bad, rec.Code)
+		}
+	}
+}

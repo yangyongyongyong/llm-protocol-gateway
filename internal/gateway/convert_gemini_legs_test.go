@@ -90,10 +90,9 @@ func TestGeminiThroughResponsesProvider(t *testing.T) {
 	if !strings.HasSuffix(gotPath, "/responses") {
 		t.Fatalf("upstream path = %q, want /responses", gotPath)
 	}
-	// The Responses proxy builds the upstream body from this shape, so the
-	// intermediate carries input + max_tokens (Chat's name); the Responses
-	// field names are applied further down.
-	if !strings.Contains(gotBody, `"input"`) || !strings.Contains(gotBody, `"max_tokens"`) {
+	// 1-hop 直接转换会直接生成原生 Responses 字段 input 与 max_output_tokens，
+	// 不再经 Chat 中间层带出 max_tokens。
+	if !strings.Contains(gotBody, `"input"`) || !strings.Contains(gotBody, `"max_output_tokens"`) {
 		t.Fatalf("upstream body is not the Responses shape: %s", gotBody)
 	}
 	if !strings.Contains(recorder.Body.String(), `"hola"`) || !strings.Contains(recorder.Body.String(), "candidates") {

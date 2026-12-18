@@ -3,6 +3,7 @@ import type {Model, ModelUSDPrice, Provider, Protocol} from '../types';
 import {
   API_BASE,
   CODEX_CONTEXT_WINDOW_4M,
+  declaredModelMaxOutputTokens,
   type EffectivePriceSource,
   formatUSDPerMTok,
   modelContextLabel,
@@ -20,6 +21,15 @@ const WINDOW_PRESETS: Array<{ label: string; value: number }> = [
   { label: '1M', value: 1_000_000 },
   { label: '2M', value: 2_000_000 },
   { label: '4M', value: CODEX_CONTEXT_WINDOW_4M },
+];
+
+/** 常见最大输出上限的快捷按钮（token 数）。 */
+const OUTPUT_PRESETS: Array<{ label: string; value: number }> = [
+  { label: '16K', value: 16_384 },
+  { label: '32K', value: 32_768 },
+  { label: '64K', value: 65_536 },
+  { label: '128K', value: 128_000 },
+  { label: '200K', value: 200_000 },
 ];
 
 const GLOBAL_SCOPE = '*';
@@ -79,8 +89,8 @@ export function ModelContextDialog({
   /** 跨账号合并展示时，这个模型覆盖的账号数。 */
   mergedCount?: number;
   busy: boolean;
-  /** 保存上下文窗口覆盖值；返回 true 表示保存成功。 */
-  onSave: (contextLength: number) => Promise<boolean> | boolean;
+  /** 保存上下文窗口或最大输出覆盖值；返回 true 表示保存成功。 */
+  onSave: (budgets: { contextLength?: number; maxOutputTokens?: number }) => Promise<boolean> | boolean;
   /** 保存模型级原生上游协议；空串 = 退回自动。 */
   onSaveNativeProtocol: (nativeProtocol: Protocol | '') => Promise<boolean> | boolean;
   /** 价格保存或删除成功后触发刷新统计或提示。 */
@@ -89,6 +99,8 @@ export function ModelContextDialog({
 }) {
   const current = model.contextOverride || 0;
   const [value, setValue] = React.useState(current > 0 ? String(current) : '');
+  const currentMaxOutput = model.maxOutputTokensOverride || 0;
+  const [maxOutputValue, setMaxOutputValue] = React.useState(currentMaxOutput > 0 ? String(currentMaxOutput) : '');
   const currentNativeProtocol = model.nativeProtocol || '';
   const [nativeProtocol, setNativeProtocol] = React.useState<Protocol | ''>(currentNativeProtocol);
   const inputRef = React.useRef<HTMLInputElement | null>(null);
@@ -188,6 +200,14 @@ export function ModelContextDialog({
   const contextValid = Number.isFinite(parsed) && Number.isInteger(parsed) && parsed >= 0 && parsed <= 10_000_000;
   const nextContext = trimmed === '' ? 0 : parsed;
   const contextDirty = contextValid && nextContext !== current;
+
+  // 最大输出上限校验
+  const trimmedOutput = maxOutputValue.trim().replace(/[,_\s]/g, '');
+  const parsedOutput = trimmedOutput === '' ? 0 : Number(trimmedOutput);
+  const maxOutputValid = Number.isFinite(parsedOutput) && Number.isInteger(parsedOutput) && parsedOutput >= 0 && parsedOutput <= 1_000_000;
+  const nextMaxOutput = trimmedOutput === '' ? 0 : parsedOutput;
+  const maxOutputDirty = maxOutputValid && nextMaxOutput !== currentMaxOutput;
+
   const nativeProtocolDirty = nativeProtocol !== currentNativeProtocol;
   const supportedNativeProtocols = React.useMemo(() => {
     const seen = new Set<Protocol>();
@@ -237,8 +257,9 @@ export function ModelContextDialog({
   const clearingByEmpty = Boolean(scopedExistingRow) && priceDirty && !priceHasInput;
   const submitting = busy || priceBusy;
   const canSubmit = !submitting
-    && (contextDirty || nativeProtocolDirty || priceDirty)
+    && (contextDirty || maxOutputDirty || nativeProtocolDirty || priceDirty)
     && (!contextDirty || contextValid)
+    && (!maxOutputDirty || maxOutputValid)
     && (!nativeProtocolDirty || nativeProtocol === '' || supportedNativeProtocols.includes(nativeProtocol))
     && (!priceDirty || (parsedRates.valid && !globalZeroInvalid));
 
@@ -273,8 +294,11 @@ export function ModelContextDialog({
     if (!canSubmit) return;
     setPriceSaveError('');
 
-    if (contextDirty) {
-      const ok = await onSave(nextContext);
+    if (contextDirty || maxOutputDirty) {
+      const patch: { contextLength?: number; maxOutputTokens?: number } = {};
+      if (contextDirty) patch.contextLength = nextContext;
+      if (maxOutputDirty) patch.maxOutputTokens = nextMaxOutput;
+      const ok = await onSave(patch);
       if (!ok) return;
     }
 
@@ -400,6 +424,46 @@ export function ModelContextDialog({
             </div>
           </div>
 
+          <div className="field field-full">
+            <label>最大输出上限（token 数）</label>
+            <input
+              type="number"
+              min={0}
+              max={1_000_000}
+              step={1}
+              value={maxOutputValue}
+              disabled={submitting}
+              placeholder="留空 = 自动"
+              onChange={(event) => setMaxOutputValue(event.target.value)}
+            />
+            <div className="models-filter-group" style={{ marginTop: 8 }}>
+              {OUTPUT_PRESETS.map((preset) => (
+                <button
+                  key={preset.value}
+                  type="button"
+                  className={`models-filter-chip ${nextMaxOutput === preset.value ? 'active' : ''}`}
+                  disabled={submitting}
+                  onClick={() => setMaxOutputValue(String(preset.value))}
+                >
+                  {preset.label}
+                </button>
+              ))}
+              <button
+                type="button"
+                className={`models-filter-chip ${trimmedOutput === '' ? 'active' : ''}`}
+                disabled={submitting}
+                onClick={() => setMaxOutputValue('')}
+              >
+                自动
+              </button>
+            </div>
+            {!maxOutputValid ? <div className="hint-line error">请填 0–1000000 之间的整数（token 数）。</div> : null}
+            <div className="hint-text" style={{ marginTop: 8 }}>
+              仅作用于 Claude / Trae 的默认 <span className="font-mono">max_tokens</span> 下发与上下文压缩预留；OpenAI / Responses / Gemini 透传仍以客户端请求体为准（密钥级设置优先级更高）。
+              留空则按上游声明或模型推算（当前自动值 {model.maxOutputTokens ? model.maxOutputTokens.toLocaleString() : '未知'}）。设大可能导致上游 400 拒单，设小可能提前截断回复。
+            </div>
+          </div>
+
           {isAdmin ? (
             <div className="field field-full model-price-section">
               <div className="model-price-head">
@@ -486,6 +550,31 @@ export function ModelContextDialog({
         </div>
       </form>
     </Modal>
+  );
+}
+
+/**
+ * ModelMaxOutputCell 是模型列表里「最大输出」那一格：优先显示运维覆盖值，否则显示上游声明或自动推算值。
+ */
+export function ModelMaxOutputCell({ model, onEdit }: { model: Model; onEdit?: () => void }) {
+  const override = model.maxOutputTokensOverride || 0;
+  const effective = declaredModelMaxOutputTokens(model);
+  const text = effective ? effective.toLocaleString() : '—';
+  const tip = override > 0
+    ? `手动设置，重新同步模型也不会覆盖。自动值（上游声明 / 模型推算）：${(model.maxOutputTokens || 0).toLocaleString()}`
+    : '上游声明或按模型推算的最大输出上限：仅在走 Claude / Trae 默认 max_tokens 下发或上下文压缩预留时生效；OpenAI / Responses / Gemini 透传以客户端请求体为准';
+  return (
+    <span className="model-context-cell" title={tip}>
+      <span className="model-context-value">{text}</span>
+      {override > 0 ? (
+        <span className="model-context-manual" title={tip}>
+          手动
+        </span>
+      ) : null}
+      {onEdit ? (
+        <button type="button" className="mini-btn" onClick={onEdit} title="设置上下文窗口、最大输出与美元单价">设置</button>
+      ) : null}
+    </span>
   );
 }
 

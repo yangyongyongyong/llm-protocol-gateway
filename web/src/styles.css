@@ -2614,7 +2614,8 @@ html[data-theme="dark"] .log-row.error { background: rgba(239, 68, 68, 0.12); bo
      表体反而短一截），flex 下只有表体吃剩余高度，页脚保持自然高度。 */
   .section-full.logs-page .log-table {
     display: flex; flex-direction: column;
-    flex: 1 1 auto; min-height: 0; overflow: auto;
+    /* 外层不再承担滚动，避免与 .tlog-scroll 形成双滚动条并被 1100px 断点规则覆盖产生高度抖动。 */
+    flex: 1 1 auto; min-height: 0; overflow: hidden; padding-bottom: 0;
   }
   .section-full.logs-page .log-table > .tlog-scroll { flex: 1 1 auto; min-height: 0; }
   .section-full.logs-page .log-table > .log-table-foot { flex: 0 0 auto; }
@@ -6110,6 +6111,22 @@ html[data-theme="dark"] .traffic-log-row.has-error {
   font-size: var(--fs-sm);
   color: var(--subtle);
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.traffic-live-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  margin-right: 5px;
+  vertical-align: middle;
+  background: var(--green);
+}
+.traffic-live-dot.reconnecting {
+  background: var(--amber);
+}
+.traffic-live-dot.paused {
+  background: var(--subtle);
 }
 .traffic-active-filters { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
 .traffic-filter-tag {
@@ -7979,7 +7996,9 @@ html[data-theme="dark"] .quota-next { background: var(--surface-strong); }
    38. API 日志请求表 (magpie 式密集表格)
    ---------------------------------------------------------------- */
 .tlog-scroll {
-  min-width: 0; overflow-x: auto;
+  min-width: 0; overflow: auto;
+  /* 预留稳定滚动条槽位：避免纵/横滚动条同时触发彼此显隐导致可视高度震荡。 */
+  scrollbar-gutter: stable;
   /* 新行插入时 JS 会按锚点行手动补 scrollTop；关掉浏览器原生 scroll anchoring，
      否则两边各补一次，滚动位置会来回过冲，表现就是行一直在抖。 */
   overflow-anchor: none;
@@ -8027,7 +8046,7 @@ html[data-theme="dark"] .quota-next { background: var(--surface-strong); }
     border-bottom-width: 0;
   }
   to {
-    max-height: 48px;
+    max-height: 56px;
     padding-top: 5px;
     padding-bottom: 5px;
     border-bottom-width: 1px;

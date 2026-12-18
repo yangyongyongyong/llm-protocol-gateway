@@ -108,96 +108,41 @@ func (s *Server) proxyOpenAIChatToGemini(w http.ResponseWriter, r *http.Request,
 	)
 }
 
-// proxyClaudeToGeminiMessages 让 Claude 客户端经原生 Gemini Provider 完成对话。
-// 请求先 Chat 再 Gemini，响应沿两跳原路返回 Claude。
+// proxyClaudeToGeminiMessages 让 Claude 客户端经原生 Gemini Provider 完成对话（1-hop 直接转换）。
 func (s *Server) proxyClaudeToGeminiMessages(w http.ResponseWriter, r *http.Request, provider domain.Provider, model string, claudeReq map[string]any, skipIncomingAuth bool) (int, TokenUsage, []byte, error) {
-	chatReq, err := claudeRequestToOpenAIChat(claudeReq, model)
+	mappedModel := applyProviderModelMapping(provider, model)
+	scope := geminiShadowScopeForRequest(r, claudeReq, provider.ID)
+	geminiReq, err := claudeToGeminiRequestDirect(claudeReq, mappedModel, scope)
 	if err != nil {
 		return 0, TokenUsage{}, nil, err
 	}
 	stream, _ := claudeReq["stream"].(bool)
-	if stream {
-		chatReq["stream"] = true
-	}
-	scope := geminiShadowScopeForRequest(r, claudeReq, provider.ID)
-	geminiReq, err := openAIChatToGeminiRequestWithScope(chatReq, model, scope)
-	if err != nil {
-		return 0, TokenUsage{}, nil, err
-	}
 	declaredTools := claudeDeclaredToolNames(claudeReq["tools"])
-	r, clientStopSequences := rememberConvertedStopSequences(r, chatReq["stop"])
-	convert := func(body []byte, mappedModel string) ([]byte, TokenUsage, error) {
-		if message, code, ok := geminiErrorFromBody(body); ok {
-			return geminiErrorAsClaude(message, code), TokenUsage{}, nil
-		}
-		chatBody, usage, err := geminiToOpenAIChatResponseWithScope(body, mappedModel, scope)
-		if err != nil {
-			return nil, usage, err
-		}
-		claudeBody, claudeUsage, err := openAIChatResponseToClaude(chatBody, mappedModel, declaredTools, clientStopSequences...)
-		if err != nil {
-			return nil, usage, err
-		}
-		return claudeBody, mergeGeminiUsage(usage, claudeUsage), nil
+	r, clientStopSequences := rememberConvertedStopSequences(r, claudeReq["stop_sequences"])
+	convert := func(body []byte, resolvedModel string) ([]byte, TokenUsage, error) {
+		return geminiToClaudeResponseDirect(body, resolvedModel, scope, declaredTools, clientStopSequences...)
 	}
-	streamConvert := func(w http.ResponseWriter, reader io.Reader, mappedModel string) (TokenUsage, error) {
-		return streamTwoHop(w, reader, mappedModel,
-			func(w http.ResponseWriter, reader io.Reader, mappedModel string) (TokenUsage, error) {
-				return geminiToOpenAIChatStreamWithScope(w, reader, mappedModel, scope)
-			},
-			func(w http.ResponseWriter, reader io.Reader, mappedModel string) (TokenUsage, error) {
-				return streamOpenAIChatToClaudeEvents(w, reader, mappedModel, declaredTools, clientStopSequences...)
-			},
-		)
+	streamConvert := func(w http.ResponseWriter, reader io.Reader, resolvedModel string) (TokenUsage, error) {
+		return streamGeminiToClaudeDirect(w, reader, resolvedModel, scope, declaredTools, clientStopSequences...)
 	}
 	return s.proxyConvertedThroughGemini(w, r, provider, model, scope, geminiReq, stream, skipIncomingAuth, convert, streamConvert)
 }
 
-// proxyResponsesToGemini 让 Responses 客户端经原生 Gemini Provider 完成对话。
-// 请求先转 Chat，以保留 Codex 工具身份与命名空间上下文。
+// proxyResponsesToGemini 让 Responses 客户端经原生 Gemini Provider 完成对话（1-hop 直接转换）。
 func (s *Server) proxyResponsesToGemini(w http.ResponseWriter, r *http.Request, provider domain.Provider, model string, responsesReq map[string]any, skipIncomingAuth bool) (int, TokenUsage, []byte, error) {
+	mappedModel := applyProviderModelMapping(provider, model)
 	scope := geminiShadowScopeForRequest(r, responsesReq, provider.ID)
-	// CC Switch 风格的 shadow 补全：Codex 只带 function_call_output 时，
-	// 从本会话缓存恢复对应的 function_call，避免 tool result 变成孤儿。
-	geminiShadows.enrichResponsesInput(scope, responsesReq)
-	chatReq, toolCtx, err := responsesToOpenAIChatRequest(responsesReq, model)
+	geminiReq, toolCtx, err := responsesToGeminiRequestDirect(responsesReq, mappedModel, scope)
 	if err != nil {
 		return 0, TokenUsage{}, nil, err
 	}
 	stream, _ := responsesReq["stream"].(bool)
-	if stream {
-		chatReq["stream"] = true
+	r, clientStopSequences := rememberConvertedStopSequences(r, responsesReq["stop"])
+	convert := func(body []byte, resolvedModel string) ([]byte, TokenUsage, error) {
+		return geminiToResponsesResponseDirect(body, resolvedModel, scope, toolCtx, clientStopSequences...)
 	}
-	geminiReq, err := openAIChatToGeminiRequestWithScope(chatReq, model, scope)
-	if err != nil {
-		return 0, TokenUsage{}, nil, err
-	}
-	r, clientStopSequences := rememberConvertedStopSequences(r, chatReq["stop"])
-	opts := StandardChatToResponsesStreamOptions()
-	opts.ToolContext = toolCtx
-	convert := func(body []byte, mappedModel string) ([]byte, TokenUsage, error) {
-		if message, code, ok := geminiErrorFromBody(body); ok {
-			return geminiErrorAsOpenAI(message, code), TokenUsage{}, nil
-		}
-		chatBody, usage, err := geminiToOpenAIChatResponseWithScope(body, mappedModel, scope)
-		if err != nil {
-			return nil, usage, err
-		}
-		responsesBody, responsesUsage, err := openAIChatToResponsesResponseWithTools(chatBody, mappedModel, toolCtx)
-		if err != nil {
-			return nil, usage, err
-		}
-		return fillNonStreamStopSequence(responsesBody, clientStopSequences), mergeGeminiUsage(usage, responsesUsage), nil
-	}
-	streamConvert := func(w http.ResponseWriter, reader io.Reader, mappedModel string) (TokenUsage, error) {
-		return streamTwoHop(w, reader, mappedModel,
-			func(w http.ResponseWriter, reader io.Reader, mappedModel string) (TokenUsage, error) {
-				return geminiToOpenAIChatStreamWithScope(w, reader, mappedModel, scope)
-			},
-			func(w http.ResponseWriter, reader io.Reader, mappedModel string) (TokenUsage, error) {
-				return streamOpenAIChatToResponsesEventsWithOptions(w, reader, mappedModel, opts)
-			},
-		)
+	streamConvert := func(w http.ResponseWriter, reader io.Reader, resolvedModel string) (TokenUsage, error) {
+		return streamGeminiToResponsesDirect(w, reader, resolvedModel, scope, toolCtx, clientStopSequences...)
 	}
 	return s.proxyConvertedThroughGemini(w, r, provider, model, scope, geminiReq, stream, skipIncomingAuth, convert, streamConvert)
 }

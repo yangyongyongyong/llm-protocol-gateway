@@ -94,7 +94,7 @@ func (s *Server) servePeerProtocolWithLogModel(w http.ResponseWriter, r *http.Re
 		clientCanceled := isClientCanceled(r, callErr)
 		if !clientCanceled {
 			if committed := timing.recordCommittedStreamError(callErr); committed != 0 {
-				s.recordPeerRequestLog(r, started, account, provider, logModel, committed, usage, payload, nil)
+				s.recordPeerRequestLogWithFlow(r, started, account, provider, logModel, firstNonEmpty(decision.ConversionLabel, string(provider.Protocol)), committed, usage, payload, nil)
 				return
 			}
 		}
@@ -104,13 +104,13 @@ func (s *Server) servePeerProtocolWithLogModel(w http.ResponseWriter, r *http.Re
 		if clientCanceled {
 			statusCode = statusClientClosedRequest
 		}
-		s.recordPeerRequestLog(r, started, account, provider, logModel, statusCode, usage, payload, []byte(callErr.Error()))
+		s.recordPeerRequestLogWithFlow(r, started, account, provider, logModel, firstNonEmpty(decision.ConversionLabel, string(provider.Protocol)), statusCode, usage, payload, []byte(callErr.Error()))
 		if status == 0 && !clientCanceled {
 			writeOpenAIError(w, statusCode, "upstream request failed: "+callErr.Error())
 		}
 		return
 	}
-	s.recordPeerRequestLog(r, started, account, provider, logModel, status, usage, payload, recorded)
+	s.recordPeerRequestLogWithFlow(r, started, account, provider, logModel, firstNonEmpty(decision.ConversionLabel, string(provider.Protocol)), status, usage, payload, recorded)
 	s.touchPeerSeen(account)
 }
 
@@ -147,7 +147,7 @@ func (s *Server) servePeerConverted(
 	if callErr != nil {
 		if !isClientCanceled(r, callErr) {
 			if committed := timing.recordCommittedStreamError(callErr); committed != 0 {
-				s.recordPeerRequestLog(r, started, account, provider, logModel, committed, usage, payload, nil)
+				s.recordPeerRequestLogWithFlow(r, started, account, provider, logModel, firstNonEmpty(decision.ConversionLabel, string(provider.Protocol)), committed, usage, payload, nil)
 				return
 			}
 		}
@@ -156,7 +156,7 @@ func (s *Server) servePeerConverted(
 		if clientCanceled {
 			errStatus = statusClientClosedRequest
 		}
-		s.recordPeerRequestLog(r, started, account, provider, logModel, errStatus, usage, payload, []byte(callErr.Error()))
+		s.recordPeerRequestLogWithFlow(r, started, account, provider, logModel, firstNonEmpty(decision.ConversionLabel, string(provider.Protocol)), errStatus, usage, payload, []byte(callErr.Error()))
 		if status == 0 && !clientCanceled {
 			if clientProtocol == domain.ProtocolClaude {
 				writeClaudeError(w, errStatus, "upstream request failed: "+callErr.Error())
@@ -166,7 +166,7 @@ func (s *Server) servePeerConverted(
 		}
 		return
 	}
-	s.recordPeerRequestLog(r, started, account, provider, logModel, status, usage, payload, recorded)
+	s.recordPeerRequestLogWithFlow(r, started, account, provider, logModel, firstNonEmpty(decision.ConversionLabel, string(provider.Protocol)), status, usage, payload, recorded)
 	s.touchPeerSeen(account)
 }
 
@@ -177,6 +177,11 @@ func (s *Server) servePeerConverted(
 // 就保留下游送来的完整请求体，供父网关定位协议兼容/历史回放问题；客户端主动
 // 取消（499）例外，仍只留摘要。所有正文落库前都走同一套脱敏。
 func (s *Server) recordPeerRequestLog(r *http.Request, started time.Time, account peerAccount, provider domain.Provider, model string, status int, usage TokenUsage, requestBody, responseBody []byte) {
+	s.recordPeerRequestLogWithFlow(r, started, account, provider, model, string(provider.Protocol), status, usage, requestBody, responseBody)
+}
+
+// recordPeerRequestLogWithFlow 记录一条对端请求日志，并显式写入实际协议转换流向标签。
+func (s *Server) recordPeerRequestLogWithFlow(r *http.Request, started time.Time, account peerAccount, provider domain.Provider, model, protocolFlow string, status int, usage TokenUsage, requestBody, responseBody []byte) {
 	summary := fmt.Sprintf(`{"peerGatewayId":%q,"providerId":%q,"model":%q}`, account.gatewayIDValue(), provider.ID, model)
 	failed := status < 200 || status >= 300 || extractResponseErrorMessage(responseBody) != ""
 	loggedRequestBody := []byte(summary)
@@ -189,5 +194,5 @@ func (s *Server) recordPeerRequestLog(r *http.Request, started time.Time, accoun
 		}
 	}
 	s.recordRequestLogFromRequest(r, started, account.Key, true, "", provider.ID, model, "peer",
-		string(provider.Protocol), requestPathOf(r), status, usage, loggedRequestBody, errorBody)
+		firstNonEmpty(protocolFlow, string(provider.Protocol)), requestPathOf(r), status, usage, loggedRequestBody, errorBody)
 }

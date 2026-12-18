@@ -14,6 +14,7 @@ export type MergedModel = Model & {providers?: Provider[]};
 export function mergeModelsAcrossAccounts(models: Model[], providersById: Map<string, Provider>): MergedModel[] {
   const merged = new Map<string, MergedModel>();
   const declaredWindow = (model: Model) => model.contextOverride || model.contextLength || 0;
+  const declaredMaxOutput = (model: Model) => model.maxOutputTokensOverride || model.maxOutputTokens || 0;
   for (const model of models) {
     const key = model.id.trim().toLowerCase();
     const provider = providersById.get(model.providerId);
@@ -28,6 +29,10 @@ export function mergeModelsAcrossAccounts(models: Model[], providersById: Map<st
     if (declaredWindow(model) > declaredWindow(existing)) {
       existing.contextLength = model.contextLength || 0;
       existing.contextOverride = model.contextOverride || 0;
+    }
+    if (declaredMaxOutput(model) > declaredMaxOutput(existing)) {
+      existing.maxOutputTokens = model.maxOutputTokens || 0;
+      existing.maxOutputTokensOverride = model.maxOutputTokensOverride || 0;
     }
     if (!existing.rate && !existing.free) {
       existing.free = model.free;

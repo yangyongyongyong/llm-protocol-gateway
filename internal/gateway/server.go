@@ -197,6 +197,9 @@ type Server struct {
 	// and StartMonitoring may race to first use it).
 	monitorHub     *monitorStreamHub
 	monitorHubOnce sync.Once
+	// logHub 向 GET /__logs/stream 广播请求日志更新唤醒信号。
+	logHub     *logStreamHub
+	logHubOnce sync.Once
 	// monitorTrafficAt throttles live request frames; guarded by monitorTrafficMu
 	// because every finished request writes it.
 	monitorTrafficMu sync.Mutex
@@ -578,6 +581,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /__desktop/update/open-release", s.handleDesktopUpdateOpenRelease)
 	mux.HandleFunc("PATCH /__desktop/update/settings", s.handleDesktopUpdateSettings)
 	mux.HandleFunc("GET /__logs", s.handleLogs)
+	mux.HandleFunc("GET /__logs/stream", s.handleLogsStream)
 	mux.HandleFunc("GET /__request-stats", s.handleRequestStats)
 	mux.HandleFunc("GET /__usage-analysis", s.handleUsageAnalysis)
 	mux.HandleFunc("GET /__rtk/stats", s.handleRTKStats)
@@ -1254,7 +1258,10 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	// 密钥改名后，历史日志仍存着旧名字：按不变的 ID 过滤，才能筛出改名前的记录。
 	query = resolveLogKeyNameFilter(s.router.State().APIKeys, query)
 	// 成功请求是攒批落库的；先落盘再查，控制台才不会漏掉刚刚发生的请求。
-	s.FlushRequestLogs()
+	// 护盘节流模式下的后台轮询可传 noFlush=1，避免每几秒强制触发一次 SQLite 提交。
+	if !parseBoolQuery(r.URL.Query().Get("noFlush")) {
+		s.FlushRequestLogs()
+	}
 	if s.requestLogStore != nil {
 		page, err := s.requestLogStore.QueryRequestLogs(query)
 		if err == nil {
@@ -1844,6 +1851,7 @@ func (s *Server) recordRequestLogFromRequestTTFT(r *http.Request, started time.T
 	clientIP := ""
 	accessSource := monitor.AccessSourceLocal
 	var timing *requestTiming
+	reasoningEffort := ""
 	if r != nil {
 		clientHost = requestClientHost(r)
 		clientIP = requestClientIP(r)
@@ -1855,11 +1863,12 @@ func (s *Server) recordRequestLogFromRequestTTFT(r *http.Request, started time.T
 			accessSource = monitor.AccessSourceMonitorProbe
 		}
 		timing = requestTimingFrom(r.Context())
+		reasoningEffort = reasoningEffortFrom(r.Context())
 	}
 	if timing != nil && strings.TrimSpace(timing.traceIDValue()) == "" {
 		timing.setTraceID(ensureGatewayTraceID(r.Header.Get(headerGatewayTraceID)))
 	}
-	s.recordRequestLogEx(r, started, matchedKey, gatewayKeyMatched, routeID, providerID, model, action, protocolFlow, path, status, usage, ttftMs, clientHost, clientIP, accessSource, timing, reasoningEffortFrom(r.Context()), requestBody, responseBody)
+	s.recordRequestLogEx(r, started, matchedKey, gatewayKeyMatched, routeID, providerID, model, action, protocolFlow, path, status, usage, ttftMs, clientHost, clientIP, accessSource, timing, reasoningEffort, requestBody, responseBody)
 }
 
 // recordRequestLogEx stores one request. `reasoning` is the depth the gateway
@@ -2023,6 +2032,8 @@ func (s *Server) recordRequestLogEx(r *http.Request, started time.Time, matchedK
 			s.logs.AddApp("warn", "failed to persist request log", err.Error())
 		}
 	}
+	// 必须在 Append 之后唤醒实时流订阅者，保证客户端紧接着调 GET /__logs 时能立即落盘并读到本条。
+	s.publishRequestLogWake(gatewayKeyMatched, matchedKey.OwnerUserID)
 }
 
 // RecordRequestLogForTest records one finished request the way a handler does on
@@ -5233,6 +5244,9 @@ func (s *Server) handleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 			"owned_by":       model.ProviderID,
 			"context_length": contextLen,
 		}
+		if maxOut := modelMaxOutputTokens(model); maxOut > 0 {
+			entry["max_output_tokens"] = maxOut
+		}
 		data = append(data, entry)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
@@ -5281,7 +5295,7 @@ func (s *Server) handleClaudeModels(w http.ResponseWriter, r *http.Request) {
 			"display_name":     model.ID,
 			"created_at":       time.Now().UTC().Format(time.RFC3339),
 			"max_input_tokens": contextLen,
-			"max_tokens":       resolveModelMaxOutputTokens(model.ID, contextLen),
+			"max_tokens":       modelMaxOutputTokens(model),
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": data, "has_more": false})
@@ -6740,14 +6754,19 @@ func parseModelsResponse(body []byte, provider domain.Provider) ([]domain.Model,
 	// 就只剩默认值。都读到，取最大的那个当声明值。
 	var payload struct {
 		Data []struct {
-			ID                  string `json:"id"`
-			Protocol            string `json:"protocol"`
-			NativeProtocol      string `json:"nativeProtocol"`
-			NativeProtocolSnake string `json:"native_protocol"`
-			ContextLength       int    `json:"context_length"`
-			ContextWindow       int    `json:"context_window"`
-			MaxInputTokens      int    `json:"max_input_tokens"`
-			Limit               struct {
+			ID                    string `json:"id"`
+			Protocol              string `json:"protocol"`
+			NativeProtocol        string `json:"nativeProtocol"`
+			NativeProtocolSnake   string `json:"native_protocol"`
+			ContextLength         int    `json:"context_length"`
+			ContextWindow         int    `json:"context_window"`
+			MaxInputTokens        int    `json:"max_input_tokens"`
+			MaxOutputTokens       int    `json:"max_output_tokens"`
+			MaxOutputTokensCamel  int    `json:"maxOutputTokens"`
+			MaxTokens             int    `json:"max_tokens"`
+			OutputTokenLimit      int    `json:"output_token_limit"`
+			OutputTokenLimitCamel int    `json:"outputTokenLimit"`
+			Limit                 struct {
 				Context int `json:"context"`
 				Input   int `json:"input"`
 				Output  int `json:"output"`
@@ -6780,9 +6799,10 @@ func parseModelsResponse(body []byte, provider domain.Provider) ([]domain.Model,
 				nativeProtocol = parsed
 			}
 		}
+		reportedMaxOutput := max(item.MaxOutputTokens, max(item.MaxOutputTokensCamel, max(item.MaxTokens, max(item.Limit.Output, max(item.OutputTokenLimit, item.OutputTokenLimitCamel)))))
 		models = append(models, domain.Model{
 			ID: id, ProviderID: provider.ID, Protocol: provider.Protocol,
-			NativeProtocol: nativeProtocol, ContextLength: contextLength, InMenu: true,
+			NativeProtocol: nativeProtocol, ContextLength: contextLength, MaxOutputTokens: reportedMaxOutput, InMenu: true,
 		})
 	}
 	if len(models) == 0 {
@@ -7590,9 +7610,7 @@ func (s *Server) proxyClaudeMessages(w http.ResponseWriter, r *http.Request, pro
 	// OAuth 上游仍需 Cloaking/整流，走原来的路径。
 	clientBody := body
 	if minimalClaudeUpstreamPassthrough(provider) {
-		if override := maxOutputTokensOverrideFrom(r.Context()); override > 0 {
-			body = applyClaudeMaxTokensOverride(body, override)
-		}
+		body = applyClaudeMaxTokensOverrideForProvider(body, provider, maxOutputTokensOverrideFrom(r.Context()))
 	} else {
 		// Claude Code 会自带 max_tokens，但网关可能已做模型覆盖；预算必须按实际上游模型。
 		body = rewriteClaudeUpstreamMaxTokens(body, provider, maxOutputTokensOverrideFrom(r.Context()))
@@ -7878,7 +7896,7 @@ func (s *Server) proxyClaudeToOpenAIChat(w http.ResponseWriter, r *http.Request,
 	// 确保转换与 max_tokens 预算使用 Provider 映射后的实际上游模型，而非客户端请求名。
 	model = applyProviderModelMapping(provider, model)
 	clientToolNames := extractOpenAIToolNames(openAIReq)
-	claudeReq, err := openAIChatToClaudeRequest(openAIReq, model, maxOutputTokensOverrideFrom(r.Context()))
+	claudeReq, err := openAIChatToClaudeRequest(openAIReq, model, effectiveClaudeMaxTokensForProviderModel(provider, model, maxOutputTokensOverrideFrom(r.Context())))
 	if err != nil {
 		return 0, TokenUsage{}, nil, err
 	}

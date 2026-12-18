@@ -295,14 +295,12 @@ func streamResponsesToClaudeEventsDirect(w http.ResponseWriter, reader io.Reader
 				}
 			}
 			if usageMap, ok := response["usage"].(map[string]any); ok {
-				usage.InputTokens = int64FromAny(usageMap["input_tokens"])
-				usage.OutputTokens = int64FromAny(usageMap["output_tokens"])
-				if details, ok := usageMap["input_tokens_details"].(map[string]any); ok {
-					usage.CacheTokens = int64FromAny(details["cached_tokens"])
+				if parsed := responsesUsageFromUsageMap(usageMap); parsed.hasReportedTokens() {
+					usage = parsed
 				}
 			}
 		}
-		if chunkUsage := ParseResponsesUsage([]byte(payload)); chunkUsage.InputTokens > 0 || chunkUsage.OutputTokens > 0 || chunkUsage.CacheTokens > 0 {
+		if chunkUsage := ParseResponsesUsage([]byte(payload)); chunkUsage.InputTokens > 0 || chunkUsage.OutputTokens > 0 || chunkUsage.CacheTokens > 0 || chunkUsage.CacheWriteTokens > 0 {
 			usage = chunkUsage
 		}
 		// Tool events carry the output position (absent → -1 means "unknown").
@@ -455,12 +453,21 @@ func streamResponsesToClaudeEventsDirect(w http.ResponseWriter, reader io.Reader
 	if hasToolUse && stopReason == "end_turn" {
 		stopReason = "tool_use"
 	}
+	claudeUsage := map[string]any{"output_tokens": usage.OutputTokens}
+	if usage.InputTokens > 0 || usage.CacheTokens > 0 || usage.CacheWriteTokens > 0 {
+		// Anthropic 客户端口径下 input_tokens 不含缓存读与缓存写。
+		claudeUsage["input_tokens"] = claudeExclusiveInputTokens(usage, usage.CacheWriteTokens)
+	}
+	if usage.CacheTokens > 0 {
+		claudeUsage["cache_read_input_tokens"] = usage.CacheTokens
+	}
+	if usage.CacheWriteTokens > 0 {
+		claudeUsage["cache_creation_input_tokens"] = usage.CacheWriteTokens
+	}
 	if err := writeClaudeSSE(w, "message_delta", map[string]any{
 		"type":  "message_delta",
 		"delta": map[string]any{"stop_reason": stopReason, "stop_sequence": nil},
-		"usage": map[string]any{
-			"output_tokens": usage.OutputTokens,
-		},
+		"usage": claudeUsage,
 	}); err != nil {
 		return usage, err
 	}

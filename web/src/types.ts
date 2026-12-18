@@ -927,6 +927,8 @@ export type Model = {
    *  和 contextLength 分开存：后者记录「上游怎么说」，每次目录同步都会重写它。 */
   contextOverride?: number;
   maxOutputTokens?: number;
+  /** 运维给这个模型单独定的最大输出上限；0/缺省 = 按上游声明或模型推算值算。 */
+  maxOutputTokensOverride?: number;
   inMenu: boolean;
   /** 上游标出的价格：free = 该套餐下不消耗积分；rate = 每次请求的积分倍率；
    *  rateWas = 打折时被划线的原价。三者都是展示用，上游不给价格时全为假值。 */

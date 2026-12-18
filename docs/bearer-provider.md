@@ -400,6 +400,10 @@ curl -X PATCH https://<网关公网域名>/__providers/<id>/self-register \
 - 键是 `providerId + modelId`，`modelId: "*"` 是该 Provider 的默认档，具体模型行优先。
 - 我们记的 `inputTokens` 已包含缓存读与缓存写，计价时**必须先减掉这两块**再按
   未缓存单价算，否则同一批 token 被计两次（`costOf` 有专门的回归测试钉住这点）。
+- 跨协议转换（`Chat ↔ Responses`、`Claude ↔ Responses`、`Gemini ↔ Chat/Responses`，含流式、
+  非流式及中断收尾）会完整透传缓存读取（`cached_tokens` / `cache_read_input_tokens`）与
+  缓存写入（`cache_creation_input_tokens`），非流式 `Gemini -> Chat` 亦按同一口径记录缓存，
+  确保下游网关与本机账本不漏算缓存命中。
 - 成本在请求结束时算定并落到请求日志（`costMicros` + `priced`）与永久日桶
   （`cost_micros`、`cache_write_tokens`、`priced_count`），所以事后改价不会重写历史
   请求的成本；升级之前的历史数据没有成本列，页面显示「未计价」而不是 $0.00。
@@ -427,7 +431,7 @@ curl -X PATCH https://<网关公网域名>/__providers/<id>/self-register \
 - 头部「价格表」打开录入面板：单价按最多 6 位有效小数展示（去掉末尾多余 0，避免 `0.003`、`0.075`
   被两位小数截成 `0.00`），输入框使用 `step="any"`；并内置「补算区间未计价」入口，可一键把保留日志中
   `priced=0` 的请求按当前价格补算入账并实时刷新统计。普通用户看不到入口（`/__prices` 是管理员接口）。
-- **模型列表 → 设置**弹窗（管理员）：除配置上下文窗口外，也集成四档美元单价配置，支持在「全局（*）」与
+- **模型列表 → 设置**弹窗（管理员）：除配置上下文窗口外，也支持显式覆盖单模型「最大输出上限」（保留上游 `/models` 返回的 `limit.output` / `max_output_tokens` / `max_tokens` 并持久化到 SQLite，模型列表与卡片同步展示，仅作用于 Claude/Trae 默认 `max_tokens` 下发与上下文压缩预留），并集成四档美元单价配置，支持在「全局（*）」与
   「仅当前 Provider」间切换作用域，按 `lookupPrice` 四级优先级回显当前生效来源与单价。
 - API 日志的请求详情里成本是一枚 chip：`$0.0270` 或「未计价」，鼠标悬浮说明「按请求结束时
   的价格表算出，改价不回算」。日志密集表刻意不加第 14 列——列宽是按不横向滚动倒推的，

@@ -2752,10 +2752,17 @@ func carryModelContextOverrides(incoming, existing []domain.Model) []domain.Mode
 	if len(incoming) == 0 || len(existing) == 0 {
 		return incoming
 	}
-	overrides := make(map[string]int, len(existing))
+	type budgetOverride struct {
+		context int
+		output  int
+	}
+	overrides := make(map[string]budgetOverride, len(existing))
 	for _, model := range existing {
-		if model.ContextOverride > 0 {
-			overrides[strings.ToLower(strings.TrimSpace(model.ID))] = model.ContextOverride
+		if model.ContextOverride > 0 || model.MaxOutputTokensOverride > 0 {
+			overrides[strings.ToLower(strings.TrimSpace(model.ID))] = budgetOverride{
+				context: model.ContextOverride,
+				output:  model.MaxOutputTokensOverride,
+			}
 		}
 	}
 	if len(overrides) == 0 {
@@ -2764,18 +2771,25 @@ func carryModelContextOverrides(incoming, existing []domain.Model) []domain.Mode
 	out := incoming
 	copied := false
 	for index := range out {
-		if out[index].ContextOverride > 0 {
+		override, ok := overrides[strings.ToLower(strings.TrimSpace(out[index].ID))]
+		if !ok {
 			continue
 		}
-		override := overrides[strings.ToLower(strings.TrimSpace(out[index].ID))]
-		if override <= 0 {
+		needContext := out[index].ContextOverride <= 0 && override.context > 0
+		needOutput := out[index].MaxOutputTokensOverride <= 0 && override.output > 0
+		if !needContext && !needOutput {
 			continue
 		}
 		if !copied {
 			out = append([]domain.Model(nil), incoming...)
 			copied = true
 		}
-		out[index].ContextOverride = override
+		if needContext {
+			out[index].ContextOverride = override.context
+		}
+		if needOutput {
+			out[index].MaxOutputTokensOverride = override.output
+		}
 	}
 	return out
 }
@@ -2786,12 +2800,23 @@ func carryModelContextOverrides(incoming, existing []domain.Model) []domain.Mode
 // 和「清空」，而清空恰恰是这里最要紧的一件事——设错了窗口会让客户端以为还能
 // 塞更多，看不出错在哪。首包超时、并发上限也都是这个理由各走各的。
 func (r *Router) SetProviderModelContext(providerID, modelID string, n int) (domain.Provider, error) {
+	return r.SetProviderModelBudgets(providerID, modelID, &n, nil)
+}
+
+// SetProviderModelBudgets 原子更新单个模型的上下文窗口覆盖与最大输出覆盖（nil 表示保持原值，0 表示退回自动）。
+func (r *Router) SetProviderModelBudgets(providerID, modelID string, contextLen, maxOutput *int) (domain.Provider, error) {
 	modelID = strings.TrimSpace(modelID)
 	if modelID == "" {
 		return domain.Provider{}, fmt.Errorf("model id is required")
 	}
-	if n < 0 || n > maxModelContextOverride {
-		return domain.Provider{}, fmt.Errorf("a context window is between 0 and %d tokens, not %d", maxModelContextOverride, n)
+	if contextLen == nil && maxOutput == nil {
+		return domain.Provider{}, fmt.Errorf("contextLength or maxOutputTokens is required")
+	}
+	if contextLen != nil && (*contextLen < 0 || *contextLen > maxModelContextOverride) {
+		return domain.Provider{}, fmt.Errorf("a context window is between 0 and %d tokens, not %d", maxModelContextOverride, *contextLen)
+	}
+	if maxOutput != nil && (*maxOutput < 0 || *maxOutput > maxModelOutputOverride) {
+		return domain.Provider{}, fmt.Errorf("max output tokens must be between 0 and %d, not %d", maxModelOutputOverride, *maxOutput)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -2805,11 +2830,22 @@ func (r *Router) SetProviderModelContext(providerID, modelID string, n int) (dom
 				continue
 			}
 			model := &r.state.Providers[index].Models[modelIndex]
-			// 覆盖值只写进 ContextOverride，ContextLength 留着自动值——清空设置
-			// 要能原样退回去（见 fillModelTokenBudgets）。老数据里被写进去过的
-			// 顺手校正回来。
-			model.ContextOverride = n
-			model.ContextLength = resolveModelContextLength(model.ID, model.ContextLength)
+			oldAutoOutput := resolveModelMaxOutputTokens(model.ID, modelWindow(*model))
+			if contextLen != nil {
+				// 覆盖值只写进 ContextOverride，ContextLength 留着自动值——清空设置
+				// 要能原样退回去（见 fillModelTokenBudgets）。老数据里被写进去过的
+				// 顺手校正回来。
+				model.ContextOverride = *contextLen
+				model.ContextLength = resolveModelContextLength(model.ID, model.ContextLength)
+				// 若原先的最大输出是按旧窗口自动推算出的默认值，则随新窗口同步重算；
+				// 若是上游明确声明的值（如 32000）则继续保留。
+				if model.MaxOutputTokens <= 0 || model.MaxOutputTokens == oldAutoOutput {
+					model.MaxOutputTokens = resolveModelMaxOutputTokens(model.ID, modelWindow(*model))
+				}
+			}
+			if maxOutput != nil {
+				model.MaxOutputTokensOverride = *maxOutput
+			}
 			fillModelTokenBudgets(model)
 			r.rebuildModelsLocked()
 			return r.state.Providers[index], nil

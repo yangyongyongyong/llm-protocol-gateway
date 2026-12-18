@@ -192,6 +192,7 @@ func (s *claudeToResponsesDirectStreamState) handleMessageStart(event map[string
 		}
 		if usageValue, ok := message["usage"].(map[string]any); ok {
 			s.rawPrompt, s.rawOutput, s.rawCacheRead, s.rawCacheWrite = claudePassthroughUsage(usageValue)
+			s.usage = normalizeClaudeUsageFields(s.rawPrompt, s.rawOutput, s.rawCacheRead, s.rawCacheWrite)
 		}
 	}
 	return s.ensureResponseCreated()
@@ -629,15 +630,13 @@ func (s *claudeToResponsesDirectStreamState) finalize() error {
 		"model":  s.model,
 		"status": status,
 		"output": s.outputItems,
-		"usage": map[string]any{
-			"input_tokens":  s.usage.InputTokens,
-			"output_tokens": s.usage.OutputTokens,
-			"total_tokens":  s.usage.InputTokens + s.usage.OutputTokens,
+		"usage": func() map[string]any {
 			// Same shape as the non-streaming path (and what OpenAI sends):
 			// cached_tokens is a split of input_tokens, always present.
-			"input_tokens_details":  map[string]any{"cached_tokens": s.usage.CacheTokens},
-			"output_tokens_details": map[string]any{"reasoning_tokens": 0},
-		},
+			u := responsesUsagePayload(s.usage)
+			u["output_tokens_details"] = map[string]any{"reasoning_tokens": 0}
+			return u
+		}(),
 	}
 	if incompleteReason != "" {
 		response["incomplete_details"] = map[string]any{"reason": incompleteReason}
@@ -691,13 +690,11 @@ func (s *claudeToResponsesDirectStreamState) interrupt(cause error, model string
 			"code":    "server_error",
 			"message": streamCutMessage,
 		},
-		"usage": map[string]any{
-			"input_tokens":          s.usage.InputTokens,
-			"output_tokens":         s.usage.OutputTokens,
-			"total_tokens":          s.usage.InputTokens + s.usage.OutputTokens,
-			"input_tokens_details":  map[string]any{"cached_tokens": s.usage.CacheTokens},
-			"output_tokens_details": map[string]any{"reasoning_tokens": 0},
-		},
+		"usage": func() map[string]any {
+			u := responsesUsagePayload(s.usage)
+			u["output_tokens_details"] = map[string]any{"reasoning_tokens": 0}
+			return u
+		}(),
 	}
 	if writeErr := writeResponsesSSEEvent(s.w, "response.failed", map[string]any{
 		"type":            "response.failed",

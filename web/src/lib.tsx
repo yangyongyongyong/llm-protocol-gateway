@@ -3150,11 +3150,14 @@ export function openCodeModelLimit(modelID: string, provider?: Provider, aliases
   const fallbackContext = /^subq-savant-1\.4-free$/i.test(target) ? 4_194_304
     : /(^|\/)gpt-/i.test(target) ? CODEX_STANDARD_CONTEXT_WINDOW : 1_000_000;
   const context = (listed ? declaredModelWindow(listed) : 0) || fallbackContext;
-  const output = context >= 1_000_000
-    ? 128000
-    : context >= 200000
-      ? (/-haiku|haiku/i.test(target) ? 64000 : 128000)
-      : 65536;
+  const listedOutput = listed ? declaredModelMaxOutputTokens(listed) : 0;
+  const output = listedOutput > 0
+    ? listedOutput
+    : context >= 1_000_000
+      ? 128000
+      : context >= 200000
+        ? (/-haiku|haiku/i.test(target) ? 64000 : 128000)
+        : 65536;
   return { context, output };
 }
 
@@ -5170,6 +5173,14 @@ export function declaredModelWindow(model: Model): number {
 }
 
 /**
+ * declaredModelMaxOutputTokens 是模型最终对外宣称的最大输出上限：运维设过就以设的为准，
+ * 否则取上游声明或自动推算的值。
+ */
+export function declaredModelMaxOutputTokens(model: Model): number {
+  return model.maxOutputTokensOverride || model.maxOutputTokens || 0;
+}
+
+/**
  * modelContextLabel 只在窗口到 1M 及以上、且名字里没写过 M 时给一个短标签：
  * 200K 这类窗口在列表里到处都有，标出来只会淹没真正的大窗口。
  *
@@ -5195,7 +5206,7 @@ export function modelAlias(model: Model): string {
 
 export function modelSelectOptionLabel(model: Model) {
   const tier = QODER_TIER_INFO[model.id];
-  const out = formatModelOutputBudget(model.maxOutputTokens);
+  const out = formatModelOutputBudget(declaredModelMaxOutputTokens(model));
   // Qoder 按 key 路由（qmodel_38max），但它自己的界面写的是 Qwen3.8-Max：下拉框
   // 里给后者，请求里仍是前者。filterModelOptions 同时匹配 id，搜旧名字照样找得到。
   const label = modelAlias(model) || model.id;
@@ -5632,4 +5643,84 @@ export function computeStableLogsRowHeight(heights: number[]): number {
   const valid = heights.filter((h) => Number.isFinite(h) && h > 0).sort((a, b) => a - b);
   if (valid.length === 0) return 0;
   return valid[Math.floor(valid.length / 2)];
+}
+
+/** API 日志刷新模式：realtime 借助 SSE 推送低延迟立即显示；disk_saver 降频轮询且不强制刷盘。 */
+export type LogsRefreshMode = 'realtime' | 'disk_saver';
+
+const LOGS_REFRESH_MODE_STORAGE_PREFIX = 'llm-gateway-logs-refresh-mode:v1:';
+
+/** 计算日志刷新模式的本地存储键，按登录作用域隔离避免多账号互相覆盖。 */
+export function logsRefreshModeStorageKey(scope?: string): string {
+  return `${LOGS_REFRESH_MODE_STORAGE_PREFIX}${scope?.trim() || 'default'}`;
+}
+
+/** 读取 API 日志刷新模式偏好；默认使用低延迟实时显示模式。 */
+export function readLogsRefreshMode(scope?: string): LogsRefreshMode {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return 'realtime';
+    const raw = window.localStorage.getItem(logsRefreshModeStorageKey(scope));
+    return raw === 'disk_saver' ? 'disk_saver' : 'realtime';
+  } catch {
+    return 'realtime';
+  }
+}
+
+/** 保存 API 日志刷新模式偏好。 */
+export function writeLogsRefreshMode(mode: LogsRefreshMode, scope?: string): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    const key = logsRefreshModeStorageKey(scope);
+    if (mode === 'realtime') window.localStorage.removeItem(key);
+    else window.localStorage.setItem(key, mode);
+  } catch {
+    // 忽略隐私模式或存储配额异常
+  }
+}
+
+/** 记录同一外部容器尺寸下已尝试过的页容量，用于打断数据驱动的布局震荡反馈环。 */
+export type LogsPageSizeHistory = {
+  layoutKey: string;
+  seen: number[];
+};
+
+/**
+ * 生成只依赖外部容器与界面开关的布局签名（对 2px 以内亚像素抖动取整），
+ * 与当前列表行内容、滚动条显隐脱钩。
+ */
+export function buildLogsPageSizeLayoutKey(input: {
+  panelWidth: number;
+  panelHeight: number;
+  advancedOpen: boolean;
+  decisionOpen: boolean;
+  columnsKey: string;
+}): string {
+  const widthBucket = Math.round(Math.max(0, input.panelWidth) / 4);
+  const heightBucket = Math.round(Math.max(0, input.panelHeight) / 4);
+  return `${widthBucket}x${heightBucket}|${input.advancedOpen ? 1 : 0}|${input.decisionOpen ? 1 : 0}|${input.columnsKey}`;
+}
+
+/**
+ * 裁决是否接受新测算出的日志页容量：
+ * 当外部容器签名未变且 candidate 在本轮布局中已经被尝试并离开过，
+ * 说明是「页容量变化 -> 混合行高/滚动条/决策面板高度变化 -> 再次触发 ResizeObserver」
+ * 引起的反馈震荡，直接维持当前值不再来回翻跳。
+ */
+export function resolveNextLogsPageSize(input: {
+  current: number;
+  candidate: number;
+  layoutKey: string;
+  history: LogsPageSizeHistory;
+}): { next: number; history: LogsPageSizeHistory } {
+  const sameLayout = input.history.layoutKey === input.layoutKey;
+  const seen = sameLayout ? [...input.history.seen] : [input.current];
+  if (!seen.includes(input.current)) seen.push(input.current);
+  if (input.candidate <= 0 || input.candidate === input.current) {
+    return { next: input.current, history: { layoutKey: input.layoutKey, seen } };
+  }
+  if (sameLayout && seen.includes(input.candidate)) {
+    return { next: input.current, history: { layoutKey: input.layoutKey, seen } };
+  }
+  seen.push(input.candidate);
+  return { next: input.candidate, history: { layoutKey: input.layoutKey, seen } };
 }

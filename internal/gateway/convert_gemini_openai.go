@@ -409,7 +409,7 @@ func openAIChatToGeminiResponse(chatBody map[string]any, model string) (map[stri
 	}
 	if usage, ok := chatBody["usage"].(map[string]any); ok {
 		folded := openAIUsageFromMap(usage)
-		if folded.InputTokens > 0 || folded.OutputTokens > 0 || folded.CacheTokens > 0 {
+		if folded.InputTokens > 0 || folded.OutputTokens > 0 || folded.CacheTokens > 0 || folded.CacheWriteTokens > 0 {
 			out["usageMetadata"] = geminiUsageMetadata(folded)
 		}
 	}

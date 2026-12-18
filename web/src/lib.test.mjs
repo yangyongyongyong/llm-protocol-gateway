@@ -1015,6 +1015,17 @@ test('mergeModelsAcrossAccounts: 同名模型按宣称窗口取大的那个', ()
   assert.equal(swapped.length, 1);
   assert.equal(swapped[0].contextLength, 900000);
   assert.equal(swapped[0].contextOverride, 0, '换过来的账号没有手动值，不能留着上一个的');
+
+  const mergedOut = modelMerge.mergeModelsAcrossAccounts(
+    [
+      {id: 'm3', providerId: 'p1', protocol: 'openai_chat', contextLength: 200000, maxOutputTokens: 32000, maxOutputTokensOverride: 16384, inMenu: true},
+      {id: 'm3', providerId: 'p2', protocol: 'openai_chat', contextLength: 200000, maxOutputTokens: 64000, inMenu: true},
+    ],
+    providers,
+  );
+  assert.equal(lib.declaredModelMaxOutputTokens(mergedOut[0]), 64000);
+  assert.equal(mergedOut[0].maxOutputTokensOverride, 0);
+  assert.equal(lib.openCodeModelLimit('m3', {models: [{id: 'm3', contextLength: 1000000, maxOutputTokens: 32000, maxOutputTokensOverride: 24576}]}).output, 24576);
 });
 
 test('Codex 模型目录：固定列出 default 与 default[1m]，普通 272K、1M 变体 1M', () => {
@@ -1834,4 +1845,64 @@ test('自定义连接器额度：不可用或没有任何数值时不生成展�
   assert.deepEqual(scriptQuota.buildScriptQuotaRows({available: false, total: 100}), []);
   assert.deepEqual(scriptQuota.buildScriptQuotaRows({available: true, title: '空额度'}), []);
   assert.deepEqual(scriptQuota.buildScriptQuotaRows(null), []);
+});
+
+
+test('resolveNextLogsPageSize 阻断同容器尺寸下混合行高引起的页容量来回震荡', () => {
+  const layoutA = lib.buildLogsPageSizeLayoutKey({
+    panelWidth: 1280,
+    panelHeight: 720,
+    advancedOpen: false,
+    decisionOpen: false,
+    columnsKey: 'time,model,provider,status',
+  });
+  let history = { layoutKey: '', seen: [10] };
+
+  // 10 -> 18（首次量高，接受）
+  let step = lib.resolveNextLogsPageSize({ current: 10, candidate: 18, layoutKey: layoutA, history });
+  assert.equal(step.next, 18);
+  history = step.history;
+
+  // 18 行里出现双行 Provider / 滚动条变化，重新量出 13（未试过，接受）
+  step = lib.resolveNextLogsPageSize({ current: 18, candidate: 13, layoutKey: layoutA, history });
+  assert.equal(step.next, 13);
+  history = step.history;
+
+  // 13 行没有滚动条后可用高度恢复，又量出 18（同布局里已离开过 18，必须拒绝以免死循环抖动）
+  step = lib.resolveNextLogsPageSize({ current: 13, candidate: 18, layoutKey: layoutA, history });
+  assert.equal(step.next, 13);
+  history = step.history;
+
+  // 窗口真正放大或展开高级栏后，布局签名变化，允许重新适配到新页容量
+  const layoutB = lib.buildLogsPageSizeLayoutKey({
+    panelWidth: 1440,
+    panelHeight: 900,
+    advancedOpen: false,
+    decisionOpen: false,
+    columnsKey: 'time,model,provider,status',
+  });
+  step = lib.resolveNextLogsPageSize({ current: 13, candidate: 22, layoutKey: layoutB, history });
+  assert.equal(step.next, 22);
+});
+
+test('readLogsRefreshMode / writeLogsRefreshMode 默认实时低延迟并按作用域持久化切换', () => {
+  const store = new Map();
+  const prevWindow = globalThis.window;
+  globalThis.window = {
+    localStorage: {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => { store.set(k, String(v)); },
+      removeItem: (k) => { store.delete(k); },
+    },
+  };
+  try {
+    assert.equal(lib.readLogsRefreshMode('u1'), 'realtime');
+    lib.writeLogsRefreshMode('disk_saver', 'u1');
+    assert.equal(lib.readLogsRefreshMode('u1'), 'disk_saver');
+    assert.equal(lib.readLogsRefreshMode('u2'), 'realtime');
+    lib.writeLogsRefreshMode('realtime', 'u1');
+    assert.equal(lib.readLogsRefreshMode('u1'), 'realtime');
+  } finally {
+    globalThis.window = prevWindow;
+  }
 });

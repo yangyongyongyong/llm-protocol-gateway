@@ -644,7 +644,7 @@ func (s *Server) proxyClaudeToResponses(w http.ResponseWriter, r *http.Request, 
 	// so the response hop can restore identity. Also covers Claude OAuth
 	// TitleCase cloaking via ClientToolNames().
 	model = applyProviderModelMapping(provider, model)
-	claudeReq, toolCtx, err := responsesToClaudeRequestDirect(responsesReq, model, maxOutputTokensOverrideFrom(r.Context()))
+	claudeReq, toolCtx, err := responsesToClaudeRequestDirect(responsesReq, model, effectiveClaudeMaxTokensForProviderModel(provider, model, maxOutputTokensOverrideFrom(r.Context())))
 	if err != nil {
 		return 0, TokenUsage{}, nil, err
 	}
@@ -664,62 +664,6 @@ func (b *bufferResponseWriter) Header() http.Header { return http.Header{} }
 func (b *bufferResponseWriter) WriteHeader(int)     {}
 func (b *bufferResponseWriter) Write(p []byte) (int, error) {
 	return b.buf.Write(p)
-}
-
-// pipeResponseWriter adapts an io.Writer (the write end of an io.Pipe) into an
-// http.ResponseWriter so a stream converter can write its first-hop output
-// directly into the pipe. Flush is a no-op: io.Pipe writes are synchronous
-// (they block until the reader consumes), so backpressure and real-time
-// delivery are inherent.
-type pipeResponseWriter struct {
-	w io.Writer
-}
-
-func (p *pipeResponseWriter) Header() http.Header         { return http.Header{} }
-func (p *pipeResponseWriter) WriteHeader(int)             {}
-func (p *pipeResponseWriter) Write(b []byte) (int, error) { return p.w.Write(b) }
-func (p *pipeResponseWriter) Flush()                      {}
-
-// streamTwoHop pipes a two-hop streaming protocol conversion so the second hop
-// consumes the first hop's SSE output incrementally instead of waiting for the
-// whole first hop to buffer (the old bufferResponseWriter approach, which
-// destroyed TTFT on dual-hop flows like Claude↔Responses). The first hop runs
-// in a goroutine writing into an io.Pipe; the second hop reads from it and
-// writes to the real client w.
-//
-// Usage precedence matches the previous buffered behavior: on first-hop error,
-// return its usage+error; otherwise prefer the first hop's token usage unless
-// it is zero, then fall back to the second hop's usage; the returned error is
-// the second hop's.
-func streamTwoHop(w http.ResponseWriter, upstream io.Reader, model string, firstHop, secondHop streamConverter) (TokenUsage, error) {
-	pr, pw := io.Pipe()
-	var (
-		firstUsage TokenUsage
-		firstErr   error
-		done       = make(chan struct{})
-	)
-	go func() {
-		defer close(done)
-		firstUsage, firstErr = firstHop(&pipeResponseWriter{w: pw}, upstream, model)
-		if firstErr != nil {
-			_ = pw.CloseWithError(firstErr)
-			return
-		}
-		_ = pw.Close()
-	}()
-
-	secondUsage, secondErr := secondHop(w, pr, model)
-	// Unblock the first-hop goroutine if the second hop stopped reading early.
-	_ = pr.CloseWithError(secondErr)
-	<-done
-
-	if firstErr != nil {
-		return firstUsage, firstErr
-	}
-	if firstUsage.InputTokens == 0 && firstUsage.OutputTokens == 0 {
-		return secondUsage, secondErr
-	}
-	return firstUsage, secondErr
 }
 
 type streamBridgeRecorder struct {

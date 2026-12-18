@@ -193,6 +193,23 @@ func minimalClaudeUpstreamPassthrough(provider domain.Provider) bool {
 // applyClaudeMaxTokensOverride writes only the explicit per-Key output cap.
 // It deliberately leaves every other field (thinking, stop_sequences, tools)
 // untouched, and does nothing when no cap is configured.
+// applyClaudeMaxTokensOverrideForProvider 在透传路径上仅当存在显式密钥覆盖或
+// 模型级手动覆盖时才改写 max_tokens，未设置覆盖时保持客户端原始值不变。
+func applyClaudeMaxTokensOverrideForProvider(body []byte, provider domain.Provider, keyOverride int) []byte {
+	if keyOverride > 0 {
+		return applyClaudeMaxTokensOverride(body, keyOverride)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil || payload == nil {
+		return body
+	}
+	model, _ := payload["model"].(string)
+	if modelOverride := modelMaxOutputOverrideFor(provider, model); modelOverride > 0 {
+		return applyClaudeMaxTokensOverride(body, modelOverride)
+	}
+	return body
+}
+
 func applyClaudeMaxTokensOverride(body []byte, maxTokens int) []byte {
 	if maxTokens <= 0 {
 		return body
@@ -230,7 +247,7 @@ func rewriteClaudeUpstreamMaxTokens(body []byte, provider domain.Provider, maxTo
 	if model != "" {
 		payload["model"] = model
 	}
-	payload["max_tokens"] = effectiveClaudeMaxTokens(model, maxTokensOverride)
+	payload["max_tokens"] = effectiveClaudeMaxTokensForProviderModel(provider, model, maxTokensOverride)
 	sanitizeClaudePassThroughDisabledThinkingEffort(payload)
 	normalizeClaudeThinkingOff(payload, model)
 	clampClaudeAdaptiveEffort(payload, model)

@@ -92,10 +92,22 @@ func claudeModelAliasEntries(catalog []domain.Model) []map[string]any {
 			"display_name":     target,
 			"created_at":       "",
 			"max_input_tokens": contextLen,
-			"max_tokens":       resolveModelMaxOutputTokens(target, contextLen),
+			"max_tokens":       catalogModelMaxOutputTokens(catalog, target),
 		})
 	}
 	return entries
+}
+
+// catalogModelMaxOutputTokens 返回目录里目标模型对外宣称的最大输出上限（含运维覆盖）。
+func catalogModelMaxOutputTokens(catalog []domain.Model, model string) int {
+	want := strings.ToLower(strings.TrimSpace(model))
+	for _, item := range catalog {
+		id := strings.ToLower(strings.TrimSpace(item.ID))
+		if id == want || (want != "" && strings.HasSuffix(id, "/"+want)) {
+			return modelMaxOutputTokens(item)
+		}
+	}
+	return resolveModelMaxOutputTokens(model, resolveModelContextLength(model, 0))
 }
 
 // catalogModelWindow 是目录里那个模型的窗口：别名（sonnet → claude-sonnet-5）

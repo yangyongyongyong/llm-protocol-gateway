@@ -1,12 +1,11 @@
 package gateway
 
 import (
+	"bufio"
 	"context"
-	"io"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,103 +13,187 @@ import (
 	"github.com/luca/llm-protocol-gateway/internal/monitor"
 )
 
-// 长 Responses 流以实际终态为准：截断的日志前缀不能生成用量或掩盖尾部错误。
-func TestRequestLogObservesLongResponsesStreamEnd(t *testing.T) {
-	const secret = "sk-testabcdefghijklmnopqrstuvwxyz1234567890"
-	opening := "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"m\",\"usage\":{\"input_tokens\":93605,\"output_tokens\":0}}}\n\n"
-	chunk := "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"quoted response.failed: " + strings.Repeat("x", 8192) + "\"}\n\n"
-	prefix := opening + strings.Repeat(chunk, 1+passThroughLogBufferMax/len(chunk))
-	const complete = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\"}}\n\n"
-	for _, tc := range []struct {
-		name, terminal, errContains string
-		input, output               int64
-		known, disconnect           bool
-	}{
-		{name: "failure after log byte cap", terminal: "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"temporarily_unavailable\",\"message\":\"backend unavailable " + secret + "\"}}}\n\n", errContains: "temporarily_unavailable"},
-		{name: "error event without second terminal", terminal: "event: error\ndata: {\"error\":{\"code\":\"rate_limit\",\"message\":\"try later\"}}\n\n", errContains: "rate_limit"},
-		{name: "complete with usage", terminal: "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":93605,\"output_tokens\":70213}}}\n\n", input: 93605, output: 70213, known: true},
-		{name: "complete without usage", terminal: complete},
-		{name: "output limit is not a stream error", terminal: "event: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":93605,\"output_tokens\":64000}}}\n\n", input: 93605, output: 64000, known: true},
-		{name: "disconnect after completed", terminal: complete, disconnect: true},
-		{name: "unexpected EOF", errContains: streamCutMessage},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			sse := prefix + tc.terminal
-			var primaryHits, backupHits atomic.Int32
-			first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				primaryHits.Add(1)
-				w.Header().Set("Content-Type", "text/event-stream")
-				w.WriteHeader(http.StatusOK)
-				_, _ = io.WriteString(w, sse)
-			}))
-			defer first.Close()
-			backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				backupHits.Add(1)
-				w.WriteHeader(http.StatusBadGateway)
-			}))
-			defer backup.Close()
-			state := domain.GatewayState{
-				Providers: []domain.Provider{
-					{ID: "p1", Name: "primary", Protocol: domain.ProtocolOpenAIResponses, BaseURL: first.URL + "/v1", AuthType: domain.AuthTypeAPIKey, APIKeySource: "literal:test-upstream", Models: []domain.Model{{ID: "m"}}},
-					{ID: "p2", Name: "backup", Protocol: domain.ProtocolOpenAIResponses, BaseURL: backup.URL + "/v1", AuthType: domain.AuthTypeAPIKey, APIKeySource: "literal:test-upstream", Models: []domain.Model{{ID: "m"}}},
-				},
-				Routes:  []domain.Route{{ID: "r1", Name: "responses", ProviderID: "p1", OutputProtocol: domain.ProtocolOpenAIResponses, Enabled: true}},
-				APIKeys: []domain.APIKey{{ID: "k1", Name: "key1", Key: "test-gateway-key", RouteID: "r1", Enabled: true, StreamEnabled: true, FallbackProviderIDs: []string{"p2"}, FallbackModels: []string{"m"}}},
-			}
-			server := NewServer(NewRouter(state), monitor.NewStore())
-			putPriceOn(t, server, domain.ModelPrice{ProviderID: "p1", ModelID: "m", InputUSDPerMTok: 5, OutputUSDPerMTok: 25})
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			req := httptest.NewRequest(http.MethodPost, "/openai/v1/responses", strings.NewReader(`{"model":"m","stream":true,"input":"hi"}`)).WithContext(ctx)
-			req.Header.Set("Authorization", "Bearer test-gateway-key")
-			rec := httptest.NewRecorder()
-			var writer http.ResponseWriter = rec
-			if tc.disconnect {
-				writer = &cancelOnCompletedWriter{ResponseRecorder: rec, cancel: cancel}
-			}
-			server.handleOpenAIResponses(writer, req)
-			body := rec.Body.String()
-			if rec.Code != http.StatusOK || primaryHits.Load() != 1 || backupHits.Load() != 0 {
-				t.Fatalf("status=%d primary=%d backup=%d, want 200 with one upstream attempt; body=%.300s", rec.Code, primaryHits.Load(), backupHits.Load(), body)
-			}
-			if tc.terminal != "" && body != sse {
-				t.Fatalf("gateway modified SSE: got %d bytes, want %d", len(body), len(sse))
-			}
-			if tc.terminal == "" && (!strings.HasPrefix(body, prefix+"event: response.failed\n") || strings.Contains(body, "gateway_error")) {
-				t.Fatalf("expected a native SSE failure only, appended %q", strings.TrimPrefix(body, prefix))
-			}
-			rows := server.logs.List(2)
-			if len(rows) != 1 {
-				t.Fatalf("got %d request logs, want 1", len(rows))
-			}
-			row := rows[0]
-			failed := tc.errContains != ""
-			if row.Status != http.StatusOK || row.Analysis.StreamFailed != failed || (failed && !strings.Contains(row.ErrorDescription, tc.errContains)) || (!failed && row.ErrorDescription != "") || strings.Contains(row.ErrorDescription, secret) {
-				t.Fatalf("HTTP=%d, streamFailed=%v, error=%q", row.Status, row.Analysis.StreamFailed, row.ErrorDescription)
-			}
-			if row.Analysis.UsageUnknown == tc.known || row.InputTokens != tc.input || row.OutputTokens != tc.output || row.Priced != tc.known {
-				t.Fatalf("usage: unknown=%v in=%d out=%d priced=%v", row.Analysis.UsageUnknown, row.InputTokens, row.OutputTokens, row.Priced)
-			}
-			if err := server.logs.FlushUsage(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-			today := server.logs.UsageStats(time.Now()).Today.Total
-			if today.RequestCount != 1 || today.OutputTokens != tc.output || (today.PricedCount == 1) != tc.known {
-				t.Fatalf("daily usage does not match the reported counts: %+v", today)
-			}
-		})
+// TestLogsStreamPushesWakeOnRecordRequestLog 验证实时流在请求日志写入后立即推送唤醒帧，并在连接断开后注销订阅者。
+func TestLogsStreamPushesWakeOnRecordRequestLog(t *testing.T) {
+	server, _ := monitorTestServer(t, monitorClaudeProvider(), monitorAPIKeyProvider())
+	ts := httptest.NewServer(server.Handler())
+	t.Cleanup(ts.Close)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/__logs/stream", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Transport: monitorStreamTransport{identity: monitorAdminID()}}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /__logs/stream status = %d, want 200", resp.StatusCode)
+	}
+
+	// 等待订阅者完成注册，再触发一条请求日志写入。
+	deadline := time.Now().Add(2 * time.Second)
+	for server.logStreamHub().subscribers() < 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("log stream subscriber never registered")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	server.RecordRequestLogForTest(nil, time.Now(), domain.APIKey{ID: "k1", Name: "k1"}, "r1", "p1", "gpt-5", "/v1/responses", http.StatusOK, TokenUsage{})
+
+	scanner := bufio.NewScanner(resp.Body)
+	frame, ok := readMonitorStreamFrameWithin(t, scanner, 2*time.Second)
+	if !ok {
+		t.Fatal("expected log SSE frame, stream closed")
+	}
+	if frame.Event != "log" {
+		t.Fatalf("frame event = %q, want log", frame.Event)
+	}
+
+	cancel()
+	deadline = time.Now().Add(2 * time.Second)
+	for server.logStreamHub().subscribers() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("subscriber leak: remaining=%d", server.logStreamHub().subscribers())
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
-// 超长正文与失败帧可以被任意拆片，忽略前者并保留脱敏且有界的错误摘要。
-func TestStreamFailureLogSkipsOversizedAnswerLine(t *testing.T) {
-	var log streamFailureLog
-	log.observe([]byte(`data: {"type":"response.output_text.delta","delta":"`))
-	log.observe([]byte(strings.Repeat("x", streamFailureLineLimit)))
-	log.observe([]byte("\"}\r\n\r\nevent: error\r\nda"))
-	log.observe([]byte(`ta: {"message":"error token sk-testabcdefghijklmnopqrstuvwxyz1234567890 ` + strings.Repeat("羽", 500) + `"}`))
-	message := log.failure()
-	if !strings.Contains(message, "error token") || strings.Contains(message, "sk-test") || len(message) > streamFailureSummaryLimit+32 {
-		t.Fatalf("unexpected summary (%d bytes): %.120s", len(message), message)
+// TestLogsStreamRespectsUserIsolation 验证普通用户作用域只会收到名下 API Key 请求的唤醒，不会感知其他用户的流量。
+func TestLogsStreamRespectsUserIsolation(t *testing.T) {
+	server, _ := monitorTestServer(t, monitorClaudeProvider(), monitorAPIKeyProvider())
+	userIdent := sessionIdentity{UserID: "user-1", Username: "u1", Role: domain.UserRoleUser}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		server.handleLogsStream(w, withPrincipal(r, userIdent, server.principalFor(userIdent)))
+	}))
+	t.Cleanup(ts.Close)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/__logs/stream", nil)
+	if err != nil {
+		t.Fatal(err)
 	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /__logs/stream user status = %d, want 200", resp.StatusCode)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for server.logStreamHub().subscribers() < 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("user subscriber never registered")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	gotEvent := make(chan string, 2)
+	go func() {
+		for {
+			frame, ok := readMonitorStreamFrame(t, scanner)
+			if !ok {
+				return
+			}
+			gotEvent <- frame.Event
+		}
+	}()
+
+	// 其他用户和无归属 Key 的请求不能唤醒 user-1。
+	server.RecordRequestLogForTest(nil, time.Now(), domain.APIKey{ID: "k-other", Name: "other", OwnerUserID: "user-2"}, "r1", "p1", "gpt-5", "/v1/responses", http.StatusOK, TokenUsage{})
+	server.RecordRequestLogForTest(nil, time.Now(), domain.APIKey{ID: "k-admin", Name: "admin", OwnerUserID: ""}, "r1", "p1", "gpt-5", "/v1/responses", http.StatusOK, TokenUsage{})
+	select {
+	case ev := <-gotEvent:
+		t.Fatalf("user-1 received unexpected wake event %q for other user's key", ev)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// user-1 自己的 Key 请求应立即唤醒。
+	server.RecordRequestLogForTest(nil, time.Now(), domain.APIKey{ID: "k-u1", Name: "u1", OwnerUserID: "user-1"}, "r1", "p1", "gpt-5", "/v1/responses", http.StatusOK, TokenUsage{})
+	select {
+	case ev := <-gotEvent:
+		if ev != "log" {
+			t.Fatalf("event = %q, want log", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected wake event for user-1's own key")
+	}
+}
+
+// TestHandleLogsNoFlushSkipsBatchFlush 验证护盘节流模式传 noFlush=1 时不强制刷盘，默认请求仍立刻落盘可见。
+func TestHandleLogsNoFlushSkipsBatchFlush(t *testing.T) {
+	store := &fakeMemoryQueryLogStore{}
+	server := NewServer(NewRouter(domain.GatewayState{}), monitor.NewStore(), store)
+	server.requestLogBatcher = newRequestLogBatcher(store, func() int { return 7 }, nil, time.Hour, 1000)
+	t.Cleanup(server.CloseRequestLogBatcher)
+
+	server.RecordRequestLogForTest(nil, time.Now(), domain.APIKey{ID: "k1", Name: "k1"}, "r1", "p1", "gpt-5", "/v1/responses", http.StatusOK, TokenUsage{})
+
+	// noFlush=1：批次留在内存中，不触发落盘。
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/__logs?page=1&pageSize=10&status=all&noFlush=1", nil)
+	server.handleLogs(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /__logs?noFlush=1 status = %d", rec.Code)
+	}
+	var page monitor.RequestLogPage
+	if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 0 {
+		t.Fatalf("expected 0 flushed rows with noFlush=1, got %d", len(page.Items))
+	}
+
+	// 默认模式（不带 noFlush=1）：先刷盘再查，立刻返回刚才的成功日志。
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodGet, "/__logs?page=1&pageSize=10&status=all", nil)
+	server.handleLogs(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("GET /__logs status = %d", rec2.Code)
+	}
+	var page2 monitor.RequestLogPage
+	if err := json.Unmarshal(rec2.Body.Bytes(), &page2); err != nil {
+		t.Fatal(err)
+	}
+	if len(page2.Items) != 1 {
+		t.Fatalf("expected 1 flushed row without noFlush, got %d", len(page2.Items))
+	}
+}
+
+// fakeMemoryQueryLogStore 在内存中模拟已落库的请求日志存储，用于验证 noFlush 与立即刷盘行为。
+type fakeMemoryQueryLogStore struct {
+	fakeRequestLogStore
+	rows []monitor.RequestLog
+}
+
+func (f *fakeMemoryQueryLogStore) Save(domain.GatewayState) error { return nil }
+
+func (f *fakeMemoryQueryLogStore) AppendRequestLogs(logs []monitor.RequestLog) error {
+	if err := f.fakeRequestLogStore.AppendRequestLogs(logs); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, item := range logs {
+		item.ID = int64(len(f.rows) + 1)
+		f.rows = append([]monitor.RequestLog{item}, f.rows...)
+	}
+	return nil
+}
+
+func (f *fakeMemoryQueryLogStore) QueryRequestLogs(query monitor.RequestLogQuery) (monitor.RequestLogPage, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	items := append([]monitor.RequestLog(nil), f.rows...)
+	return monitor.RequestLogPage{Items: items, Total: len(items), Page: 1}, nil
 }

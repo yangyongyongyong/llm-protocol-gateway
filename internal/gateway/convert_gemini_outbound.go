@@ -15,9 +15,9 @@ import (
 	"time"
 )
 
-// 本文件补齐「客户端协议 → Gemini 上游」这一方向：
-//   Chat / Responses / Claude 请求先收敛成 Chat 中间形状，
-//   再转成 Gemini generateContent 请求；回包再沿原路转回客户端协议。
+// 本文件实现「OpenAI Chat ↔ Gemini 上游」直转核心及 Gemini 公共工具函数；
+// 「Claude ↔ Gemini」与「Responses ↔ Gemini」已升级为 1-hop 直接转换
+// （分别位于 convert_gemini_claude_direct*.go 与 convert_gemini_responses_direct*.go）。
 //
 // Gemini 入站（客户端发 Gemini，上游是 Chat/Responses/Claude）已经在
 // convert_gemini_openai.go 与 convert_gemini_claude_responses.go 中实现；
@@ -1099,6 +1099,9 @@ func geminiTokenUsageAsChat(usage TokenUsage) map[string]any {
 	}
 	if usage.CacheTokens > 0 {
 		out["prompt_tokens_details"] = map[string]any{"cached_tokens": usage.CacheTokens}
+	}
+	if usage.CacheWriteTokens > 0 {
+		out["cache_creation_input_tokens"] = usage.CacheWriteTokens
 	}
 	return out
 }
