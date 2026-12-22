@@ -107,6 +107,8 @@ func (s *Server) handleGeminiGenerateContent(w http.ResponseWriter, r *http.Requ
 		writeGeminiError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	endWidgetReq := s.beginWidgetRequest(r)
+	defer endWidgetReq()
 	status, usage, responseLog, execErr := s.executeProtocolFlow(w, r, route, decision, model, geminiReq, domain.ProtocolGemini, false)
 	if execErr != nil {
 		requestLogLevel := "error"

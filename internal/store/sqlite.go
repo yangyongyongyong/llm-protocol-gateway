@@ -667,6 +667,14 @@ func (s *Store) Load(defaultState domain.GatewayState) (domain.GatewayState, err
 			state.BackgroundAuto = cfg
 		}
 	}
+	if raw := s.setting("desktopWidgetV1"); raw != "" {
+		var cfg domain.DesktopWidgetSettings
+		if err := json.Unmarshal([]byte(raw), &cfg); err == nil {
+			state.DesktopWidget = domain.NormalizeDesktopWidgetSettings(cfg)
+		}
+	} else {
+		state.DesktopWidget = domain.DefaultDesktopWidgetSettings()
+	}
 	if raw := s.setting("providerRequestAdapters"); raw != "" {
 		var adapters map[string]*domain.RequestAdapter
 		if err := json.Unmarshal([]byte(raw), &adapters); err == nil {
@@ -1017,6 +1025,13 @@ func (s *Store) Save(state domain.GatewayState) error {
 		return err
 	}
 	if err := setSetting(tx, "backgroundAuto", string(backgroundAutoJSON)); err != nil {
+		return err
+	}
+	desktopWidgetJSON, err := json.Marshal(domain.NormalizeDesktopWidgetSettings(state.DesktopWidget))
+	if err != nil {
+		return err
+	}
+	if err := setSetting(tx, "desktopWidgetV1", string(desktopWidgetJSON)); err != nil {
 		return err
 	}
 	adapters := make(map[string]*domain.RequestAdapter, len(state.Providers))

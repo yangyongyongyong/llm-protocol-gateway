@@ -117,6 +117,15 @@ bash scripts/install-macos-app-bundle.sh "desktop/build/bin/LLM Protocol Gateway
 - 该开关只允许本机访问：`GET /__desktop/sleep-prevention`，写入 `PATCH /__desktop/sleep-prevention`，body 为 `{"enabled":true|false}`。
 - 目前仅支持 macOS 和 Windows；Linux 不显示此设置。
 
+## 桌面 Mini 悬浮条（macOS）
+
+macOS 桌面 App 提供一个置顶且不抢焦点的纯数据 Mini 悬浮条（`NSPanel` + 透明 `WKWebView` 加载 `/widget`），用于在不切窗口的前提下盯住每次模型调用结果：
+
+- **默认展示指标**：输出速度（`tok/s`，流式优先按首字后耗时精算、非流式估算带 `~`）与输出 Token 量；可在设置页勾选并排序「输入 Token」「缓存命中率」（同时兼容缓存读取与缓存写入，含总输入归一化与首轮只写标示）「首字耗时 TTFT」「总耗时」「请求模型」「实际模型」「承接 Provider」「并发推理数」「单次费用」。
+- **交互与位置**：按住胶囊任意位置可拖到桌面任意角落（跨越全屏桌面跟随，位置自动防抖写入 SQLite `desktopWidgetV1`）；点击或操作不会抢走终端/IDE 焦点。
+- **实时性与噪声过滤**：通过内存态 `GET /__widget/stream` SSE 实时更新在飞请求数与刚完成的调用摘要，零 SQLite 写盘开销；默认开启「忽略后台请求」，过滤 `memory_consolidation`、自检探活与 `count_tokens_stub`。
+- **入口**：控制台「设置 → 桌面 Mini 悬浮条」（支持预览与重置位置），或菜单栏「网关 → 切换桌面 Mini 悬浮条」。API：`GET/PATCH /__settings/desktop-widget`、`GET /__widget/snapshot`、`GET /__widget/stream`。
+
 ## 与 LaunchAgent 切换
 
 LaunchAgent 标签：`com.luca.llm-protocol-gateway`。

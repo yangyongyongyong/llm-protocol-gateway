@@ -22,6 +22,7 @@ import {
     UI_USAGE_AUTO_POLL_EVENT,
     peerProviderCardAuthLabel,
     protocolLabel,
+    protocolTone,
     providerConnectKind,
     providerSupportProtocols,
     resetHint,
@@ -1174,17 +1175,19 @@ export function ProviderCard({ active, selected, name, providerId, protocol, ton
   // Provider 不再强调某个“默认协议”：把兜底协议、探测结果和显式端点合并成
   // 一组平权徽章，Gemini 也走同一套标签，不再被误写成 OpenAI Chat。
   const supportedProtocols = providerSupportProtocols(provider);
+  // 每种协议使用固定色彩（protocolTone），不再仅首枚高亮其余全刷青色，
+  // 确保不同 Provider 卡片上的同一协议（例如 OpenAI Chat）颜色始终一致。
   const protocolBadges = supportedProtocols.length > 0
-    ? supportedProtocols.map((item, index) => (
+    ? supportedProtocols.map((item) => (
         <Badge
           key={item}
-          tone={index === 0 ? tone : 'cyan'}
+          tone={protocolTone(item)}
           title="网关识别或实测支持的上游协议；客户端协议不同时优先按原协议直通，不支持再转换"
         >
           {protocolLabel(item)}
         </Badge>
       ))
-    : [<Badge key="fallback" tone="slate">{protocol}</Badge>];
+    : [<Badge key="fallback" tone={tone}>{protocol}</Badge>];
   const isUnavailable = healthStatus === 'unavailable';
   const modelRestrictions = provider?.modelAvailability || [];
   const modelRestrictionHint = modelRestrictions.length

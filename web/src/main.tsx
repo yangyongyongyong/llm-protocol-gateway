@@ -19,6 +19,7 @@ import {
 import {UsagePage} from './components/usage';
 import {MachineStatusPage} from './components/machine_status';
 import {DesktopUpdateCard, DesktopUpdateToast} from './components/desktop_update';
+import {DesktopWidgetSettingsCard, DesktopWidgetView} from './components/desktop_widget';
 import {runCloudflareAuthPoll} from './pollers';
 import {PwaInstallButton, PwaInstallPrompt} from './components/pwa_install';
 import {registerPwaServiceWorker, startPwaInstallCapture} from './pwa_install_store';
@@ -8200,6 +8201,7 @@ function App() {
                   <div className="hint-text">默认关闭。开启后只阻止系统因空闲休眠，显示器仍可关闭；合盖、低电量保护、手动关机或系统更新仍可能中断服务。关闭后不再持有任何本应用电源断言。</div>
                 </div>
               ) : null}
+              <DesktopWidgetSettingsCard onToast={showToast} />
               <DesktopUpdateCard onToast={showToast} />
               <div className="card panel">
                 <div className="panel-header">
@@ -9076,7 +9078,7 @@ function App() {
                       {knownProtocols.length > 0 ? (
                         <div className="provider-badges">
                           {knownProtocols.map((protocol) => (
-                            <Badge key={protocol} tone="cyan">{protocolLabel(protocol)}</Badge>
+                            <Badge key={protocol} tone={protocolTone(protocol)}>{protocolLabel(protocol)}</Badge>
                           ))}
                         </div>
                       ) : null}
@@ -9943,7 +9945,10 @@ function App() {
   );
 }
 
-createRoot(document.getElementById('root')!).render(<App />);
-// beforeinstallprompt 只在满足条件时发一次，必须赶在挂载前监听。
-startPwaInstallCapture();
-registerPwaServiceWorker();
+const isDesktopWidgetPage = typeof window !== 'undefined' && window.location.pathname === '/widget';
+createRoot(document.getElementById('root')!).render(isDesktopWidgetPage ? <DesktopWidgetView /> : <App />);
+if (!isDesktopWidgetPage) {
+  // beforeinstallprompt 只在满足条件时发一次，必须赶在挂载前监听。
+  startPwaInstallCapture();
+  registerPwaServiceWorker();
+}

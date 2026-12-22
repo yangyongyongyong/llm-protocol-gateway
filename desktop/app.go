@@ -16,6 +16,7 @@ import (
 	appstartup "github.com/luca/llm-protocol-gateway/internal/autostart"
 	"github.com/luca/llm-protocol-gateway/internal/clidesktop"
 	"github.com/luca/llm-protocol-gateway/internal/desktopupdate"
+	"github.com/luca/llm-protocol-gateway/internal/domain"
 	"github.com/luca/llm-protocol-gateway/internal/gateway"
 	"github.com/luca/llm-protocol-gateway/internal/packaged"
 	"github.com/wailsapp/wails/v2/pkg/menu"
@@ -92,6 +93,9 @@ func (a *App) buildMenu() *menu.Menu {
 	gatewayMenu.AddSeparator()
 	gatewayMenu.AddText("打开公网访问页", nil, func(_ *menu.CallbackData) {
 		a.OpenPublicAccessPage()
+	})
+	gatewayMenu.AddText("切换桌面 Mini 悬浮条", nil, func(_ *menu.CallbackData) {
+		a.ToggleDesktopWidget()
 	})
 	gatewayMenu.AddText("停止 LaunchAgent 后台服务", nil, func(_ *menu.CallbackData) {
 		msg, err := a.StopLaunchAgent()
@@ -200,6 +204,7 @@ func (a *App) startup(ctx context.Context) {
 	a.startDesktopUpdater()
 	markReady()
 	a.verifyLocalUI()
+	a.setupDesktopWidget()
 }
 
 // verifyLocalUI fails loudly when the console is not being served: a missing
@@ -287,6 +292,7 @@ func (a *App) domReady(ctx context.Context) {
 }
 
 func (a *App) shutdown(_ context.Context) {
+	destroyDesktopWidgetWindow()
 	if a.updaterCancel != nil {
 		a.updaterCancel()
 	}
@@ -647,5 +653,65 @@ func ensurePackagedWebDistEnv() {
 	}
 	if dist := os.Getenv("GATEWAY_WEB_DIST"); dist != "" {
 		slog.Info("using packaged web dist", "path", dist)
+	}
+}
+
+// setupDesktopWidget 把网关的悬浮条配置与 macOS 原生透明浮窗同步，并接管拖动持久化与主窗唤起。
+func (a *App) setupDesktopWidget() {
+	if a.rt == nil || a.rt.Server() == nil {
+		return
+	}
+	server := a.rt.Server()
+	widgetURL := fmt.Sprintf("%s/widget?v=%s", a.rt.LocalURL(), appVersion())
+	configureWidgetCallbacks(
+		func(x, y float64) {
+			if err := server.UpdateDesktopWidgetPosition(x, y); err != nil {
+				slog.Warn("persist desktop widget position failed", "error", err)
+			}
+		},
+		func(action string) {
+			switch action {
+			case "openConsole":
+				a.showMainWindow("")
+			case "openWidgetSettings":
+				a.showMainWindow("/settings")
+			case "hideWidget":
+				if _, err := server.SetDesktopWidgetEnabled(false); err != nil {
+					slog.Warn("hide desktop widget failed", "error", err)
+				}
+			}
+		},
+	)
+	server.SetDesktopWidgetChangeHandler(func(cfg domain.DesktopWidgetSettings) {
+		applyDesktopWidgetWindow(widgetURL, cfg)
+	})
+	server.SetDesktopConsoleOpener(func() {
+		a.showMainWindow("")
+	})
+	applyDesktopWidgetWindow(widgetURL, server.DesktopWidgetSettings())
+}
+
+// showMainWindow 显示主控制台窗口；如果指定了路由路径则在前端跳过去。
+func (a *App) showMainWindow(path string) {
+	if a.ctx == nil {
+		return
+	}
+	runtime.WindowShow(a.ctx)
+	runtime.WindowUnminimise(a.ctx)
+	if strings.TrimSpace(path) != "" && a.rt != nil {
+		target := fmt.Sprintf("%s%s", a.rt.LocalURL(), path)
+		runtime.WindowExecJS(a.ctx, fmt.Sprintf(`if (window.location.pathname !== %q) { window.location.assign(%q); }`, path, target))
+	}
+}
+
+// ToggleDesktopWidget 切换桌面 Mini 悬浮条的显示与持久化状态。
+func (a *App) ToggleDesktopWidget() {
+	if a.rt == nil || a.rt.Server() == nil {
+		return
+	}
+	server := a.rt.Server()
+	cur := server.DesktopWidgetSettings()
+	if _, err := server.SetDesktopWidgetEnabled(!cur.Enabled); err != nil {
+		slog.Warn("toggle desktop widget failed", "error", err)
 	}
 }

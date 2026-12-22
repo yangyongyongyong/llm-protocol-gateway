@@ -1782,3 +1782,57 @@ export type QuotaTaskPage = {
   tasks: ScheduledTask[];
   recentRuns: ScheduledTaskRun[];
 };
+
+export type WidgetMetricKey =
+  | 'speed'
+  | 'outputTokens'
+  | 'inputTokens'
+  | 'cacheHitRate'
+  | 'ttft'
+  | 'latency'
+  | 'requestedModel'
+  | 'model'
+  | 'provider'
+  | 'inFlight'
+  | 'cost';
+
+export type DesktopWidgetSettings = {
+  enabled: boolean;
+  metrics: WidgetMetricKey[];
+  ignoreBackground: boolean;
+  idleBehavior: 'sticky' | 'auto_hide';
+  holdSeconds: number;
+  opacity: number;
+  posX?: number;
+  posY?: number;
+};
+
+export type WidgetCallSummary = {
+  seq: number;
+  time: string;
+  providerId: string;
+  providerName?: string;
+  model: string;
+  protocolFlow?: string;
+  status: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheTokens: number;
+  cacheWriteTokens?: number;
+  latencyMs: number;
+  ttftMs: number;
+  outputTokPerSec: number;
+  speedExact: boolean;
+  costMicros?: number;
+  priced?: boolean;
+  background?: boolean;
+};
+
+export type WidgetSnapshot = {
+  settings: DesktopWidgetSettings;
+  desktopAvailable: boolean;
+  inFlight: number;
+  lastCall?: WidgetCallSummary;
+  lastPrimaryCall?: WidgetCallSummary;
+  updatedAt: string;
+};

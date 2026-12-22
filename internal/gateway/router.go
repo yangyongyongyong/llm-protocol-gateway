@@ -250,6 +250,26 @@ func (r *Router) SetBackgroundAuto(cfg domain.BackgroundAutoSettings) {
 	r.state.BackgroundAuto = cfg
 }
 
+// DesktopWidget 返回当前归一化后的桌面 Mini 悬浮条配置。
+func (r *Router) DesktopWidget() domain.DesktopWidgetSettings {
+	if r == nil {
+		return domain.DefaultDesktopWidgetSettings()
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return domain.NormalizeDesktopWidgetSettings(r.state.DesktopWidget)
+}
+
+// SetDesktopWidget 更新内存中的桌面 Mini 悬浮条配置。
+func (r *Router) SetDesktopWidget(cfg domain.DesktopWidgetSettings) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.state.DesktopWidget = domain.NormalizeDesktopWidgetSettings(cfg)
+}
+
 func (r *Router) SetPreventSleep(enabled bool) {
 	if r == nil {
 		return

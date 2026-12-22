@@ -285,8 +285,10 @@ func routePermission(method, path string) *domain.Permission {
 		return perm(domain.PermQuotaKeeperManage)
 	case "/__prices":
 		return perm(domain.PermPricing)
-	case "/__monitor/stream":
+	case "/__monitor/stream", "/__widget/snapshot", "/__widget/stream":
 		return perm(domain.PermMonitorView)
+	case "/__widget/open-console":
+		return nil
 	case "/__public", "/__public/control-token":
 		return perm(domain.PermPublicAccess)
 	}

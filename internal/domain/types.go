@@ -1223,6 +1223,104 @@ type RouteDecision struct {
 
 // DataPaths lists absolute filesystem locations for user-level gateway data.
 // All of these live outside the macOS .app bundle so App updates keep state.
+// DesktopWidgetSettings 记录 macOS 桌面 Mini 悬浮条的展示与行为配置。
+// 零值代表尚未初始化；归一化后默认展示输出速度与输出 Token 量，并过滤后台噪声请求。
+type DesktopWidgetSettings struct {
+	Enabled          bool     `json:"enabled"`
+	Metrics          []string `json:"metrics"`
+	IgnoreBackground bool     `json:"ignoreBackground"`
+	IdleBehavior     string   `json:"idleBehavior"` // sticky | auto_hide
+	HoldSeconds      int      `json:"holdSeconds"`
+	Opacity          int      `json:"opacity"` // 55..100
+	PosX             *float64 `json:"posX,omitempty"`
+	PosY             *float64 `json:"posY,omitempty"`
+}
+
+const (
+	WidgetMetricSpeed          = "speed"
+	WidgetMetricOutputTokens   = "outputTokens"
+	WidgetMetricInputTokens    = "inputTokens"
+	WidgetMetricCacheHitRate   = "cacheHitRate"
+	WidgetMetricTTFT           = "ttft"
+	WidgetMetricLatency        = "latency"
+	WidgetMetricRequestedModel = "requestedModel"
+	WidgetMetricModel          = "model"
+	WidgetMetricProvider       = "provider"
+	WidgetMetricInFlight       = "inFlight"
+	WidgetMetricCost           = "cost"
+
+	WidgetIdleSticky   = "sticky"
+	WidgetIdleAutoHide = "auto_hide"
+)
+
+// DefaultDesktopWidgetSettings 返回桌面 Mini 悬浮条的默认配置。
+func DefaultDesktopWidgetSettings() DesktopWidgetSettings {
+	return DesktopWidgetSettings{
+		Enabled:          false,
+		Metrics:          []string{WidgetMetricSpeed, WidgetMetricOutputTokens},
+		IgnoreBackground: true,
+		IdleBehavior:     WidgetIdleSticky,
+		HoldSeconds:      15,
+		Opacity:          92,
+	}
+}
+
+// NormalizeDesktopWidgetSettings 校验并规整桌面 Mini 悬浮条配置。
+// 当配置处于零值未初始化状态时补齐默认字段；显式保存后的布尔开关会原样保留。
+func NormalizeDesktopWidgetSettings(cfg DesktopWidgetSettings) DesktopWidgetSettings {
+	defaults := DefaultDesktopWidgetSettings()
+	uninitialized := len(cfg.Metrics) == 0 && strings.TrimSpace(cfg.IdleBehavior) == "" && cfg.HoldSeconds == 0 && cfg.Opacity == 0 && !cfg.Enabled && !cfg.IgnoreBackground
+	if uninitialized {
+		return defaults
+	}
+	allowed := map[string]bool{
+		WidgetMetricSpeed:          true,
+		WidgetMetricOutputTokens:   true,
+		WidgetMetricInputTokens:    true,
+		WidgetMetricCacheHitRate:   true,
+		WidgetMetricTTFT:           true,
+		WidgetMetricLatency:        true,
+		WidgetMetricRequestedModel: true,
+		WidgetMetricModel:          true,
+		WidgetMetricProvider:       true,
+		WidgetMetricInFlight:       true,
+		WidgetMetricCost:           true,
+	}
+	seen := make(map[string]bool, len(cfg.Metrics))
+	metrics := make([]string, 0, len(cfg.Metrics))
+	for _, raw := range cfg.Metrics {
+		key := strings.TrimSpace(raw)
+		if !allowed[key] || seen[key] {
+			continue
+		}
+		seen[key] = true
+		metrics = append(metrics, key)
+	}
+	if len(metrics) == 0 {
+		metrics = append(metrics, WidgetMetricSpeed, WidgetMetricOutputTokens)
+	}
+	cfg.Metrics = metrics
+	switch strings.TrimSpace(cfg.IdleBehavior) {
+	case WidgetIdleAutoHide:
+		cfg.IdleBehavior = WidgetIdleAutoHide
+	default:
+		cfg.IdleBehavior = WidgetIdleSticky
+	}
+	if cfg.HoldSeconds < 1 {
+		cfg.HoldSeconds = defaults.HoldSeconds
+	} else if cfg.HoldSeconds > 300 {
+		cfg.HoldSeconds = 300
+	}
+	if cfg.Opacity == 0 {
+		cfg.Opacity = defaults.Opacity
+	} else if cfg.Opacity < 55 {
+		cfg.Opacity = 55
+	} else if cfg.Opacity > 100 {
+		cfg.Opacity = 100
+	}
+	return cfg
+}
+
 // BackgroundAutoSettings 记录后台自动向外部/上游发请求的各类开关（零值 = 默认开启）。
 type BackgroundAutoSettings struct {
 	OAuthUsageRefreshDisabled  bool `json:"oauthUsageRefreshDisabled,omitempty"`
@@ -1284,6 +1382,8 @@ type GatewayState struct {
 	// BackgroundAuto 控制后台周期刷新、故障恢复探测、互联同步与保存时自动协议探测；
 	// 各字段使用 *Disabled 语义，零值即默认开启，保证开箱体验且可在控制台随时关闭。
 	BackgroundAuto BackgroundAutoSettings `json:"backgroundAuto,omitempty"`
+	// DesktopWidget 控制 macOS 桌面端纯数据 Mini 悬浮条的展示字段、行为与位置。
+	DesktopWidget DesktopWidgetSettings `json:"desktopWidget,omitempty"`
 	// WebExposed controls whether the HTTP server binds all interfaces (0.0.0.0)
 	// so LAN / tunnel clients can reach the management UI and APIs. When false,
 	// the server listens on 127.0.0.1 only (local App / loopback).

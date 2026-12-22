@@ -1765,6 +1765,25 @@ test('providerSupportProtocols：合并兜底、探测与显式端点且含 Gemi
   assert.deepEqual(protocols, ['openai_chat', 'openai_responses', 'claude', 'gemini']);
 });
 
+test('providerSupportProtocols 与 protocolTone：协议显示顺序固定且每种协议颜色唯一稳定', () => {
+  const protocols = lib.providerSupportProtocols({
+    protocol: 'openai_responses',
+    protocolSupport: ['gemini', 'claude', 'openai_chat', 'custom_unknown'],
+    protocolEndpoints: {
+      claude: 'https://relay.example/v1/messages',
+      openai_chat: 'https://relay.example/v1/chat/completions',
+      ignored_proto: 'https://relay.example/ignored',
+    },
+  });
+  assert.deepEqual(protocols, ['openai_chat', 'openai_responses', 'claude', 'gemini']);
+
+  assert.equal(lib.protocolTone('openai_chat'), 'blue');
+  assert.equal(lib.protocolTone('openai_responses'), 'amber');
+  assert.equal(lib.protocolTone('claude'), 'purple');
+  assert.equal(lib.protocolTone('gemini'), 'green');
+  assert.equal(lib.flowBadgeTone('Gemini'), 'green');
+});
+
 test('providerAuthHeaderForProtocols：单协议走原生头，多协议走 Authorization', () => {
   assert.equal(lib.providerAuthHeaderForProtocols(['gemini']), 'x-goog-api-key');
   assert.equal(lib.providerAuthHeaderForProtocols(['claude']), 'x-api-key');
@@ -1905,4 +1924,133 @@ test('readLogsRefreshMode / writeLogsRefreshMode 默认实时低延迟并按作�
   } finally {
     globalThis.window = prevWindow;
   }
+});
+
+
+// ── macOS 桌面 Mini 悬浮条纯函数 ──────────────────────────────────────────
+test('formatWidgetTokens 与 formatWidgetSpeed：紧凑格式与精算/估算标记正确', () => {
+  assert.equal(lib.formatWidgetTokens(980), '980 tok');
+  assert.equal(lib.formatWidgetTokens(14250), '14.3k tok');
+  assert.equal(lib.formatWidgetTokens(1250000), '1.25M tok');
+  assert.equal(lib.formatWidgetSpeed(148.4, true), '148 tok/s');
+  assert.equal(lib.formatWidgetSpeed(42.67, false), '~42.7 tok/s');
+  assert.equal(lib.formatWidgetSpeed(0, false), '—');
+});
+
+test('buildWidgetMetricItems：默认按顺序输出速度与输出 Token，并支持别名去重后的模型名', () => {
+  const call = {
+    seq: 7,
+    time: '2026-12-21T03:00:00Z',
+    providerId: 'pod',
+    providerName: 'Pod 上游',
+    model: 'p2[1m] -> gemini-4-hydrogen',
+    status: 200,
+    inputTokens: 12000,
+    outputTokens: 1280,
+    cacheTokens: 8000,
+    latencyMs: 3000,
+    ttftMs: 500,
+    outputTokPerSec: 512,
+    speedExact: true,
+    costMicros: 8400,
+    priced: true,
+  };
+  const defaults = lib.buildWidgetMetricItems([], call, 0);
+  assert.deepEqual(
+    defaults.map((item) => [item.key, item.value]),
+    [
+      ['speed', '512 tok/s'],
+      ['outputTokens', '1,280 tok'],
+    ],
+  );
+  const custom = lib.buildWidgetMetricItems(['model', 'provider', 'ttft', 'inFlight', 'cost'], call, 2);
+  assert.deepEqual(
+    custom.map((item) => [item.key, item.value]),
+    [
+      ['model', 'gemini-4-hydrogen'],
+      ['provider', 'Pod 上游'],
+      ['ttft', '500ms'],
+      ['inFlight', '2 路'],
+      ['cost', '$0.0084'],
+    ],
+  );
+});
+
+test('normalizePromptTokenStats 与桌面悬浮条缓存命中率/请求模型：兼容缓存读写及映射口径', () => {
+  // 1) 包含缓存读写的总输入口径（如 Claude 经网关归一化 / OpenCode Go）
+  const inclusive = lib.normalizePromptTokenStats(1000, 600, 200);
+  assert.equal(inclusive.totalInput, 1000);
+  assert.equal(inclusive.nonCachedInput, 200);
+  assert.equal(inclusive.hitRatePct, 60);
+
+  // 2) 独占未缓存口径（input < cacheRead + cacheWrite）
+  const exclusive = lib.normalizePromptTokenStats(10, 100, 50);
+  assert.equal(exclusive.totalInput, 160);
+  assert.equal(exclusive.nonCachedInput, 10);
+  assert.equal(exclusive.hitRatePct, 62.5);
+
+  // 3) 仅缓存写入、读取为 0 的独占口径
+  const writeOnly = lib.normalizePromptTokenStats(50, 0, 1000);
+  assert.equal(writeOnly.totalInput, 1050);
+  assert.equal(writeOnly.nonCachedInput, 50);
+  assert.equal(writeOnly.hitRatePct, 0);
+
+  // 4) buildWidgetMetricItems 检验 cacheHitRate 与 requestedModel
+  const readAndWriteItems = lib.buildWidgetMetricItems(
+    ['requestedModel', 'model', 'cacheHitRate'],
+    {
+      seq: 10,
+      time: '2026-12-22T02:00:00Z',
+      providerId: 'pod',
+      providerName: 'Pod',
+      model: 'p5[1m] -> gemini-4-hydrogen',
+      status: 200,
+      inputTokens: 1000,
+      outputTokens: 200,
+      cacheTokens: 600,
+      cacheWriteTokens: 200,
+      latencyMs: 2000,
+      ttftMs: 400,
+      outputTokPerSec: 125,
+      speedExact: true,
+    },
+    0,
+  );
+  assert.deepEqual(
+    readAndWriteItems.map((item) => [item.key, item.value]),
+    [
+      ['requestedModel', 'p5[1m]'],
+      ['model', 'gemini-4-hydrogen'],
+      ['cacheHitRate', '60.0%'],
+    ],
+  );
+  assert.ok(readAndWriteItems[2].title?.includes('缓存读 600') && readAndWriteItems[2].title?.includes('缓存写 200'));
+
+  const writeOnlyItems = lib.buildWidgetMetricItems(
+    ['requestedModel', 'cacheHitRate', 'inputTokens'],
+    {
+      seq: 11,
+      time: '2026-12-22T02:01:00Z',
+      providerId: 'claude',
+      model: 'claude-sonnet-4-6',
+      status: 200,
+      inputTokens: 50,
+      outputTokens: 100,
+      cacheTokens: 0,
+      cacheWriteTokens: 1000,
+      latencyMs: 1500,
+      ttftMs: 500,
+      outputTokPerSec: 100,
+      speedExact: true,
+    },
+    0,
+  );
+  assert.deepEqual(
+    writeOnlyItems.map((item) => [item.key, item.value]),
+    [
+      ['requestedModel', 'claude-sonnet-4-6'],
+      ['cacheHitRate', '0% · 写'],
+      ['inputTokens', '1,050 tok'],
+    ],
+  );
 });

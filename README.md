@@ -16,7 +16,8 @@
   <a href="#-下载与安装">下载</a> ·
   <a href="#-快速开始">快速开始</a> ·
   <a href="#-部署">部署</a> ·
-  <a href="#-文档">文档</a>
+  <a href="#-文档">文档</a> ·
+  <a href="#-开源协议">开源协议</a>
 </p>
 
 ---
@@ -277,7 +278,7 @@ curl -s http://127.0.0.1:18093/__health
 ### 桌面 App
 
 Wails 打包的桌面应用覆盖 macOS / Windows / Linux，内置同一套核心与 `web/dist`，关闭窗口后继续在后台运行；
-macOS 版内置 `cloudflared`，可直接开启 Cloudflare 公网访问；桌面 App 可从 GitHub Release 自动更新，并在新版本启动失败或健康检查异常时自动回退上一版。预编译包见上方的「下载与安装」，
+macOS 版内置 `cloudflared`，可直接开启 Cloudflare 公网访问；桌面 App 可从 GitHub Release 自动更新，并在新版本启动失败或健康检查异常时自动回退上一版。预编译包见上方的「下载与安装」，同时提供置顶不抢焦点的 macOS 桌面纯数据 Mini 悬浮条（实时展示输出速度、输出 Token 量等可配指标）。
 macOS 本地构建与使用细节见 **[macOS App](docs/macos-app.md)**。
 
 ```bash
@@ -334,6 +335,16 @@ curl -s http://127.0.0.1:18093/v1/chat/completions \
 - 新建控制台账号、设置或更改密码仅限本机或局域网直连。空实例可在内网首设；已有用户或业务配置的实例应在本机补设内置管理员密码，不能从远程接管。
 - 上游凭证、请求/响应正文与日志均存放在本地 SQLite，请自行做好磁盘与备份的访问控制。
 - 截图与文档不得包含真实密钥、账号邮箱或服务器地址。
+
+---
+
+## 📄 开源协议
+
+本项目采用 **[MIT + NO CLAUDE License (`MITNC-1.0`)](LICENSE)**（SPDX：`LicenseRef-MITNC-1.0`，上游规范见 [the-shop/mitnc](https://github.com/the-shop/mitnc)）：
+
+- **一般授权（MIT 条款）**：除协议第 2 条列明的受限主体（Excluded Party）外，任何个人或组织均可免费使用、复制、修改、合并、发布、分发、再授权及出售本项目的源码、文档与衍生作品，仅需保留原版权声明、本协议全文及第 2 条的流转约束。
+- **排除主体（No Claude Exclusion）**：明确不向 Anthropic, PBC 及其关联实体、代表其行事的人员，以及其拥有或控制的爬虫、训练/微调/蒸馏/评估流水线、产品与内部研究模型授予任何版权、专利或其他许可，并保留所有文本与数据挖掘（TDM）权利（详见 [LICENSE](LICENSE) 第 2 条）。
+- **第三方声明**：仓库中包含或适配的第三方开源组件与字体仍适用各自原有协议，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ---
 

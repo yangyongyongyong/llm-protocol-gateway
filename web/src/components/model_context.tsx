@@ -8,6 +8,7 @@ import {
   formatUSDPerMTok,
   modelContextLabel,
   protocolLabel,
+  providerSupportProtocols,
   resolveEffectiveModelPrice,
   upstreamModelForPricing,
 } from '../lib';
@@ -210,17 +211,15 @@ export function ModelContextDialog({
 
   const nativeProtocolDirty = nativeProtocol !== currentNativeProtocol;
   const supportedNativeProtocols = React.useMemo(() => {
-    const seen = new Set<Protocol>();
-    const add = (raw?: string) => {
-      if (raw && ['openai_chat', 'openai_responses', 'claude', 'gemini'].includes(raw)) {
-        seen.add(raw as Protocol);
-      }
-    };
-    add(provider?.protocol);
-    for (const item of provider?.protocolSupport || []) add(item);
-    for (const item of Object.keys(provider?.protocolEndpoints || {})) add(item);
-    if (currentNativeProtocol) seen.add(currentNativeProtocol);
-    return [...seen];
+    const merged = providerSupportProtocols({
+      protocol: provider?.protocol,
+      protocolSupport: [
+        ...(provider?.protocolSupport || []),
+        ...(currentNativeProtocol ? [currentNativeProtocol] : []),
+      ],
+      protocolEndpoints: provider?.protocolEndpoints,
+    });
+    return merged;
   }, [provider?.protocol, provider?.protocolSupport, provider?.protocolEndpoints, currentNativeProtocol]);
 
   // 价格输入校验

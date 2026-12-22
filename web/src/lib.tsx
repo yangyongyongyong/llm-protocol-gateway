@@ -6,7 +6,10 @@ import {
   APIKeyDayStats,
   BadgeTone,
   CloudflareZoneOption,
+  DesktopWidgetSettings,
   GatewayState,
+  WidgetCallSummary,
+  WidgetMetricKey,
   LegacyRequestStatsSnapshot,
   LogEntry,
   Model,
@@ -620,7 +623,9 @@ export function providerSupportProtocols(value: {
   for (const [protocol, raw] of Object.entries(value?.protocolEndpoints || {})) {
     if (String(raw || '').trim()) add(protocol);
   }
-  return [...seen];
+  // 固定输出顺序（OpenAI Chat → OpenAI Responses → Claude → Gemini），
+  // 避免不同 Provider 因探测顺序或兜底协议不同导致卡片徽章排列杂乱。
+  return STANDARD_PROVIDER_PROTOCOLS.filter((protocol) => seen.has(protocol));
 }
 
 /**
@@ -1972,6 +1977,7 @@ export function httpStatusLabel(status?: number) {
 export function flowBadgeTone(item: string): BadgeTone {
   if (item === 'Claude' || item === 'Claude 消息') return 'purple';
   if (item.includes('Responses') || item.includes('响应')) return 'amber';
+  if (item === 'Gemini' || item === 'Gemini 原生') return 'green';
   if (item === '转换' || item === 'Convert') return 'cyan';
   return 'blue';
 }
@@ -4738,17 +4744,20 @@ export function healthTone(status: string): BadgeTone {
   return 'slate';
 }
 
-export function normalizePromptTokenStats(input: number, cache: number) {
-  // InputTokens from API is prompt total (inclusive). Legacy rows may store
-  // exclusive non-cached counts; when cache > input, treat as Claude semantics.
+/** 归一化 Prompt 输入与缓存读写统计：同时兼容含缓存的总输入口径与 Claude 等独占未缓存输入口径。 */
+export function normalizePromptTokenStats(input: number, cache: number, cacheWrite = 0) {
+  // InputTokens from API is prompt total (inclusive of cache read & cache write).
+  // Legacy rows or exclusive Anthropic-style reports may store non-cached counts;
+  // when input < cacheRead + cacheWrite, recover totalInput consistently.
   const cacheHits = Math.max(0, cache || 0);
+  const cacheWrites = Math.max(0, cacheWrite || 0);
   let totalInput = Math.max(0, input || 0);
-  if (cacheHits > 0 && totalInput < cacheHits) {
-    totalInput += cacheHits;
+  if ((cacheHits > 0 || cacheWrites > 0) && totalInput < cacheHits + cacheWrites) {
+    totalInput += cacheHits + cacheWrites;
   }
-  const nonCachedInput = Math.max(0, totalInput - cacheHits);
+  const nonCachedInput = Math.max(0, totalInput - cacheHits - cacheWrites);
   const hitRatePct = totalInput > 0 ? Math.min(100, (cacheHits / totalInput) * 100) : 0;
-  return { totalInput, cacheHits, nonCachedInput, hitRatePct };
+  return { totalInput, cacheHits, cacheWrites, nonCachedInput, hitRatePct };
 }
 
 export function thermalPressureLabel(level?: string) {
@@ -5723,4 +5732,178 @@ export function resolveNextLogsPageSize(input: {
   }
   seen.push(input.candidate);
   return { next: input.candidate, history: { layoutKey: input.layoutKey, seen } };
+}
+
+
+export const WIDGET_METRIC_OPTIONS: Array<{ key: WidgetMetricKey; label: string; shortLabel: string }> = [
+  { key: 'speed', label: '输出速度 (tok/s)', shortLabel: '速度' },
+  { key: 'outputTokens', label: '输出 Token 量', shortLabel: '输出' },
+  { key: 'inputTokens', label: '输入 Token 量', shortLabel: '输入' },
+  { key: 'cacheHitRate', label: '缓存命中率', shortLabel: '缓存' },
+  { key: 'ttft', label: '首字耗时 (TTFT)', shortLabel: 'TTFT' },
+  { key: 'latency', label: '总耗时', shortLabel: '耗时' },
+  { key: 'requestedModel', label: '请求模型', shortLabel: '请求模型' },
+  { key: 'model', label: '实际模型', shortLabel: '模型' },
+  { key: 'provider', label: '承接 Provider', shortLabel: '上游' },
+  { key: 'inFlight', label: '并发推理数', shortLabel: '并发' },
+  { key: 'cost', label: '单次费用', shortLabel: '费用' },
+];
+
+export const defaultDesktopWidgetSettings: DesktopWidgetSettings = {
+  enabled: false,
+  metrics: ['speed', 'outputTokens'],
+  ignoreBackground: true,
+  idleBehavior: 'sticky',
+  holdSeconds: 15,
+  opacity: 92,
+};
+
+/** 紧凑格式化桌面悬浮条中的 Token 计数，超万时用 k/M 保持胶囊宽度稳定。 */
+export function formatWidgetTokens(tokens: number): string {
+  const n = Math.max(0, Math.round(tokens || 0));
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2).replace(/\.00$/, '')}M tok`;
+  if (n >= 10_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, '')}k tok`;
+  return `${n.toLocaleString('en-US')} tok`;
+}
+
+/** 紧凑格式化桌面悬浮条中的输出速度，流式精算直接显示，非流式近似值带 ~ 前缀。 */
+export function formatWidgetSpeed(speed: number, exact: boolean): string {
+  if (!speed || speed <= 0) return '—';
+  const rounded = speed >= 100 ? Math.round(speed) : Number(speed.toFixed(1));
+  return `${exact ? '' : '~'}${rounded} tok/s`;
+}
+
+/** 把一条最近调用摘要与在飞数按配置项格式化成桌面 Mini 悬浮条的展示段。 */
+export function buildWidgetMetricItems(
+  metrics: WidgetMetricKey[],
+  call: WidgetCallSummary | undefined,
+  inFlight: number,
+): Array<{ key: WidgetMetricKey; label: string; value: string; title?: string; tone?: 'ok' | 'warn' | 'bad' | 'live' }> {
+  const order = metrics.length > 0 ? metrics : defaultDesktopWidgetSettings.metrics;
+  const items: Array<{ key: WidgetMetricKey; label: string; value: string; title?: string; tone?: 'ok' | 'warn' | 'bad' | 'live' }> = [];
+  for (const key of order) {
+    switch (key) {
+      case 'speed': {
+        const value = call ? formatWidgetSpeed(call.outputTokPerSec, call.speedExact) : '—';
+        items.push({
+          key,
+          label: '速度',
+          value,
+          title: call ? (call.speedExact ? '流式首字后生成速度' : '端到端平均估算速度') : undefined,
+          tone: call && call.outputTokPerSec >= 40 ? 'ok' : undefined,
+        });
+        break;
+      }
+      case 'outputTokens': {
+        const value = call && call.outputTokens > 0 ? formatWidgetTokens(call.outputTokens) : (call ? '0 tok' : '—');
+        items.push({
+          key,
+          label: '输出',
+          value,
+          title: call ? `输出 ${call.outputTokens.toLocaleString('en-US')} tokens` : undefined,
+        });
+        break;
+      }
+      case 'inputTokens': {
+        if (!call) {
+          items.push({ key, label: '输入', value: '—' });
+          break;
+        }
+        const { totalInput, cacheHits, cacheWrites, nonCachedInput } = normalizePromptTokenStats(
+          call.inputTokens,
+          call.cacheTokens,
+          call.cacheWriteTokens || 0,
+        );
+        const value = totalInput > 0 ? formatWidgetTokens(totalInput) : '0 tok';
+        items.push({
+          key,
+          label: '输入',
+          value,
+          title: `输入 ${totalInput.toLocaleString('en-US')} tokens（缓存读 ${cacheHits.toLocaleString('en-US')} · 缓存写 ${cacheWrites.toLocaleString('en-US')} · 未缓存 ${nonCachedInput.toLocaleString('en-US')}）`,
+        });
+        break;
+      }
+      case 'cacheHitRate': {
+        if (!call) {
+          items.push({ key, label: '缓存', value: '—' });
+          break;
+        }
+        const { totalInput, cacheHits, cacheWrites, nonCachedInput, hitRatePct } = normalizePromptTokenStats(
+          call.inputTokens,
+          call.cacheTokens,
+          call.cacheWriteTokens || 0,
+        );
+        if (totalInput <= 0) {
+          items.push({ key, label: '缓存', value: '—', title: '本次请求未上报输入 Token 用量' });
+          break;
+        }
+        const pctText = hitRatePct >= 99.95
+          ? '100%'
+          : hitRatePct > 0 && hitRatePct < 0.1
+            ? '<0.1%'
+            : hitRatePct === 0
+              ? '0%'
+              : `${hitRatePct.toFixed(1)}%`;
+        const value = cacheHits === 0 && cacheWrites > 0 ? '0% · 写' : pctText;
+        items.push({
+          key,
+          label: '缓存',
+          value,
+          title: `缓存命中率 ${pctText} · 缓存读 ${cacheHits.toLocaleString('en-US')} · 缓存写 ${cacheWrites.toLocaleString('en-US')} · 未缓存 ${nonCachedInput.toLocaleString('en-US')} · 总输入 ${totalInput.toLocaleString('en-US')}`,
+          tone: hitRatePct >= 50 ? 'ok' : undefined,
+        });
+        break;
+      }
+      case 'ttft': {
+        const ms = call?.ttftMs || 0;
+        const value = ms > 0 ? (ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${ms}ms`) : '—';
+        items.push({ key, label: '首字', value, tone: ms > 5000 ? 'warn' : undefined });
+        break;
+      }
+      case 'latency': {
+        const ms = call?.latencyMs || 0;
+        const value = ms > 0 ? (ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${ms}ms`) : '—';
+        items.push({ key, label: '耗时', value, tone: ms >= 20000 ? 'warn' : undefined });
+        break;
+      }
+      case 'requestedModel': {
+        const full = (call?.model || '').trim();
+        const idx = full.indexOf(' -> ');
+        const requested = idx >= 0 ? (full.slice(0, idx).trim() || full.slice(idx + 4).trim()) : full;
+        const effective = idx >= 0 ? full.slice(idx + 4).trim() : full;
+        items.push({
+          key,
+          label: '请求模型',
+          value: requested || '—',
+          title: full ? (idx >= 0 ? `请求模型：${requested}（实际：${effective}）` : `请求模型：${requested}`) : undefined,
+        });
+        break;
+      }
+      case 'model': {
+        const full = (call?.model || '').trim();
+        const idx = full.lastIndexOf(' -> ');
+        const effective = idx >= 0 ? full.slice(idx + 4).trim() : full;
+        items.push({ key, label: '模型', value: effective || '—', title: full || undefined });
+        break;
+      }
+      case 'provider': {
+        const name = call?.providerName || call?.providerId || '';
+        items.push({ key, label: '上游', value: name || '—', title: call?.providerId || undefined });
+        break;
+      }
+      case 'inFlight': {
+        items.push({ key, label: '并发', value: `${Math.max(0, inFlight)} 路`, tone: inFlight > 0 ? 'live' : undefined });
+        break;
+      }
+      case 'cost': {
+        let value = '—';
+        if (call?.priced && typeof call.costMicros === 'number') {
+          value = formatCostMicros(call.costMicros);
+        }
+        items.push({ key, label: '费用', value });
+        break;
+      }
+    }
+  }
+  return items;
 }

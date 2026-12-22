@@ -200,6 +200,14 @@ type Server struct {
 	// logHub 向 GET /__logs/stream 广播请求日志更新唤醒信号。
 	logHub     *logStreamHub
 	logHubOnce sync.Once
+	// widgetHub 向 macOS 桌面 Mini 悬浮条广播在飞请求与刚完成的速率/Token 摘要。
+	widgetHub                  *widgetStreamHub
+	widgetHubOnce              sync.Once
+	desktopWidgetMu            sync.RWMutex
+	desktopWidgetSaveMu        sync.Mutex
+	desktopWidgetAvailable     bool
+	desktopWidgetChangeHandler func(domain.DesktopWidgetSettings)
+	desktopConsoleOpener       func()
 	// monitorTrafficAt throttles live request frames; guarded by monitorTrafficMu
 	// because every finished request writes it.
 	monitorTrafficMu sync.Mutex
@@ -595,6 +603,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /__settings/host-metrics", s.handleSetHostMetrics)
 	mux.HandleFunc("GET /__settings/background-auto", s.handleGetBackgroundAuto)
 	mux.HandleFunc("PATCH /__settings/background-auto", s.handleSetBackgroundAuto)
+	mux.HandleFunc("GET /__settings/desktop-widget", s.handleGetDesktopWidget)
+	mux.HandleFunc("PATCH /__settings/desktop-widget", s.handleSetDesktopWidget)
+	mux.HandleFunc("GET /__widget/snapshot", s.handleWidgetSnapshot)
+	mux.HandleFunc("GET /__widget/stream", s.handleWidgetStream)
+	mux.HandleFunc("POST /__widget/open-console", s.handleWidgetOpenConsole)
 	// Monitoring center: the unified event stream. The legacy /__alerts* routes
 	// and their scanner are gone; multi_ip/concurrent_ip detection now runs in
 	// the monitoring collector, and MigrateMonitoringV1 still folds the frozen
@@ -1991,6 +2004,7 @@ func (s *Server) recordRequestLogEx(r *http.Request, started time.Time, matchedK
 	// Live tail: only provider/model/status/timing leave this function; the
 	// bodies stay in the request log.
 	s.publishMonitorTraffic(entry)
+	s.publishWidgetCall(r, entry)
 	usageUserID := ""
 	if gatewayKeyMatched {
 		usageUserID = ownerUserIDForStats(matchedKey.OwnerUserID)
@@ -5477,6 +5491,8 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	if timing != nil {
 		timing.markPrepReady()
 	}
+	endWidgetReq := s.beginWidgetRequest(r)
+	defer endWidgetReq()
 	status, usage, responseLog, decision, effectiveModel, err := s.executeProtocolFlowWithFailover(wrapTTFTWriterWithTiming(w, started, &ttftMs, timing), r, route, decision, model, req, domain.ProtocolOpenAIChat, gatewayKeyMatched, matchedKey, gatewayKeyMatched)
 	logModel = finalizeRequestLogModel(logModel, model, effectiveModel)
 	if err != nil {
@@ -5605,6 +5621,8 @@ func (s *Server) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) {
 	if timing != nil {
 		timing.markPrepReady()
 	}
+	endWidgetReq := s.beginWidgetRequest(r)
+	defer endWidgetReq()
 	status, usage, responseLog, decision, effectiveModel, err := s.executeProtocolFlowWithFailover(wrapTTFTWriterWithTiming(w, started, &ttftMs, timing), r, route, decision, model, req, domain.ProtocolOpenAIResponses, gatewayKeyMatched, matchedKey, gatewayKeyMatched)
 	logModel = finalizeRequestLogModel(logModel, model, effectiveModel)
 	if err != nil {
@@ -6119,6 +6137,8 @@ func (s *Server) handleClaudeMessages(w http.ResponseWriter, r *http.Request) {
 	if timing != nil {
 		timing.markPrepReady()
 	}
+	endWidgetReq := s.beginWidgetRequest(r)
+	defer endWidgetReq()
 	status, usage, responseLog, decision, effectiveModel, err := s.executeProtocolFlowWithFailover(wrapTTFTWriterWithTiming(w, started, &ttftMs, timing), r, route, decision, model, req, domain.ProtocolClaude, gatewayKeyMatched, matchedKey, gatewayKeyMatched)
 	logModel = finalizeRequestLogModel(logModel, model, effectiveModel)
 	if err != nil {
