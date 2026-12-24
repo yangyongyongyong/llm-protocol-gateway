@@ -139,3 +139,54 @@ JSON 正文也被判成截断，客户端拿到 502。
 
 **部署状态**：源码修复需重新构建并替换系统 App，代理改动需在不影响当前会话时重启
 PyCharm 管理的进程后生效；不要把磁盘代码与正在运行的版本混为一谈。
+
+## 7. Codex 多子 Agent fork 交错 `aborted` 工具结果触发 Gemini 400（已修复）
+
+**现象**：使用 `pod`（`gemini-4-hydrogen`）多路并行 `spawn_agent` 时，部分子 Agent 首轮即连续返回
+`HTTP 400: upstream_error: Google rejected the request`，同批其余子 Agent 却一次成功。
+
+**根因**：Codex 在子 Agent fork 时会为父会话中尚未产生实有结果的 `function_call` 原地紧随插入合成
+`aborted` 的 `function_call_output`，当只有部分结果在后方补齐时，输入序列会呈交错状，例如
+`[fc1, fc2, fco2_s, fc3, fco3_s, fco1_r]`。此前 `responsesInputToGeminiContentsDirect` 按线性顺序逐项输出
+`contents`，把该序列转成了 `model(fc1, fc2)`（2 calls）→ `user(fr2)`（1 resp）→ `model(fc3)`（1 call）→
+`user(fr3, fr1)`（2 resps），破坏了 Gemini「每个含 `N` 个 `functionCall` 的 `model` turn 必须紧接一个含对应
+`N` 个 `functionResponse` 的 `user` turn」约束，同时还会把拆出来的 `fc3` 变成独立无签名的 `model` turn。
+
+**修复**：在 `internal/gateway/convert_gemini_responses_direct.go` 的 `responsesInputToGeminiContentsDirect`
+增加「未闭合工具调用批」机制：预扫描统计各配对键剩余 `output` 数，在当前批预期结果未全部收回前缓冲并合并
+`functionCall`（与批内 `reasoning`）及对应 `functionResponse`；待当前批预期计数归零时，按原始调用顺序对齐输出
+单一 `model(calls)` 与 `user(responses)`，随后再顺序输出批期间暂存的 `developer`/`user`/`assistant` 与多模态媒体。
+孤儿调用与孤儿结果单独按序输出而不污染当前批配对，正常 `1:1` 或多批并行调用在首轮归零时立即落盘、保持原有序列。
+
+**回归**：`internal/gateway/convert_gemini_responses_direct_test.go` 新增
+`TestDirectResponsesGeminiSubagentForkToolBatchAlignment`、
+`TestDirectResponsesGeminiConsecutiveParallelBatchesNotOvermerged`、
+`TestDirectResponsesGeminiMidBatchUserAndSystemDeferredAfterBatch` 与
+`TestDirectResponsesGeminiOrphanCallDoesNotHangOrFabricate`。
+
+## 8. `公司月度api` 中途插话取消请求引发 `connector is busy` 及 2 分钟模型冷却（已修复）
+
+**现象**：在 Orca 多子 Agent 并发调用 `公司月度api-米露`（`p1[1m] -> deepseek-v4.1-flash`）期间，
+对子 worker 中途插入补充指令取消在飞请求（`499 context canceled`）后，紧随重发的新请求在数十毫秒内返回
+`HTTP 429: rate_limit_error: connector is busy`，随后连续多条 `p1[1m]` 请求又在 3–7ms 内被网关直接拒绝，
+报错 `model temporarily unavailable: model "deepseek-v4.1-flash" on provider "公司月度api-米露" until +2m`。
+
+**根因**：三处叠加放大：
+1. `connectors/company-monthly-api/adapter.py` 原先使用阻塞式 `urllib.request.urlopen(..., timeout=300)`
+   等待非流式上游且未监听下游 TCP 断开，客户端取消后 Python 线程仍会占住 `SLOTS`（`maxConcurrentRequests=4`）
+   长达数分钟；同时 `SLOTS.acquire(blocking=False)` 零等待直接拒绝且未返回 `Retry-After`。
+2. `internal/gateway/provider_lanes.go` 的 `providerConcurrencyConfig` 仅对 WorkBuddy 注入默认排队等待，
+   脚本 Provider（只填了 `ProviderScript.MaxConcurrentRequests=4`、Provider 行 `QueueWaitSeconds=0`）
+   的默认排队窗口为 `0`，无法吸收短时并发重叠。
+3. `internal/gateway/provider_failover.go` 的 `busyRefusalText` 把 `"connector is busy"` 匹配为 `"is busy"`，
+   `genericFailureScope` 又将 `failoverBusy` 归入 `availabilityScopeModel`，导致单次本地连接器并发饱和
+   被写进 `modelAvailability` 并冷却整个 `deepseek-v4.1-flash` 模型 **2 分钟**。
+
+**修复**：
+- `connectors/company-monthly-api/adapter.py` 改为可中断的 `http.client` 上游请求并增加
+  `UpstreamAbortController` 后台监测下游 TCP FIN，客户端断开后在百毫秒级关闭上游连接并释放 `SLOTS`；
+  并发满时支持短暂排队（默认 15s，超时返回 `429` + `Retry-After: 2`）。同步重编 `company-monthly-api.custom-connector.json`。
+- `internal/gateway/provider_lanes.go` 为未显式设置 Provider 并发与等待时长的脚本 Provider 提供默认
+  `15s` 排队等待（`providerScriptDefaultQueueWaitSeconds`）。
+- `internal/gateway/provider_failover.go` 新增 `connectorBusyRefusalText`，将 `"connector is busy"` /
+  `"concurrency limit reached"` 归类为 `availabilityScopeRequest`：有备选时仍可切走，但绝不把模型冷却 2 分钟。

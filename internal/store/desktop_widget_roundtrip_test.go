@@ -23,6 +23,9 @@ func TestDesktopWidgetSettingsRoundTrip(t *testing.T) {
 	if loadedDefault.DesktopWidget.Enabled {
 		t.Fatal("桌面悬浮条默认应关闭")
 	}
+	if loadedDefault.DesktopWidget.DockMode != domain.WidgetDockFloating {
+		t.Fatalf("桌面悬浮条默认停靠模式应为 floating，实际: %q", loadedDefault.DesktopWidget.DockMode)
+	}
 	if !loadedDefault.DesktopWidget.IgnoreBackground {
 		t.Fatal("默认应忽略后台请求")
 	}
@@ -35,6 +38,7 @@ func TestDesktopWidgetSettingsRoundTrip(t *testing.T) {
 	px, py := 1280.5, 42.0
 	want := domain.DesktopWidgetSettings{
 		Enabled:          true,
+		DockMode:         domain.WidgetDockMenuBar,
 		Metrics:          []string{domain.WidgetMetricSpeed, domain.WidgetMetricOutputTokens, domain.WidgetMetricTTFT},
 		IgnoreBackground: false,
 		IdleBehavior:     domain.WidgetIdleAutoHide,
@@ -52,7 +56,7 @@ func TestDesktopWidgetSettingsRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := reloaded.DesktopWidget
-	if !got.Enabled || got.IgnoreBackground || got.IdleBehavior != domain.WidgetIdleAutoHide || got.HoldSeconds != 25 || got.Opacity != 85 {
+	if !got.Enabled || got.DockMode != domain.WidgetDockMenuBar || got.IgnoreBackground || got.IdleBehavior != domain.WidgetIdleAutoHide || got.HoldSeconds != 25 || got.Opacity != 85 {
 		t.Fatalf("持久化回读配置不一致: %+v", got)
 	}
 	if got.PosX == nil || *got.PosX != 1280.5 || got.PosY == nil || *got.PosY != 42.0 {

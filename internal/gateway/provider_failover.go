@@ -163,6 +163,9 @@ func classifyProviderFailover(status int, body []byte, transportErr error, fiveH
 		// A converted stream carries the vendor's refusal as an error event, so
 		// it reaches here as a transport error with the vendor's verdict inside
 		// its text. A model that is busy is still not an account that failed.
+		if connectorBusyRefusalText(strings.ToLower(transportErr.Error())) {
+			return failoverBusy, "connector_busy"
+		}
 		if busyRefusalText(transportErr.Error()) {
 			return failoverBusy, "model_busy"
 		}
@@ -175,6 +178,9 @@ func classifyProviderFailover(status int, body []byte, transportErr error, fiveH
 	softThrottle := containsAnyHint(msg, softThrottleHints)
 	if payloadTooLargeRefusal(status, body, transportErr) {
 		return failoverPromptRefusal, "payload_too_large"
+	}
+	if status == http.StatusTooManyRequests && connectorBusyRefusalText(msg) {
+		return failoverBusy, "connector_busy"
 	}
 	if busyRefusalText(msg) {
 		return failoverBusy, "model_busy"
@@ -255,6 +261,13 @@ func payloadTooLargeRefusal(status int, body []byte, err error) bool {
 		strings.Contains(text, "payload_too_large") ||
 		strings.Contains(text, "messages are too large") ||
 		strings.Contains(text, "request body too large")
+}
+
+// connectorBusyRefusalText 判断报错是否来自本机自定义连接器的并发槽位饱和。
+// 这类 429 只代表本地并发槽短暂占满，不能写进 modelAvailability 冷却模型 2 分钟。
+func connectorBusyRefusalText(msg string) bool {
+	return strings.Contains(msg, "connector is busy") ||
+		strings.Contains(msg, "concurrency limit reached")
 }
 
 func busyRefusalText(msg string) bool {
@@ -794,6 +807,14 @@ func genericFailureScope(class failoverClass, status int, body []byte, err error
 	case failoverPromptRefusal, failoverNone:
 		return availabilityScopeRequest
 	case failoverBusy:
+		// 本地连接器并发饱和属于单次并发拥挤，切走或返回 429 即可，绝不能冷却该模型。
+		msg := strings.ToLower(summarizeUpstreamHTTPError(status, body))
+		if err != nil {
+			msg += " " + strings.ToLower(err.Error())
+		}
+		if connectorBusyRefusalText(msg) {
+			return availabilityScopeRequest
+		}
 		return availabilityScopeModel
 	}
 	if modelSpecificFailureText(status, body, err) {

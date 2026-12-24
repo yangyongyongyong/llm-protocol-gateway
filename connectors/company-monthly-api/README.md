@@ -29,6 +29,7 @@ JSON，因此 connector 采用：
 - 支持文本、reasoning item、function call、custom tool call 和并行 tool args。
 - 非流式请求原样返回上游完整 JSON。
 - usage、工具调用参数和 reasoning 内容不写入日志。
+- 并发槽位支持短暂排队（默认最多 15 秒，可用 `COMPANY_MONTHLY_QUEUE_WAIT_SEC` 调整），超时返回 `429` + `Retry-After: 2`；客户端/网关取消在飞请求时会主动断开上游连接并立即释放槽位，避免取消请求把槽位占满到 300 秒超时。
 
 ## 额度接口
 

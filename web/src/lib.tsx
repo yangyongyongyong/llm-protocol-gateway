@@ -547,8 +547,12 @@ export const fixedOutputLabels = ['OpenAI Chat', 'OpenAI Responses', 'Claude', '
  * 把它们显示出来只会让用户以为表单自己长出了 URL（旧版探测曾这样回填）。
  */
 export function protocolEndpointDraft(provider: Provider): Record<string, string> {
-  const base = (provider.baseUrl || '').trim().replace(/\/+$/, '').toLowerCase();
   const draft: Record<string, string> = {openai_chat: '', openai_responses: '', claude: '', gemini: ''};
+  // 自定义连接器 / 内联脚本 Provider 的请求地址由网关自己的本地适配器端口派生，
+  // protocolEndpoints 在这里既不显示也不应被克隆/回写，否则复制 Provider 时会把
+  // 原实例的 127.0.0.1:<旧端口> 一起带过去，导致新实例请求打到别的账号。
+  if (provider.customProviderId || provider.providerScript) return draft;
+  const base = (provider.baseUrl || '').trim().replace(/\/+$/, '').toLowerCase();
   for (const [protocol, value] of Object.entries(provider.protocolEndpoints || {})) {
     const trimmed = (value || '').trim();
     if (!trimmed) continue;
@@ -5751,6 +5755,7 @@ export const WIDGET_METRIC_OPTIONS: Array<{ key: WidgetMetricKey; label: string;
 
 export const defaultDesktopWidgetSettings: DesktopWidgetSettings = {
   enabled: false,
+  dockMode: 'floating',
   metrics: ['speed', 'outputTokens'],
   ignoreBackground: true,
   idleBehavior: 'sticky',
@@ -5906,4 +5911,134 @@ export function buildWidgetMetricItems(
     }
   }
   return items;
+}
+
+
+export type WidgetMenuBarTone = 'ok' | 'live' | 'bad' | 'muted' | 'offline';
+
+/**
+ * buildWidgetMenuBarTitle 生成 macOS 顶部菜单栏 NSStatusItem 的紧凑标题与悬停提示。
+ * 菜单栏空间有限，最多使用已配置的前 4 项指标；格式保持自解释且不含 emoji。
+ */
+export function buildWidgetMenuBarTitle(
+  metrics: WidgetMetricKey[],
+  call: WidgetCallSummary | undefined,
+  inFlight: number,
+  connected = true,
+): { text: string; tooltip: string; tone: WidgetMenuBarTone } {
+  const order = metrics.length > 0 ? metrics : defaultDesktopWidgetSettings.metrics;
+  const count = Math.max(0, Math.floor(inFlight || 0));
+  if (!connected) {
+    return {
+      text: 'LLM Gateway',
+      tooltip: 'LLM Protocol Gateway · 实时流重连中',
+      tone: 'offline',
+    };
+  }
+  if (!call) {
+    if (count > 0) {
+      return {
+        text: `推理中 · ${count} 路`,
+        tooltip: `LLM Protocol Gateway · 正在推理（${count} 路并发）`,
+        tone: 'live',
+      };
+    }
+    return {
+      text: 'LLM Gateway',
+      tooltip: 'LLM Protocol Gateway · 等待模型调用',
+      tone: 'muted',
+    };
+  }
+
+  const { totalInput, cacheHits, cacheWrites, hitRatePct } = normalizePromptTokenStats(
+    call.inputTokens,
+    call.cacheTokens,
+    call.cacheWriteTokens || 0,
+  );
+  const compactTokens = (value: number) => formatWidgetTokens(value).replace(/ tok$/, '');
+  const duration = (ms: number) => {
+    if (!ms || ms <= 0) return '—';
+    return ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${Math.round(ms)}ms`;
+  };
+  const fullModel = (call.model || '').trim();
+  const splitAt = fullModel.lastIndexOf(' -> ');
+  const requestedModel = splitAt >= 0 ? (fullModel.slice(0, splitAt).trim() || fullModel.slice(splitAt + 4).trim()) : fullModel;
+  const effectiveModel = splitAt >= 0 ? fullModel.slice(splitAt + 4).trim() : fullModel;
+  const pctText = hitRatePct >= 99.95
+    ? '100%'
+    : hitRatePct > 0 && hitRatePct < 0.1
+      ? '<0.1%'
+      : hitRatePct === 0
+        ? '0%'
+        : `${hitRatePct.toFixed(1)}%`;
+
+  const segments: string[] = [];
+  for (const key of order) {
+    let segment = '';
+    switch (key) {
+      case 'speed':
+        segment = formatWidgetSpeed(call.outputTokPerSec, call.speedExact);
+        break;
+      case 'outputTokens':
+        segment = `输出 ${compactTokens(call.outputTokens)}`;
+        break;
+      case 'inputTokens':
+        segment = totalInput > 0 ? `输入 ${compactTokens(totalInput)}` : '';
+        break;
+      case 'cacheHitRate':
+        if (totalInput > 0) {
+          segment = cacheHits === 0 && cacheWrites > 0 ? '缓存 0%·写' : `缓存 ${pctText}`;
+        }
+        break;
+      case 'ttft':
+        segment = call.ttftMs > 0 ? `首字 ${duration(call.ttftMs)}` : '';
+        break;
+      case 'latency':
+        segment = call.latencyMs > 0 ? `耗时 ${duration(call.latencyMs)}` : '';
+        break;
+      case 'requestedModel':
+        segment = requestedModel.length > 24 ? `${requestedModel.slice(0, 23)}…` : requestedModel;
+        break;
+      case 'model':
+        segment = effectiveModel.length > 24 ? `${effectiveModel.slice(0, 23)}…` : effectiveModel;
+        break;
+      case 'provider': {
+        const provider = call.providerName || call.providerId || '';
+        segment = provider.length > 24 ? `${provider.slice(0, 23)}…` : provider;
+        break;
+      }
+      case 'inFlight':
+        segment = `并发 ${count} 路`;
+        break;
+      case 'cost':
+        segment = call.priced && typeof call.costMicros === 'number' ? formatCostMicros(call.costMicros) : '';
+        break;
+    }
+    if (segment && segment !== '—') segments.push(segment);
+    if (segments.length >= 4) break;
+  }
+
+  const status = call.status || 0;
+  const tone: WidgetMenuBarTone = count > 0
+    ? 'live'
+    : status >= 400 && status !== 499
+      ? 'bad'
+      : status === 499
+        ? 'muted'
+        : 'ok';
+  const tooltip = [
+    `LLM Protocol Gateway · HTTP ${status || '—'}`,
+    `请求模型：${requestedModel || '—'}`,
+    `实际模型：${effectiveModel || '—'}`,
+    `Provider：${call.providerName || call.providerId || '—'}`,
+    `输出 ${call.outputTokens.toLocaleString('en-US')} tok · 输入 ${totalInput.toLocaleString('en-US')} tok（缓存读 ${cacheHits.toLocaleString('en-US')} · 缓存写 ${cacheWrites.toLocaleString('en-US')}）`,
+    `速度 ${formatWidgetSpeed(call.outputTokPerSec, call.speedExact)} · 首字 ${duration(call.ttftMs)} · 耗时 ${duration(call.latencyMs)}`,
+    `并发 ${count} 路`,
+    '点击菜单可打开控制台、悬浮条设置、切回自由悬浮或隐藏',
+  ].join('\n');
+
+  const joined = segments.length > 0 ? segments.join(' · ') : 'LLM Gateway';
+  // 菜单栏还要给系统状态图标留空间，超长时整体截断而不是继续挤占右侧系统区。
+  const text = joined.length > 72 ? `${joined.slice(0, 71)}…` : joined;
+  return { text, tooltip, tone };
 }

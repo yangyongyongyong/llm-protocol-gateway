@@ -675,6 +675,10 @@ func (a *App) setupDesktopWidget() {
 				a.showMainWindow("")
 			case "openWidgetSettings":
 				a.showMainWindow("/settings")
+			case "setFloatingMode":
+				if _, err := server.SetDesktopWidgetDockMode(domain.WidgetDockFloating); err != nil {
+					slog.Warn("switch desktop widget to floating mode failed", "error", err)
+				}
 			case "hideWidget":
 				if _, err := server.SetDesktopWidgetEnabled(false); err != nil {
 					slog.Warn("hide desktop widget failed", "error", err)

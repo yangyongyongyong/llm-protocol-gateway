@@ -297,6 +297,7 @@ func isModelProtocolPath(path string) bool {
 	}
 	switch {
 	case path == "/v1/models",
+		path == "/v1/gateway/provider-spend",
 		strings.HasPrefix(path, "/v1/chat/completions"),
 		// Claude Desktop 的 3p 模式把 /v1/messages 拼在网关根地址后面（见
 		// server.go 的路由注册）。它不是控制台路径：漏了这一条，请求在本地 /

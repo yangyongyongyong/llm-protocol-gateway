@@ -8,7 +8,8 @@ package main
 
 #include <stdlib.h>
 
-extern void lpgWidgetShow(const char *urlCStr, int hasPos, double x, double y);
+extern void lpgWidgetShowFloating(const char *urlCStr, int hasPos, double x, double y);
+extern void lpgWidgetShowMenuBar(const char *urlCStr);
 extern void lpgWidgetHide(void);
 extern void lpgWidgetDestroy(void);
 */
@@ -64,19 +65,27 @@ func (h *desktopWidgetHost) handleMove(x, y float64) {
 		h.moveTimer.Stop()
 	}
 	h.moveTimer = time.AfterFunc(400*time.Millisecond, func() {
-		h.mu.Lock()
-		if !h.hasPendingXY {
-			h.mu.Unlock()
-			return
-		}
-		px, py := h.pendingX, h.pendingY
-		h.hasPendingXY = false
-		cb := h.onMove
-		h.mu.Unlock()
-		if cb != nil {
-			cb(px, py)
-		}
+		h.flushPendingMove()
 	})
+}
+
+// flushPendingMove 立即落盘防抖中的最后坐标；应用退出或需要强一致保存时调用。
+func (h *desktopWidgetHost) flushPendingMove() {
+	h.mu.Lock()
+	if h.moveTimer != nil {
+		h.moveTimer.Stop()
+		h.moveTimer = nil
+	}
+	if !h.hasPendingXY || h.onMove == nil {
+		h.hasPendingXY = false
+		h.mu.Unlock()
+		return
+	}
+	px, py := h.pendingX, h.pendingY
+	h.hasPendingXY = false
+	cb := h.onMove
+	h.mu.Unlock()
+	cb(px, py)
 }
 
 // configureWidgetCallbacks 注册桌面悬浮窗位置变更与前端动作回调。
@@ -87,7 +96,7 @@ func configureWidgetCallbacks(onMove func(x, y float64), onAction func(action st
 	globalWidgetHost.mu.Unlock()
 }
 
-// applyDesktopWidgetWindow 根据配置在 macOS 上显示、更新位置或隐藏原生透明悬浮条。
+// applyDesktopWidgetWindow 根据配置在 macOS 上显示菜单栏状态项或自由悬浮透明面板。
 func applyDesktopWidgetWindow(url string, cfg domain.DesktopWidgetSettings) {
 	if !cfg.Enabled {
 		C.lpgWidgetHide()
@@ -95,6 +104,10 @@ func applyDesktopWidgetWindow(url string, cfg domain.DesktopWidgetSettings) {
 	}
 	cURL := C.CString(url)
 	defer C.free(unsafe.Pointer(cURL))
+	if cfg.DockMode == domain.WidgetDockMenuBar {
+		C.lpgWidgetShowMenuBar(cURL)
+		return
+	}
 	hasPos := C.int(0)
 	var x, y C.double
 	if cfg.PosX != nil && cfg.PosY != nil {
@@ -102,17 +115,11 @@ func applyDesktopWidgetWindow(url string, cfg domain.DesktopWidgetSettings) {
 		x = C.double(*cfg.PosX)
 		y = C.double(*cfg.PosY)
 	}
-	C.lpgWidgetShow(cURL, hasPos, x, y)
+	C.lpgWidgetShowFloating(cURL, hasPos, x, y)
 }
 
-// destroyDesktopWidgetWindow 在应用退出时销毁悬浮面板和 WebKit handler。
+// destroyDesktopWidgetWindow 在应用退出前把待保存坐标落盘，再销毁面板和状态项。
 func destroyDesktopWidgetWindow() {
-	globalWidgetHost.mu.Lock()
-	if globalWidgetHost.moveTimer != nil {
-		globalWidgetHost.moveTimer.Stop()
-		globalWidgetHost.moveTimer = nil
-	}
-	globalWidgetHost.hasPendingXY = false
-	globalWidgetHost.mu.Unlock()
+	globalWidgetHost.flushPendingMove()
 	C.lpgWidgetDestroy()
 }

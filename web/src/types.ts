@@ -1798,6 +1798,7 @@ export type WidgetMetricKey =
 
 export type DesktopWidgetSettings = {
   enabled: boolean;
+  dockMode: 'floating' | 'menu_bar';
   metrics: WidgetMetricKey[];
   ignoreBackground: boolean;
   idleBehavior: 'sticky' | 'auto_hide';

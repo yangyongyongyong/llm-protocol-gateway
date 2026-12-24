@@ -496,3 +496,35 @@ func TestProviderScriptManualDefaultModelSurvivesModelsFailure(t *testing.T) {
 		t.Fatalf("manual fallback model not preserved: %+v", created.Models)
 	}
 }
+
+// TestProviderScriptConcurrencyGetsDefaultQueueWait 验证仅通过 ProviderScript 声明最大并发
+// 且未显式覆盖 Provider 级并发参数时，网关默认提供短暂排队窗口而非 0 秒直接拒收。
+func TestProviderScriptConcurrencyGetsDefaultQueueWait(t *testing.T) {
+	t.Parallel()
+	p := domain.Provider{
+		ID:       "script-wait",
+		Protocol: domain.ProtocolOpenAIResponses,
+		ProviderScript: &domain.ProviderScript{
+			MaxConcurrentRequests: 4,
+		},
+	}
+	max, wait := providerConcurrencyConfig(p)
+	if max != 4 || wait != time.Duration(providerScriptDefaultQueueWaitSeconds)*time.Second {
+		t.Fatalf("providerConcurrencyConfig = (%d, %v), want (4, %ds)", max, wait, providerScriptDefaultQueueWaitSeconds)
+	}
+
+	// 管理员显式指定 Provider 并发上限且保持 queueWaitSeconds=0 时，必须尊重显式 0 等待。
+	explicit := domain.Provider{
+		ID:                    "script-explicit",
+		Protocol:              domain.ProtocolOpenAIResponses,
+		MaxConcurrentRequests: 4,
+		QueueWaitSeconds:      0,
+		ProviderScript: &domain.ProviderScript{
+			MaxConcurrentRequests: 4,
+		},
+	}
+	max2, wait2 := providerConcurrencyConfig(explicit)
+	if max2 != 4 || wait2 != 0 {
+		t.Fatalf("explicit providerConcurrencyConfig = (%d, %v), want (4, 0s)", max2, wait2)
+	}
+}

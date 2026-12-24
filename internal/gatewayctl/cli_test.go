@@ -208,3 +208,64 @@ func TestAPIAcceptsDataFlagAfterPath(t *testing.T) {
 		t.Fatalf("body=%#v output=%s", got, out)
 	}
 }
+
+func TestProviderSpendAndAPIKeyBindingsCLI(t *testing.T) {
+	var sawBearer string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		sawBearer = r.Header.Get("Authorization")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/__providers/spend":
+			if r.URL.Query().Get("providerId") != "pod" || r.URL.Query().Get("activeOnly") != "1" || r.URL.Query().Get("date") != "2026-12-24" {
+				http.Error(w, `{"error":{"message":"unexpected query: `+r.URL.RawQuery+`"}}`, http.StatusBadRequest)
+				return
+			}
+			_, _ = io.WriteString(w, `{"date":"2026-12-24","currency":"USD","totalCostMicros":30217927,"totalCostUsd":30.217927,"totalRequestCount":10,"providers":[{"providerId":"pod","providerName":"pod","disabled":false,"requestCount":10,"pricedCount":9,"unpricedCount":1,"costMicros":30217927,"costUsd":30.217927}]}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/__apikeys/bindings":
+			if r.URL.Query().Get("id") != "key1" {
+				http.Error(w, `{"error":{"message":"missing id"}}`, http.StatusBadRequest)
+				return
+			}
+			_, _ = io.WriteString(w, `{"date":"2026-12-24","keys":[{"id":"key1","name":"key1","scheduleMode":"provider_index","bindings":[{"alias":"p1","providerId":"ml","providerName":"公司月度api -ML","effectiveModel":"deepseek-v4.1-flash","todayCostUsd":4.76,"todayRequestCount":120},{"alias":"p2","providerId":"pod","providerName":"pod","effectiveModel":"gemini-4-hydrogen","todayCostUsd":30.217927,"todayRequestCount":10}]}]}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/gateway/provider-spend":
+			_, _ = io.WriteString(w, `{"date":"2026-12-24","currency":"USD","totalCostMicros":30217927,"totalCostUsd":30.217927,"key":{"id":"key1","name":"key1","scheduleMode":"provider_index","bindings":[{"alias":"p1","providerId":"pod","providerName":"pod","effectiveModel":"gemini-4-hydrogen","todayCostUsd":30.217927,"todayRequestCount":10}]},"providers":[{"providerId":"pod","providerName":"pod","costMicros":30217927,"costUsd":30.217927,"requestCount":10,"pricedCount":10}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	configPath := filepath.Join(t.TempDir(), "gatewayctl.json")
+
+	code, out, errOut := runCLI(t, []string{
+		"--url", server.URL, "--config", configPath,
+		"provider", "spend", "--provider", "pod", "--date", "2026-12-24", "--active-only", "--table",
+	}, "")
+	if code != 0 {
+		t.Fatalf("provider spend exit=%d stderr=%s", code, errOut)
+	}
+	if !strings.Contains(out, "$30.217927") || !strings.Contains(out, "pod") {
+		t.Fatalf("unexpected provider spend table output: %s", out)
+	}
+
+	code, out, errOut = runCLI(t, []string{
+		"--url", server.URL, "--config", configPath,
+		"apikey", "bindings", "--id", "key1", "--table",
+	}, "")
+	if code != 0 {
+		t.Fatalf("apikey bindings exit=%d stderr=%s", code, errOut)
+	}
+	if !strings.Contains(out, "p1") || !strings.Contains(out, "deepseek-v4.1-flash") || !strings.Contains(out, "gemini-4-hydrogen") {
+		t.Fatalf("unexpected apikey bindings output: %s", out)
+	}
+
+	code, out, errOut = runCLI(t, []string{
+		"--url", server.URL, "--config", configPath, "--api-key", "sk-gw-downstream",
+		"provider", "spend",
+	}, "")
+	if code != 0 {
+		t.Fatalf("api-key provider spend exit=%d stderr=%s", code, errOut)
+	}
+	if sawBearer != "Bearer sk-gw-downstream" || !json.Valid([]byte(out)) {
+		t.Fatalf("bearer=%q out=%s", sawBearer, out)
+	}
+}

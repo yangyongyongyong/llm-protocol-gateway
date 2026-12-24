@@ -12,9 +12,10 @@ import (
 )
 
 type apiClient struct {
-	baseURL string
-	http    *http.Client
-	jar     http.CookieJar
+	baseURL     string
+	http        *http.Client
+	jar         http.CookieJar
+	bearerToken string
 }
 
 type apiError struct {
@@ -54,6 +55,9 @@ func (c *apiClient) request(ctx context.Context, method, path string, body any) 
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
+	if strings.TrimSpace(c.bearerToken) != "" {
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(c.bearerToken))
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

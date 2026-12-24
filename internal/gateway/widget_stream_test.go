@@ -51,19 +51,35 @@ func TestDesktopWidgetSettingsAndCallback(t *testing.T) {
 	if !got.DesktopAvailable || got.Settings.Enabled {
 		t.Fatalf("unexpected initial response: %+v", got)
 	}
+	if got.Settings.DockMode != domain.WidgetDockFloating {
+		t.Fatalf("unexpected default dock mode: %q", got.Settings.DockMode)
+	}
 	if len(got.Settings.Metrics) != 2 || got.Settings.Metrics[0] != "speed" || got.Settings.Metrics[1] != "outputTokens" {
 		t.Fatalf("unexpected default metrics: %+v", got.Settings.Metrics)
 	}
 
 	patchReq := asLocalAdmin(httptest.NewRequest(http.MethodPatch, "/__settings/desktop-widget",
-		strings.NewReader(`{"enabled":true,"metrics":["speed","outputTokens","cacheHitRate","requestedModel","model","invalid_metric"],"opacity":40,"idleBehavior":"auto_hide","holdSeconds":20}`)))
+		strings.NewReader(`{"enabled":true,"dockMode":"menu_bar","metrics":["speed","outputTokens","cacheHitRate","requestedModel","model","invalid_metric"],"opacity":40,"idleBehavior":"auto_hide","holdSeconds":20}`)))
 	patchRec := httptest.NewRecorder()
 	server.Handler().ServeHTTP(patchRec, patchReq)
 	if patchRec.Code != http.StatusOK {
 		t.Fatalf("PATCH status=%d body=%s", patchRec.Code, patchRec.Body.String())
 	}
-	if callbackCalls != 1 || !lastCfg.Enabled || lastCfg.Opacity != 55 || len(lastCfg.Metrics) != 5 {
+	if callbackCalls != 1 || !lastCfg.Enabled || lastCfg.DockMode != domain.WidgetDockMenuBar || lastCfg.Opacity != 55 || len(lastCfg.Metrics) != 5 {
 		t.Fatalf("callback not triggered with normalized config: calls=%d cfg=%+v", callbackCalls, lastCfg)
+	}
+	persisted, err := db.Load(domain.GatewayState{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persisted.DesktopWidget.DockMode != domain.WidgetDockMenuBar {
+		t.Fatalf("persisted dock mode = %q, want menu_bar", persisted.DesktopWidget.DockMode)
+	}
+	if _, err := server.SetDesktopWidgetDockMode(domain.WidgetDockFloating); err != nil {
+		t.Fatal(err)
+	}
+	if callbackCalls != 2 || lastCfg.DockMode != domain.WidgetDockFloating {
+		t.Fatalf("native dock mode callback mismatch: calls=%d dock=%q", callbackCalls, lastCfg.DockMode)
 	}
 }
 

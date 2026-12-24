@@ -4186,9 +4186,11 @@ function App() {
     setSaving(true);
     try {
       const customProviderMode = !!providerDraft.customProviderId;
+      const scriptBackedProvider = customProviderMode || providerDraft.scriptMode;
       // Provider 的“默认协议”已从 UI 移除；普通 API Key Provider 在提交时按
       // Base URL/显式端点自动推导兜底协议，固定连接方式与自助注册沿用草稿值。
-      const protocolEndpoints = Object.fromEntries(
+      // 自定义连接器 / 内联脚本的端点由本地适配器 Base URL 派生，不提交历史残留覆盖。
+      const protocolEndpoints = scriptBackedProvider ? {} : Object.fromEntries(
         Object.entries(providerDraft.protocolEndpoints || {})
           .map(([protocol, value]) => [protocol, String(value || '').trim()])
           .filter(([, value]) => value),

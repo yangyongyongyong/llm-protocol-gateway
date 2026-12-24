@@ -175,8 +175,27 @@ func mergeGeminiContentsDirect(contents []any, currentTurnStart int) ([]any, int
 	return merged, adjustedStart
 }
 
+// responsesGeminiBatchCall 记录当前未闭合工具调用批中的一次调用配对键。
+type responsesGeminiBatchCall struct {
+	matchKey string
+}
+
+// responsesGeminiBatchResp 记录当前未闭合工具调用批中的一次工具返回 part 及其配对键。
+type responsesGeminiBatchResp struct {
+	matchKey string
+	frPart   map[string]any
+}
+
+// responsesGeminiDeferredItem 记录批未闭合期间暂存的后续消息，待工具批闭合后按原顺序输出。
+type responsesGeminiDeferredItem struct {
+	item        map[string]any
+	isTurnStart bool
+}
+
 // responsesInputToGeminiContentsDirect 把 Responses input（字符串或 item 数组）直接映射为 Gemini contents，
 // 收集前导 system/developer 消息到 systemTexts，并处理中段 system、并行 function_call_output 与多模态附件。
+// 当多工具调用间夹杂部分已返回结果（如子 Agent fork 插入的 aborted function_call_output）时，
+// 通过未闭合工具调用批对齐输出为单一 model(calls) -> user(responses)，避免轮次失衡触发 400。
 func responsesInputToGeminiContentsDirect(input any, model string, scope geminiShadowScope, toolCtx *codexToolContext, systemTexts *[]string) ([]any, int, error) {
 	switch typed := input.(type) {
 	case string:
@@ -192,59 +211,108 @@ func responsesInputToGeminiContentsDirect(input any, model string, scope geminiS
 		contents := make([]any, 0, len(typed))
 		toolNameByID := make(map[string]string)
 		thoughtSigByID := make(map[string]string)
+		futureOutputs := make(map[string]int)
 
-		// 预扫描所有调用项，建立 call_id → 扁平工具名 与 签名 的索引，确保乱序或拆分 output 也能配对。
+		// 预扫描所有调用项与返回项：建立 call_id → 扁平工具名/签名 索引，并统计各配对键剩余的 output 数量。
 		for _, raw := range typed {
 			entry, ok := raw.(map[string]any)
 			if !ok {
 				continue
 			}
 			itemType := strings.TrimSpace(stringValue(entry["type"]))
-			if itemType != "function_call" && itemType != "custom_tool_call" && itemType != "tool_search_call" {
-				continue
-			}
-			callID := sanitizeResponsesCallID(firstNonEmpty(stringValue(entry["call_id"]), stringValue(entry["id"])))
-			if callID == "" {
-				continue
-			}
-			name := stringValue(entry["name"])
-			namespace := stringValue(entry["namespace"])
-			if itemType == "tool_search_call" && name == "" {
-				name = codexToolSearchProxyName
-			}
-			flat := name
-			if toolCtx != nil {
-				flat = toolCtx.flatNameForCall(name, namespace)
-			} else if namespace != "" {
-				flat = flattenNamespaceToolName(namespace, name)
-			}
-			if flat != "" {
-				toolNameByID[callID] = flat
-			}
-			if sig := firstNonEmpty(stringValue(entry["thought_signature"]), stringValue(entry["thoughtSignature"])); sig != "" {
-				thoughtSigByID[callID] = sig
+			switch itemType {
+			case "function_call", "custom_tool_call", "tool_search_call":
+				callID := sanitizeResponsesCallID(firstNonEmpty(stringValue(entry["call_id"]), stringValue(entry["id"])))
+				if callID == "" {
+					continue
+				}
+				name := stringValue(entry["name"])
+				namespace := stringValue(entry["namespace"])
+				if itemType == "tool_search_call" && name == "" {
+					name = codexToolSearchProxyName
+				}
+				flat := name
+				if toolCtx != nil {
+					flat = toolCtx.flatNameForCall(name, namespace)
+				} else if namespace != "" {
+					flat = flattenNamespaceToolName(namespace, name)
+				}
+				if flat != "" {
+					toolNameByID[callID] = flat
+				}
+				if sig := firstNonEmpty(stringValue(entry["thought_signature"]), stringValue(entry["thoughtSignature"])); sig != "" {
+					thoughtSigByID[callID] = sig
+				}
+			case "function_call_output", "custom_tool_call_output", "tool_search_output":
+				callID := sanitizeResponsesCallID(stringValue(entry["call_id"]))
+				if callID == "" {
+					continue
+				}
+				strippedID, _ := splitGeminiToolSignature(callID)
+				matchKey := firstNonEmpty(strippedID, callID)
+				futureOutputs[matchKey]++
 			}
 		}
 
 		sawNonSystem := false
-		pendingCallCount := 0
 		currentTurnStart := 0
-		var deferredMidSystems []string
+		expectedOutputs := make(map[string]int)
+		pendingExpected := 0
+		var batchModelParts []any
+		var batchCalls []responsesGeminiBatchCall
+		var batchResps []responsesGeminiBatchResp
+		var batchTrailingMedia []map[string]any
+		var deferredAfterBatch []responsesGeminiDeferredItem
 
-		flushDeferredMidSystems := func() {
-			if len(deferredMidSystems) == 0 {
-				return
+		// flushPendingToolBatch 把当前活跃的工具调用批一次性输出为成对的 model(calls) 与 user(responses)，
+		// 再按原顺序追加批内附带的多模态媒体和被延后的文本/系统消息。
+		flushPendingToolBatch := func() {
+			if len(batchModelParts) > 0 {
+				contents = append(contents, map[string]any{
+					"role":  "model",
+					"parts": batchModelParts,
+				})
 			}
-			parts := make([]any, 0, len(deferredMidSystems))
-			for _, text := range deferredMidSystems {
-				parts = append(parts, map[string]any{"text": text})
+			if len(batchResps) > 0 {
+				used := make([]bool, len(batchResps))
+				orderedRespParts := make([]any, 0, len(batchResps))
+				// 按 batchCalls 的原始调用顺序稳定对齐 functionResponse，保留同名/同键一一配对。
+				for _, bc := range batchCalls {
+					for idx, br := range batchResps {
+						if used[idx] || br.matchKey != bc.matchKey {
+							continue
+						}
+						used[idx] = true
+						orderedRespParts = append(orderedRespParts, br.frPart)
+						break
+					}
+				}
+				for idx, br := range batchResps {
+					if !used[idx] {
+						orderedRespParts = append(orderedRespParts, br.frPart)
+					}
+				}
+				contents = append(contents, map[string]any{
+					"role":  "user",
+					"parts": orderedRespParts,
+				})
 			}
-			contents = append(contents, map[string]any{
-				"role":  "user",
-				"parts": parts,
-			})
-			deferredMidSystems = nil
-			currentTurnStart = len(contents)
+			for _, mediaMsg := range batchTrailingMedia {
+				contents = append(contents, mediaMsg)
+			}
+			for _, deferred := range deferredAfterBatch {
+				contents = append(contents, deferred.item)
+				if deferred.isTurnStart {
+					currentTurnStart = len(contents)
+				}
+			}
+			batchModelParts = nil
+			batchCalls = nil
+			batchResps = nil
+			batchTrailingMedia = nil
+			deferredAfterBatch = nil
+			clear(expectedOutputs)
+			pendingExpected = 0
 		}
 
 		for _, raw := range typed {
@@ -273,24 +341,37 @@ func responsesInputToGeminiContentsDirect(input any, model string, scope geminiS
 					continue
 				}
 				sawNonSystem = true
-				contents = append(contents, map[string]any{
-					"role": "model",
-					"parts": []any{map[string]any{
-						"text":             summaryText,
-						"thought":          true,
-						"thoughtSignature": sig,
-					}},
-				})
+				thoughtPart := map[string]any{
+					"text":             summaryText,
+					"thought":          true,
+					"thoughtSignature": sig,
+				}
+				if pendingExpected > 0 {
+					batchModelParts = append(batchModelParts, thoughtPart)
+				} else {
+					contents = append(contents, map[string]any{
+						"role":  "model",
+						"parts": []any{thoughtPart},
+					})
+				}
 				continue
 
 			case "agent_message":
 				if text := strings.TrimSpace(responsesAgentMessagePlainText(entry)); text != "" {
 					sawNonSystem = true
-					contents = append(contents, map[string]any{
+					msg := map[string]any{
 						"role":  "user",
 						"parts": []any{map[string]any{"text": text}},
-					})
-					currentTurnStart = len(contents)
+					}
+					if pendingExpected > 0 {
+						deferredAfterBatch = append(deferredAfterBatch, responsesGeminiDeferredItem{
+							item:        msg,
+							isTurnStart: true,
+						})
+					} else {
+						contents = append(contents, msg)
+						currentTurnStart = len(contents)
+					}
 				}
 				continue
 
@@ -318,6 +399,7 @@ func responsesInputToGeminiContentsDirect(input any, model string, scope geminiS
 				}
 
 				strippedID, embeddedSig := splitGeminiToolSignature(callID)
+				matchKey := firstNonEmpty(strippedID, callID)
 				sig := firstNonEmpty(
 					thoughtSigByID[callID],
 					embeddedSig,
@@ -342,11 +424,28 @@ func responsesInputToGeminiContentsDirect(input any, model string, scope geminiS
 				if sig != "" {
 					part["thoughtSignature"] = sig
 				}
-				contents = append(contents, map[string]any{
-					"role":  "model",
-					"parts": []any{part},
-				})
-				pendingCallCount++
+
+				if futureOutputs[matchKey] > 0 {
+					futureOutputs[matchKey]--
+					expectedOutputs[matchKey]++
+					pendingExpected++
+					batchModelParts = append(batchModelParts, part)
+					batchCalls = append(batchCalls, responsesGeminiBatchCall{matchKey: matchKey})
+				} else if pendingExpected > 0 {
+					// 当前批仍有未收回的结果，但该调用后续无对应 output（真孤儿调用）：
+					// 顺延到批闭合后再输出，防止污染当前批的 N:N 严格配对。
+					deferredAfterBatch = append(deferredAfterBatch, responsesGeminiDeferredItem{
+						item: map[string]any{
+							"role":  "model",
+							"parts": []any{part},
+						},
+					})
+				} else {
+					contents = append(contents, map[string]any{
+						"role":  "model",
+						"parts": []any{part},
+					})
+				}
 				continue
 
 			case "function_call_output", "custom_tool_call_output", "tool_search_output":
@@ -356,6 +455,7 @@ func responsesInputToGeminiContentsDirect(input any, model string, scope geminiS
 					continue
 				}
 				strippedID, _ := splitGeminiToolSignature(callID)
+				matchKey := firstNonEmpty(strippedID, callID)
 				name := toolNameByID[callID]
 				if name == "" {
 					if shadowCall, ok := geminiShadows.lookupCall(scope, callID); ok {
@@ -379,33 +479,59 @@ func responsesInputToGeminiContentsDirect(input any, model string, scope geminiS
 					fr["id"] = strippedID
 				}
 
-				var trailingUserMedia []any
+				var mediaMsg map[string]any
 				if len(mediaParts) > 0 {
 					if supportsMultimodal {
 						fr["parts"] = mediaParts
 					} else {
-						trailingUserMedia = mediaParts
+						userParts := make([]any, 0, len(mediaParts)+1)
+						userParts = append(userParts, map[string]any{"text": "[From the result of tool call " + callID + ":]"})
+						userParts = append(userParts, mediaParts...)
+						mediaMsg = map[string]any{
+							"role":  "user",
+							"parts": userParts,
+						}
 					}
 				}
 
-				contents = append(contents, map[string]any{
-					"role":  "user",
-					"parts": []any{map[string]any{"functionResponse": fr}},
-				})
-				if len(trailingUserMedia) > 0 {
-					userParts := make([]any, 0, len(trailingUserMedia)+1)
-					userParts = append(userParts, map[string]any{"text": "[From the result of tool call " + callID + ":]"})
-					userParts = append(userParts, trailingUserMedia...)
-					contents = append(contents, map[string]any{
-						"role":  "user",
-						"parts": userParts,
+				frPart := map[string]any{"functionResponse": fr}
+				if expectedOutputs[matchKey] > 0 {
+					expectedOutputs[matchKey]--
+					pendingExpected--
+					batchResps = append(batchResps, responsesGeminiBatchResp{
+						matchKey: matchKey,
+						frPart:   frPart,
 					})
-				}
-				if pendingCallCount > 0 {
-					pendingCallCount--
-				}
-				if pendingCallCount == 0 {
-					flushDeferredMidSystems()
+					if mediaMsg != nil {
+						batchTrailingMedia = append(batchTrailingMedia, mediaMsg)
+					}
+					if pendingExpected == 0 {
+						flushPendingToolBatch()
+					}
+				} else {
+					// 先扣减未认领的 futureOutputs，保持预扫描余量与实际遍历一致。
+					if futureOutputs[matchKey] > 0 {
+						futureOutputs[matchKey]--
+					}
+					frMsg := map[string]any{
+						"role":  "user",
+						"parts": []any{frPart},
+					}
+					if pendingExpected > 0 {
+						deferredAfterBatch = append(deferredAfterBatch, responsesGeminiDeferredItem{
+							item: frMsg,
+						})
+						if mediaMsg != nil {
+							deferredAfterBatch = append(deferredAfterBatch, responsesGeminiDeferredItem{
+								item: mediaMsg,
+							})
+						}
+					} else {
+						contents = append(contents, frMsg)
+						if mediaMsg != nil {
+							contents = append(contents, mediaMsg)
+						}
+					}
 				}
 				continue
 			}
@@ -422,14 +548,20 @@ func responsesInputToGeminiContentsDirect(input any, model string, scope geminiS
 				}
 				if !sawNonSystem {
 					*systemTexts = append(*systemTexts, text)
-				} else if pendingCallCount > 0 {
-					deferredMidSystems = append(deferredMidSystems, text)
 				} else {
-					contents = append(contents, map[string]any{
+					msg := map[string]any{
 						"role":  "user",
 						"parts": []any{map[string]any{"text": text}},
-					})
-					currentTurnStart = len(contents)
+					}
+					if pendingExpected > 0 {
+						deferredAfterBatch = append(deferredAfterBatch, responsesGeminiDeferredItem{
+							item:        msg,
+							isTurnStart: true,
+						})
+					} else {
+						contents = append(contents, msg)
+						currentTurnStart = len(contents)
+					}
 				}
 				continue
 			}
@@ -445,16 +577,24 @@ func responsesInputToGeminiContentsDirect(input any, model string, scope geminiS
 			if role == "assistant" {
 				geminiRole = "model"
 			}
-			contents = append(contents, map[string]any{
+			msg := map[string]any{
 				"role":  geminiRole,
 				"parts": parts,
-			})
-			if geminiRole == "user" {
-				currentTurnStart = len(contents)
+			}
+			if pendingExpected > 0 {
+				deferredAfterBatch = append(deferredAfterBatch, responsesGeminiDeferredItem{
+					item:        msg,
+					isTurnStart: geminiRole == "user",
+				})
+			} else {
+				contents = append(contents, msg)
+				if geminiRole == "user" {
+					currentTurnStart = len(contents)
+				}
 			}
 		}
 
-		flushDeferredMidSystems()
+		flushPendingToolBatch()
 		if len(contents) == 0 {
 			return nil, 0, fmt.Errorf("responses request has no usable input items")
 		}

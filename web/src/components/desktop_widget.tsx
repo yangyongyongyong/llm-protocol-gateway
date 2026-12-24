@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   API_BASE,
+  buildWidgetMenuBarTitle,
   buildWidgetMetricItems,
   defaultDesktopWidgetSettings,
   fetchWithTimeout,
@@ -108,6 +109,7 @@ export function DesktopWidgetView() {
   }, []);
 
   const settings = snapshot.settings || defaultDesktopWidgetSettings;
+  const menuBarMode = settings.dockMode === 'menu_bar';
   const call = snapshot.lastCall;
   const seq = call?.seq || 0;
 
@@ -124,7 +126,7 @@ export function DesktopWidgetView() {
   }, [seq]);
 
   useEffect(() => {
-    if (snapshot.inFlight > 0) {
+    if (menuBarMode || snapshot.inFlight > 0) {
       setAutoFolded(false);
       return undefined;
     }
@@ -135,17 +137,33 @@ export function DesktopWidgetView() {
     const holdMs = Math.max(1000, (settings.holdSeconds || 15) * 1000);
     const timer = window.setTimeout(() => setAutoFolded(true), holdMs);
     return () => window.clearTimeout(timer);
-  }, [snapshot.inFlight, settings.idleBehavior, settings.holdSeconds, seq, call]);
+  }, [menuBarMode, snapshot.inFlight, settings.idleBehavior, settings.holdSeconds, seq, call]);
 
   const metricItems = useMemo(
     () => buildWidgetMetricItems(settings.metrics, call, snapshot.inFlight),
     [settings.metrics, call, snapshot.inFlight],
   );
+  const menuBarTitle = useMemo(
+    () => buildWidgetMenuBarTitle(settings.metrics, call, snapshot.inFlight, connected),
+    [settings.metrics, call, snapshot.inFlight, connected],
+  );
+
+  // 菜单栏模式：把紧凑指标标题推给原生 NSStatusItem，菜单栏本体始终由系统绘制。
+  useEffect(() => {
+    if (!menuBarMode || !settings.enabled) return;
+    postNativeWidgetMessage({
+      type: 'menuBarUpdate',
+      text: menuBarTitle.text,
+      tooltip: menuBarTitle.tooltip,
+      tone: menuBarTitle.tone,
+    });
+  }, [menuBarMode, settings.enabled, menuBarTitle.text, menuBarTitle.tooltip, menuBarTitle.tone]);
 
   // 让原生 NSPanel 紧密贴合胶囊实际渲染尺寸，不留多余透明遮挡区域。
   useEffect(() => {
+    if (menuBarMode) return undefined;
     const el = pillRef.current;
-    if (!el) return;
+    if (!el) return undefined;
     const syncSize = () => {
       const rect = el.getBoundingClientRect();
       postNativeWidgetMessage({
@@ -158,7 +176,7 @@ export function DesktopWidgetView() {
     const ro = new ResizeObserver(syncSize);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [metricItems, autoFolded, hovered, snapshot.inFlight, connected, call?.status]);
+  }, [menuBarMode, metricItems, autoFolded, hovered, snapshot.inFlight, connected, call?.status]);
 
   const alpha = Math.max(0.55, Math.min(1, (settings.opacity || 92) / 100));
   const isError = !!call && call.status >= 400 && call.status !== 499;
@@ -191,7 +209,7 @@ export function DesktopWidgetView() {
     }
   };
 
-  const folded = autoFolded && !hovered && snapshot.inFlight === 0;
+  const folded = !menuBarMode && autoFolded && !hovered && snapshot.inFlight === 0;
 
   return (
     <div className="lpg-widget-stage">
@@ -269,6 +287,7 @@ export function DesktopWidgetSettingsCard({
   const [desktopAvailable, setDesktopAvailable] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const menuBarMode = settings.dockMode === 'menu_bar';
 
   const load = async () => {
     try {
@@ -345,11 +364,11 @@ export function DesktopWidgetSettingsCard({
       <div className="panel-header">
         <div>
           <h2 className="panel-title">桌面 Mini 悬浮条</h2>
-          <p className="panel-desc">在 macOS 桌面上置顶显示紧凑纯数据胶囊条，实时展示每次调用后的输出速度与输出 Token 量，可按需勾选其他指标。</p>
+          <p className="panel-desc">在 macOS 顶部菜单栏右侧或桌面悬浮显示紧凑纯数据胶囊条，实时展示每次调用后的输出速度、Token 与缓存命中率等指标。</p>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <Badge tone={settings.enabled ? (desktopAvailable ? 'green' : 'amber') : 'slate'}>
-            {settings.enabled ? (desktopAvailable ? '已开启' : '仅桌面端悬浮') : '已关闭'}
+            {settings.enabled ? (desktopAvailable ? (menuBarMode ? '菜单栏已开启' : '悬浮已开启') : '仅桌面端生效') : '已关闭'}
           </Badge>
           <a className="btn btn-sm" href="/widget" target="_blank" rel="noreferrer">预览样式</a>
         </div>
@@ -358,7 +377,7 @@ export function DesktopWidgetSettingsCard({
       <div className="mon-set-switches">
         <Switch
           checked={settings.enabled}
-          label="开启桌面 Mini 悬浮条（不抢焦点、支持任意拖动位置）"
+          label="开启桌面 Mini 悬浮条（可选择自由悬浮或固定在顶部菜单栏右侧）"
           disabled={loading || saving}
           onChange={(enabled) => void patchWidget({ enabled }, enabled ? '已开启桌面 Mini 悬浮条' : '已关闭桌面 Mini 悬浮条')}
         />
@@ -421,67 +440,91 @@ export function DesktopWidgetSettingsCard({
       </div>
 
       <div className="detail-section">
-        <div className="detail-section-title">显示策略与外观</div>
+        <div className="detail-section-title">停靠位置与外观</div>
         <div className="form-grid compact single-line">
           <label className="field">
-            <span>调用结束后的停留方式</span>
+            <span>停靠方式</span>
             <select
-              value={settings.idleBehavior}
+              value={settings.dockMode || 'floating'}
               disabled={loading || saving}
-              onChange={(event) => void patchWidget({ idleBehavior: event.target.value })}
+              onChange={(event) => void patchWidget({ dockMode: event.target.value }, event.target.value === 'menu_bar' ? '已切换为顶部菜单栏右侧模式' : '已切换为自由悬浮模式')}
             >
-              <option value="sticky">常驻显示最近一笔结果</option>
-              <option value="auto_hide">停留数秒后自动折叠成小点</option>
+              <option value="floating">自由悬浮（可拖动，记住上次位置）</option>
+              <option value="menu_bar">固定在顶部菜单栏右侧</option>
             </select>
           </label>
-          {settings.idleBehavior === 'auto_hide' ? (
-            <label className="field">
-              <span>停留秒数（1–300）</span>
-              <input
-                type="number"
-                min={1}
-                max={300}
-                value={settings.holdSeconds}
-                disabled={loading || saving}
-                onChange={(event) => {
-                  const next = Math.max(1, Math.min(300, Number(event.target.value) || 15));
-                  setSettings((cur) => ({ ...cur, holdSeconds: next }));
-                }}
-                onBlur={() => void patchWidget({ holdSeconds: settings.holdSeconds })}
-              />
-            </label>
+          {!menuBarMode ? (
+            <>
+              <label className="field">
+                <span>调用结束后的停留方式</span>
+                <select
+                  value={settings.idleBehavior}
+                  disabled={loading || saving}
+                  onChange={(event) => void patchWidget({ idleBehavior: event.target.value })}
+                >
+                  <option value="sticky">常驻显示最近一笔结果</option>
+                  <option value="auto_hide">停留数秒后自动折叠成小点</option>
+                </select>
+              </label>
+              {settings.idleBehavior === 'auto_hide' ? (
+                <label className="field">
+                  <span>停留秒数（1–300）</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={300}
+                    value={settings.holdSeconds}
+                    disabled={loading || saving}
+                    onChange={(event) => {
+                      const next = Math.max(1, Math.min(300, Number(event.target.value) || 15));
+                      setSettings((cur) => ({ ...cur, holdSeconds: next }));
+                    }}
+                    onBlur={() => void patchWidget({ holdSeconds: settings.holdSeconds })}
+                  />
+                </label>
+              ) : null}
+              <label className="field">
+                <span>胶囊背景透明度（{settings.opacity}%）</span>
+                <input
+                  type="range"
+                  min={55}
+                  max={100}
+                  value={settings.opacity}
+                  disabled={loading || saving}
+                  onChange={(event) => {
+                    const next = Math.max(55, Math.min(100, Number(event.target.value) || 92));
+                    setSettings((cur) => ({ ...cur, opacity: next }));
+                  }}
+                  onMouseUp={() => void patchWidget({ opacity: settings.opacity })}
+                  onKeyUp={() => void patchWidget({ opacity: settings.opacity })}
+                />
+              </label>
+            </>
           ) : null}
-          <label className="field">
-            <span>胶囊背景透明度（{settings.opacity}%）</span>
-            <input
-              type="range"
-              min={55}
-              max={100}
-              value={settings.opacity}
-              disabled={loading || saving}
-              onChange={(event) => {
-                const next = Math.max(55, Math.min(100, Number(event.target.value) || 92));
-                setSettings((cur) => ({ ...cur, opacity: next }));
-              }}
-              onMouseUp={() => void patchWidget({ opacity: settings.opacity })}
-              onKeyUp={() => void patchWidget({ opacity: settings.opacity })}
-            />
-          </label>
         </div>
+        {menuBarMode ? (
+          <div className="hint-text">
+            菜单栏模式会常驻 macOS 顶部右侧状态区，使用系统原生菜单栏样式；为控制宽度，菜单栏最多展示前 4 项已选指标。点击菜单栏项可选择打开控制台、悬浮条设置、切回自由悬浮或隐藏。
+          </div>
+        ) : null}
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 8, gap: 12 }}>
           <span className="hint-text" style={{ margin: 0 }}>
             {desktopAvailable
-              ? '按住悬浮条任意区域可拖到屏幕任意角落；菜单栏「网关 → 切换桌面 Mini 悬浮条」也可快速开关。'
-              : '当前在浏览器或无头服务运行，悬浮置顶仅在 macOS 桌面 App 中生效（仍可通过右上角预览样式）。'}
+              ? menuBarMode
+                ? '固定在顶部菜单栏右侧，不占用桌面空间；切回自由悬浮后会恢复上次保存的位置。'
+                : '按住悬浮条任意区域可拖到屏幕任意角落；菜单栏「网关 → 切换桌面 Mini 悬浮条」也可快速开关。'
+              : '当前在浏览器或无头服务运行，菜单栏/悬浮置顶仅在 macOS 桌面 App 中生效（仍可通过右上角预览样式）。'}
           </span>
-          <button
-            type="button"
-            className="btn btn-sm"
-            disabled={loading || saving}
-            onClick={() => void patchWidget({ resetPosition: true }, '已重置悬浮条默认位置')}
-          >
-            重置位置
-          </button>
+          {!menuBarMode ? (
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={loading || saving}
+              onClick={() => void patchWidget({ resetPosition: true }, '已重置悬浮条默认位置')}
+            >
+              重置位置
+            </button>
+          ) : null}
         </div>
       </div>
     </div>

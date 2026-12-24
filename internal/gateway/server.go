@@ -767,6 +767,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /__providers/{id}/opencode-go/usage", s.handleOpenCodeGoUsage)
 	mux.HandleFunc("GET /__providers/{id}/command-code/usage", s.handleCommandCodeUsage)
 	mux.HandleFunc("DELETE /__providers/{id}", s.handleDeleteProvider)
+	mux.HandleFunc("GET /__providers/spend", s.handleProviderSpend)
 	mux.HandleFunc("GET /__providers/deleted", s.handleListDeletedProviders)
 	mux.HandleFunc("POST /__providers/{id}/restore", s.handleRestoreProvider)
 	mux.HandleFunc("DELETE /__providers/{id}/purge", s.handlePurgeProvider)
@@ -787,6 +788,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /__providers/{id}/script/quota", s.handleProviderScriptQuota)
 	mux.HandleFunc("POST /__providers/{id}/script/test", s.handleProviderScriptTest)
 	mux.HandleFunc("GET /__apikeys", s.handleListAPIKeys)
+	mux.HandleFunc("GET /__apikeys/bindings", s.handleAPIKeyBindings)
 	mux.HandleFunc("POST /__apikeys", s.handleCreateAPIKey)
 	mux.HandleFunc("PATCH /__apikeys/{id}", s.handleUpdateAPIKey)
 	mux.HandleFunc("DELETE /__apikeys/{id}", s.handleDeleteAPIKey)
@@ -817,6 +819,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /__peer/probe", s.handlePeerProbe)
 	mux.HandleFunc("GET /__peer/me", s.handlePeerMe)
 	mux.HandleFunc("GET /__peer/providers", s.handlePeerProviders)
+	mux.HandleFunc("GET /__peer/providers/spend", s.handlePeerProviderSpend)
 	// Exact-trace log lookup for the other side of a gateway chain. It never
 	// lists logs; traceId is required and bounded.
 	mux.HandleFunc("GET /__peer/logs", s.handlePeerTraceLogs)
@@ -868,6 +871,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /__quota-tasks/{id}/run", s.handleRunScheduledTask)
 	mux.HandleFunc("GET /__quota-tasks/{id}/runs", s.handleListScheduledTaskRuns)
 	mux.HandleFunc("GET /v1/models", s.handleOpenAIModels)
+	mux.HandleFunc("GET /v1/gateway/provider-spend", s.handleAPIKeyProviderSpend)
 	mux.HandleFunc("GET /openai/v1/models", s.handleOpenAIModels)
 	mux.HandleFunc("GET /anthropic/v1/models", s.handleClaudeModels)
 	mux.HandleFunc("POST /v1/chat/completions", s.handleOpenAIChat)

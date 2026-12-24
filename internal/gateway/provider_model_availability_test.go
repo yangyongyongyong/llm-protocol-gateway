@@ -287,3 +287,31 @@ func TestReprobeUnavailableModelsUsesExactModel(t *testing.T) {
 		t.Fatal("successful exact-model recovery did not clear the pair")
 	}
 }
+
+// TestConnectorBusyDoesNotCoolDownModel 验证本地连接器并发饱和（429 connector is busy）
+// 不会把对应 Provider+Model 写入 modelAvailability 冷却 2 分钟；若链路有备选则切走，
+// 再次直连该模型也不应被网关本地拦截。
+func TestConnectorBusyDoesNotCoolDownModel(t *testing.T) {
+	t.Parallel()
+	s := NewServer(NewRouter(domain.GatewayState{
+		Providers: []domain.Provider{{
+			ID: "company-monthly", Name: "公司月度api -ML", Protocol: domain.ProtocolOpenAIResponses,
+			BaseURL: "http://127.0.0.1:19060/v1", AuthType: domain.AuthTypeAPIKey, APIKeySource: "sk-test",
+		}},
+	}), monitor.NewStore())
+
+	body := []byte(`{"error":{"message":"connector is busy","type":"rate_limit_error"}}`)
+	class, scope, reason := s.classifyProviderFailoverScoped("company-monthly", http.StatusTooManyRequests, body, nil)
+	if class != failoverBusy || scope != availabilityScopeRequest || reason != "connector_busy" {
+		t.Fatalf("class=%v scope=%v reason=%q, want failoverBusy/request/connector_busy", class, scope, reason)
+	}
+	if !s.applyProviderFailoverOutcomeForModel("company-monthly", "deepseek-v4.1-flash", http.StatusTooManyRequests, body, "2", nil) {
+		t.Fatal("connector busy should still allow failover when backup candidates exist")
+	}
+	if _, blocked := s.modelUnavailableSnapshot("company-monthly", "deepseek-v4.1-flash"); blocked {
+		t.Fatal("connector busy must not lock the model in modelAvailability")
+	}
+	if _, unavailable := s.providerNextRetry("company-monthly"); unavailable {
+		t.Fatal("connector busy must not mark the provider unavailable")
+	}
+}

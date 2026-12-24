@@ -131,8 +131,12 @@ class FakeUpstream(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        type(self).seen_payload = json.loads(raw.decode("utf-8"))
-        text = "x" * 1200000
+        payload = json.loads(raw.decode("utf-8"))
+        type(self).seen_payload = payload
+        delay_sec = float(payload.get("_test_delay_sec") or 0)
+        if delay_sec > 0:
+            time.sleep(delay_sec)
+        text = "ok" if payload.get("_test_short") else "x" * 1200000
         response = {
             "id": "resp_fake",
             "object": "response",
@@ -408,6 +412,110 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(response.status, 200)
         self.assertEqual(models["data"][0]["id"], "deepseek-v4.1-flash")
         self.assertTrue(FakeUpstream.seen_models)
+
+
+    def test_client_disconnect_releases_slot_and_short_queue_absorbs_burst(self) -> None:
+        """客户端取消在飞请求必须立即释放并发槽，且短暂排队应吸收并发尖峰而非直接 429。"""
+        # 1) 占满 2 个并发槽（模拟 8s 慢上游），随后立刻断开其中一个客户端连接；
+        #    剩余槽位必须在 ~1s 内释放，后续新请求不能因泄漏槽位拿到 429。
+        c1 = http.client.HTTPConnection("127.0.0.1", self.connector_port, timeout=10)
+        c2 = http.client.HTTPConnection("127.0.0.1", self.connector_port, timeout=10)
+        slow_body = json.dumps({"model": "deepseek-v4.1-flash", "input": "slow", "stream": False, "_test_delay_sec": 6.0, "_test_short": True}).encode("utf-8")
+        c1.request("POST", "/v1/responses", body=slow_body, headers={"Content-Type": "application/json"})
+        c2.request("POST", "/v1/responses", body=slow_body, headers={"Content-Type": "application/json"})
+        time.sleep(0.25)
+        # 模拟 Codex/网关因中途插话取消第 1 个请求。
+        c1.close()
+
+        # 立即发起第 3 个短请求：必须等待断开释放槽位并在远低于 6s 内返回 200。
+        t0 = time.monotonic()
+        c3 = http.client.HTTPConnection("127.0.0.1", self.connector_port, timeout=10)
+        fast_body = json.dumps({"model": "deepseek-v4.1-flash", "input": "fast", "stream": False, "_test_short": True}).encode("utf-8")
+        c3.request("POST", "/v1/responses", body=fast_body, headers={"Content-Type": "application/json"})
+        r3 = c3.getresponse()
+        _ = r3.read()
+        elapsed = time.monotonic() - t0
+        c3.close()
+        self.assertEqual(r3.status, 200)
+        self.assertLess(elapsed, 2.5, f"canceled request leaked slot for {elapsed:.2f}s")
+
+        r2 = c2.getresponse()
+        _ = r2.read()
+        c2.close()
+        self.assertEqual(r2.status, 200)
+
+        # 2) 短暂排队吸收尖峰：2 个并发槽都占用 0.6s，第 3 个请求排队后应直接拿 200。
+        b1 = http.client.HTTPConnection("127.0.0.1", self.connector_port, timeout=10)
+        b2 = http.client.HTTPConnection("127.0.0.1", self.connector_port, timeout=10)
+        burst_slow = json.dumps({"model": "deepseek-v4.1-flash", "input": "burst", "stream": False, "_test_delay_sec": 0.6, "_test_short": True}).encode("utf-8")
+        b1.request("POST", "/v1/responses", body=burst_slow, headers={"Content-Type": "application/json"})
+        b2.request("POST", "/v1/responses", body=burst_slow, headers={"Content-Type": "application/json"})
+        time.sleep(0.1)
+
+        b3 = http.client.HTTPConnection("127.0.0.1", self.connector_port, timeout=10)
+        b3.request("POST", "/v1/responses", body=fast_body, headers={"Content-Type": "application/json"})
+        rb3 = b3.getresponse()
+        _ = rb3.read()
+        b3.close()
+        self.assertEqual(rb3.status, 200)
+        for conn in (b1, b2):
+            rb = conn.getresponse()
+            _ = rb.read()
+            conn.close()
+            self.assertEqual(rb.status, 200)
+
+    def test_queue_timeout_returns_429_with_retry_after(self) -> None:
+        """排队超时后必须返回 429 + Retry-After + connector is busy，不能无限堆积。"""
+        root = Path(__file__).resolve().parent
+        port = free_port()
+        env = os.environ.copy()
+        env.update({
+            "PROVIDER_SCRIPT_PORT": str(port),
+            "PROVIDER_SCRIPT_MAX_CONCURRENCY": "1",
+            "PROVIDER_SCRIPT_REQUEST_TIMEOUT_SEC": "10",
+            "COMPANY_MONTHLY_QUEUE_WAIT_SEC": "1",
+            "UPSTREAM_BASE_URL": f"http://127.0.0.1:{type(self).upstream.server_port}/v1",
+            "UPSTREAM_CLAUDE_BASE_URL": f"http://127.0.0.1:{type(self).upstream.server_port}/v1",
+            "UPSTREAM_API_KEY": "fake-key",
+            "UPSTREAM_AUTH_HEADER": "Authorization",
+        })
+        proc = subprocess.Popen(
+            [sys.executable, "-B", str(root / "adapter.py")],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            wait_ready(port)
+            c1 = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            slow_body = json.dumps({"model": "deepseek-v4.1-flash", "input": "hold", "stream": False, "_test_delay_sec": 2.2, "_test_short": True}).encode("utf-8")
+            c1.request("POST", "/v1/responses", body=slow_body, headers={"Content-Type": "application/json"})
+            time.sleep(0.15)
+
+            c2 = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            c2.request("POST", "/v1/responses", body=json.dumps({"model": "deepseek-v4.1-flash", "input": "overflow", "stream": False}).encode("utf-8"), headers={"Content-Type": "application/json"})
+            r2 = c2.getresponse()
+            err_body = json.loads(r2.read())
+            retry_after = r2.getheader("Retry-After")
+            c2.close()
+
+            self.assertEqual(r2.status, 429)
+            self.assertEqual(retry_after, "2")
+            self.assertIn("connector is busy", err_body["error"]["message"])
+
+            r1 = c1.getresponse()
+            _ = r1.read()
+            c1.close()
+            self.assertEqual(r1.status, 200)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            if proc.stderr is not None:
+                proc.stderr.close()
 
 
 if __name__ == "__main__":

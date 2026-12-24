@@ -213,9 +213,13 @@ func routePermission(method, path string) *domain.Permission {
 		if read {
 			return perm(domain.PermLogsView)
 		}
-	case "/__usage-analysis", "/__rtk/stats":
+	case "/__usage-analysis", "/__rtk/stats", "/__providers/spend":
 		if read {
 			return perm(domain.PermUsageView)
+		}
+	case "/__apikeys/bindings":
+		if read {
+			return perm(domain.PermKeysView)
 		}
 	case "/__auth/password", "/__auth/logout", "/__profile/avatar", "/__profile", "/__roles/catalog", "/__roles/grant-targets", "/__roles/options":
 		return nil

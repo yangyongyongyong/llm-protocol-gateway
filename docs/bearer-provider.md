@@ -18,7 +18,7 @@ Bearer Provider 对应 `AuthType = "api_key"`（或留空 `""`，等价默认）
 | --- | --- |
 | `protocol` | 网关内部维护的兜底协议：`openai_chat` / `openai_responses` / `claude` / `gemini`；普通 API Key Provider 不再需要用户手选 |
 | `baseUrl` | 上游入口 URL（可为你的 Cloudflare 域名、第三方中转等） |
-| `protocolEndpoints` | 按协议覆盖的根地址；已知预设会自动填入，探测只回填与 `baseUrl` 不同的根 |
+| `protocolEndpoints` | 按协议覆盖的根地址；已知预设会自动填入，探测只回填与 `baseUrl` 不同的根。自定义连接器 / 内联脚本 Provider 的地址由本地适配器端口派生，不保留该覆盖项 |
 | `protocolSupport` | 已识别/实测支持的协议清单，用于优先按客户端协议直通；控制台卡片固定按 OpenAI Chat → OpenAI Responses → Claude → Gemini 顺序并以协议固定色调展示 |
 | `apiKeySource` | 密钥来源，见下文格式 |
 | `authHeader` | 承载密钥的请求头；单协议 Gemini 用 `x-goog-api-key`、Claude 用 `x-api-key`，其余默认 `Authorization` |

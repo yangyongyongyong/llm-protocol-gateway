@@ -1227,6 +1227,7 @@ type RouteDecision struct {
 // 零值代表尚未初始化；归一化后默认展示输出速度与输出 Token 量，并过滤后台噪声请求。
 type DesktopWidgetSettings struct {
 	Enabled          bool     `json:"enabled"`
+	DockMode         string   `json:"dockMode,omitempty"` // floating | menu_bar
 	Metrics          []string `json:"metrics"`
 	IgnoreBackground bool     `json:"ignoreBackground"`
 	IdleBehavior     string   `json:"idleBehavior"` // sticky | auto_hide
@@ -1251,12 +1252,18 @@ const (
 
 	WidgetIdleSticky   = "sticky"
 	WidgetIdleAutoHide = "auto_hide"
+
+	// WidgetDockFloating 是可自由拖动、重启后恢复上次坐标的悬浮胶囊；
+	// WidgetDockMenuBar 是固定在 macOS 顶部菜单栏右侧的 NSStatusItem 数据项。
+	WidgetDockFloating = "floating"
+	WidgetDockMenuBar  = "menu_bar"
 )
 
 // DefaultDesktopWidgetSettings 返回桌面 Mini 悬浮条的默认配置。
 func DefaultDesktopWidgetSettings() DesktopWidgetSettings {
 	return DesktopWidgetSettings{
 		Enabled:          false,
+		DockMode:         WidgetDockFloating,
 		Metrics:          []string{WidgetMetricSpeed, WidgetMetricOutputTokens},
 		IgnoreBackground: true,
 		IdleBehavior:     WidgetIdleSticky,
@@ -1269,7 +1276,7 @@ func DefaultDesktopWidgetSettings() DesktopWidgetSettings {
 // 当配置处于零值未初始化状态时补齐默认字段；显式保存后的布尔开关会原样保留。
 func NormalizeDesktopWidgetSettings(cfg DesktopWidgetSettings) DesktopWidgetSettings {
 	defaults := DefaultDesktopWidgetSettings()
-	uninitialized := len(cfg.Metrics) == 0 && strings.TrimSpace(cfg.IdleBehavior) == "" && cfg.HoldSeconds == 0 && cfg.Opacity == 0 && !cfg.Enabled && !cfg.IgnoreBackground
+	uninitialized := len(cfg.Metrics) == 0 && strings.TrimSpace(cfg.DockMode) == "" && strings.TrimSpace(cfg.IdleBehavior) == "" && cfg.HoldSeconds == 0 && cfg.Opacity == 0 && !cfg.Enabled && !cfg.IgnoreBackground
 	if uninitialized {
 		return defaults
 	}
@@ -1300,6 +1307,12 @@ func NormalizeDesktopWidgetSettings(cfg DesktopWidgetSettings) DesktopWidgetSett
 		metrics = append(metrics, WidgetMetricSpeed, WidgetMetricOutputTokens)
 	}
 	cfg.Metrics = metrics
+	switch strings.TrimSpace(cfg.DockMode) {
+	case WidgetDockMenuBar:
+		cfg.DockMode = WidgetDockMenuBar
+	default:
+		cfg.DockMode = WidgetDockFloating
+	}
 	switch strings.TrimSpace(cfg.IdleBehavior) {
 	case WidgetIdleAutoHide:
 		cfg.IdleBehavior = WidgetIdleAutoHide

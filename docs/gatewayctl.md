@@ -107,6 +107,47 @@ gatewayctl tunnel stop
 `url` 会优先返回运行中的隧道地址，其次返回已保存的公网基址。`--raw` 只输出 URL，
 便于传给另一个命令。
 
+## Provider 今日消费与 Key 序号绑定（下游控量用）
+
+下游如果需要根据每个 Provider 今日消费金额来控制路由/切换 `pN` 模型，可以直接
+使用内置子命令或 HTTP 接口（金额单位为美元 `costUsd` 与微美元 `costMicros`，
+`1 USD = 1,000,000 costMicros`，按网关价格表统计，`unpricedCount` 表示未配单价
+的请求数）：
+
+```bash
+# 查看今日所有 Provider 花费（默认 JSON，实时冲刷队列）
+gatewayctl provider spend
+
+# 只看指定 Provider 或今日有流量的 Provider，或加 --table 看表格
+gatewayctl provider spend --provider pod
+gatewayctl provider spend --active-only --table
+gatewayctl provider spend --date 2026-12-24
+
+# 查看 Key 列表与 provider_index 序号绑定（p1..pN 对应的 Provider、模型及今日消费）
+gatewayctl apikey list
+gatewayctl apikey bindings --id key1
+gatewayctl apikey bindings --name key1 --table
+```
+
+若下游程序只持有网关模型 API Key（`sk-gw-...`）或对端网关凭据（`gwpeer-...`），
+不方便走控制台登录时，可通过 `GATEWAYCTL_API_KEY` 或直接请求数据面/对端 HTTP
+接口：
+
+```bash
+# 仅持有模型 API Key（sk-gw-...）的下游（在 localhost 或公网 API 域名均可访问）：
+# 返回该 Key 的 p1..pN 绑定明细 + 关联 Provider 今日花费
+curl -sS -H "Authorization: Bearer $GATEWAY_API_KEY" \
+  http://127.0.0.1:18093/v1/gateway/provider-spend
+
+# 或者用 gatewayctl 配合环境变量：
+GATEWAYCTL_API_KEY="$GATEWAY_API_KEY" gatewayctl provider spend
+GATEWAYCTL_API_KEY="$GATEWAY_API_KEY" gatewayctl apikey bindings
+
+# 已注册互联的下游网关（gwpeer-...）：只返回授权给该下游的 Provider 花费
+curl -sS -H "Authorization: Bearer $PEER_TOKEN" \
+  https://api.example.com/__peer/providers/spend
+```
+
 ## Provider 与通用 API
 
 ```bash
@@ -127,6 +168,10 @@ gatewayctl api PATCH /__settings/peer-max-hops --data '{"hops":4}'
 
 | 动作 | 接口 |
 | --- | --- |
+| 各 Provider 今日消费 | `GET /__providers/spend[?date=YYYY-MM-DD&providerId=...&activeOnly=1]` |
+| Key 序号绑定与花费 | `GET /__apikeys/bindings[?id=...&name=...&date=YYYY-MM-DD]` |
+| 下游凭据查自身链路消费 | `GET /v1/gateway/provider-spend[?date=YYYY-MM-DD&providerId=...&activeOnly=1]` |
+| 对端查授权 Provider 消费 | `GET /__peer/providers/spend[?date=YYYY-MM-DD&providerId=...&activeOnly=1]` |
 | 本机已连接的上游 | `GET /__peer-upstreams` |
 | 注册/继承上游 | `POST /__peer-upstreams` |
 | 自动填入凭据重连 | `POST /__peer-upstreams/{id}/reconnect` |

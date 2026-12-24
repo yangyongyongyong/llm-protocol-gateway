@@ -42,6 +42,9 @@ const (
 	// it has usually given up, and a longer header only invites it to pin a
 	// connection open.
 	providerRetryAfterCap = 60
+	// providerScriptDefaultQueueWaitSeconds 为声明了最大并发但未手填排队等待的脚本
+	// Provider 提供短暂排队窗口，避免多子 Agent 并发或中断重发瞬间直接撞 429。
+	providerScriptDefaultQueueWaitSeconds = 15
 )
 
 // errProviderSaturated refuses a request at the gateway instead of letting the
@@ -605,8 +608,12 @@ func providerConcurrencyConfig(provider domain.Provider) (max int, wait time.Dur
 	// A WorkBuddy account stored before this default existed has no wait either;
 	// give it one, so a burst waits for a slot instead of failing over onto
 	// another account and spreading the burst (see providerConcurrentCap).
-	if seconds == 0 && max > 0 && provider.MaxConcurrentRequests == 0 && isWorkBuddyAuthType(provider.AuthType) {
-		seconds = workBuddyDefaultQueueWaitSeconds
+	if seconds == 0 && max > 0 && provider.MaxConcurrentRequests == 0 {
+		if isWorkBuddyAuthType(provider.AuthType) {
+			seconds = workBuddyDefaultQueueWaitSeconds
+		} else if provider.ProviderScript != nil && provider.ProviderScript.MaxConcurrentRequests > 0 {
+			seconds = providerScriptDefaultQueueWaitSeconds
+		}
 	}
 	if seconds < 0 {
 		seconds = 0

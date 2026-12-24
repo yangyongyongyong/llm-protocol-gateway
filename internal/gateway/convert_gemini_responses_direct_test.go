@@ -572,3 +572,200 @@ func TestDirectGeminiResponsesRoundTripStreamAndNonStream(t *testing.T) {
 		}
 	}
 }
+
+// TestDirectResponsesGeminiSubagentForkToolBatchAlignment 验证 Codex 多子 Agent fork 插入合成 aborted
+// function_call_output 导致 [fc1, fc2, fco2, fc3, fco3, fco1] 交错时，能正确对齐成单一 3:3 批次，
+// 保留首个调用的 thoughtSignature 且不把历史误标为当前轮次。
+func TestDirectResponsesGeminiSubagentForkToolBatchAlignment(t *testing.T) {
+	req := map[string]any{
+		"model": "gemini-4-hydrogen",
+		"input": []any{
+			map[string]any{"type": "message", "role": "user", "content": "start task"},
+			map[string]any{
+				"type":              "function_call",
+				"call_id":           "call_1",
+				"name":              "read_file",
+				"arguments":         `{"path":"a.go"}`,
+				"thought_signature": "sig-real-1",
+			},
+			map[string]any{"type": "function_call", "call_id": "call_2", "name": "read_file", "arguments": `{"path":"b.go"}`},
+			map[string]any{"type": "function_call_output", "call_id": "call_2", "output": "aborted"},
+			map[string]any{"type": "function_call", "call_id": "call_3", "name": "read_file", "arguments": `{"path":"c.go"}`},
+			map[string]any{"type": "function_call_output", "call_id": "call_3", "output": "aborted"},
+			map[string]any{"type": "function_call_output", "call_id": "call_1", "output": "real-content-1"},
+			map[string]any{"type": "message", "role": "developer", "content": "subagent instructions"},
+			map[string]any{"type": "message", "role": "user", "content": "continue subagent"},
+		},
+	}
+
+	gemReq, _, err := responsesToGeminiRequestDirect(req, "gemini-4-hydrogen", geminiShadowScope{})
+	if err != nil {
+		t.Fatalf("responsesToGeminiRequestDirect failed: %v", err)
+	}
+	contents := asMapSlice(gemReq["contents"])
+	if len(contents) != 4 {
+		t.Fatalf("expected 4 contents (user, model(3 calls), user(3 responses), user), got %d: %#v", len(contents), contents)
+	}
+
+	modelTurn, _ := contents[1].(map[string]any)
+	if stringValue(modelTurn["role"]) != "model" {
+		t.Fatalf("expected contents[1] role=model, got %#v", modelTurn)
+	}
+	callParts := asMapSlice(modelTurn["parts"])
+	if len(callParts) != 3 {
+		t.Fatalf("expected 3 functionCall parts in model turn, got %d: %#v", len(callParts), callParts)
+	}
+	for idx, wantID := range []string{"call_1", "call_2", "call_3"} {
+		part, _ := callParts[idx].(map[string]any)
+		fc, _ := part["functionCall"].(map[string]any)
+		if stringValue(fc["id"]) != wantID {
+			t.Fatalf("call[%d] id=%q, want %q", idx, stringValue(fc["id"]), wantID)
+		}
+		if idx == 0 && stringValue(part["thoughtSignature"]) != "sig-real-1" {
+			t.Fatalf("expected call_1 to keep sig-real-1, got %q", stringValue(part["thoughtSignature"]))
+		}
+	}
+
+	respTurn, _ := contents[2].(map[string]any)
+	if stringValue(respTurn["role"]) != "user" {
+		t.Fatalf("expected contents[2] role=user, got %#v", respTurn)
+	}
+	respParts := asMapSlice(respTurn["parts"])
+	if len(respParts) != 3 {
+		t.Fatalf("expected 3 functionResponse parts in user turn, got %d: %#v", len(respParts), respParts)
+	}
+	for idx, wantID := range []string{"call_1", "call_2", "call_3"} {
+		part, _ := respParts[idx].(map[string]any)
+		fr, _ := part["functionResponse"].(map[string]any)
+		if stringValue(fr["id"]) != wantID {
+			t.Fatalf("response[%d] id=%q, want %q (must align with call order)", idx, stringValue(fr["id"]), wantID)
+		}
+	}
+	fr0 := asMapValue(asMapValue(respParts[0])["functionResponse"])
+	if stringValue(asMapValue(fr0["response"])["result"]) != "real-content-1" {
+		t.Fatalf("expected call_1 response payload real-content-1, got %#v", fr0)
+	}
+
+	tailTurn := asMapValue(contents[3])
+	if stringValue(tailTurn["role"]) != "user" || len(asMapSlice(tailTurn["parts"])) != 2 {
+		t.Fatalf("expected contents[3] merged user turn with 2 text parts, got %#v", tailTurn)
+	}
+}
+
+// TestDirectResponsesGeminiConsecutiveParallelBatchesNotOvermerged 验证连续两批并行工具调用
+// [fc1, fc2, fco1, fco2, fc3, fc4, fco3, fco4] 在首轮归零时立即落盘，不会过度合并为单一 4:4 批次。
+func TestDirectResponsesGeminiConsecutiveParallelBatchesNotOvermerged(t *testing.T) {
+	req := map[string]any{
+		"model": "gemini-4-hydrogen",
+		"input": []any{
+			map[string]any{"type": "message", "role": "user", "content": "run two batches"},
+			map[string]any{"type": "function_call", "call_id": "c1", "name": "t", "arguments": `{}`, "thought_signature": "s1"},
+			map[string]any{"type": "function_call", "call_id": "c2", "name": "t", "arguments": `{}`},
+			map[string]any{"type": "function_call_output", "call_id": "c2", "output": "r2"},
+			map[string]any{"type": "function_call_output", "call_id": "c1", "output": "r1"},
+			map[string]any{"type": "function_call", "call_id": "c3", "name": "t", "arguments": `{}`, "thought_signature": "s3"},
+			map[string]any{"type": "function_call", "call_id": "c4", "name": "t", "arguments": `{}`},
+			map[string]any{"type": "function_call_output", "call_id": "c3", "output": "r3"},
+			map[string]any{"type": "function_call_output", "call_id": "c4", "output": "r4"},
+		},
+	}
+
+	gemReq, _, err := responsesToGeminiRequestDirect(req, "gemini-4-hydrogen", geminiShadowScope{})
+	if err != nil {
+		t.Fatalf("responsesToGeminiRequestDirect failed: %v", err)
+	}
+	contents := asMapSlice(gemReq["contents"])
+	if len(contents) != 5 {
+		t.Fatalf("expected 5 contents (user, model2, user2, model2, user2), got %d: %#v", len(contents), contents)
+	}
+	if len(asMapSlice(asMapValue(contents[1])["parts"])) != 2 || len(asMapSlice(asMapValue(contents[2])["parts"])) != 2 {
+		t.Fatalf("batch 1 should stay 2:2, got model=%#v user=%#v", contents[1], contents[2])
+	}
+	if len(asMapSlice(asMapValue(contents[3])["parts"])) != 2 || len(asMapSlice(asMapValue(contents[4])["parts"])) != 2 {
+		t.Fatalf("batch 2 should stay 2:2, got model=%#v user=%#v", contents[3], contents[4])
+	}
+}
+
+// TestDirectResponsesGeminiMidBatchUserAndSystemDeferredAfterBatch 验证未闭合工具批期间夹杂的
+// developer/user 消息会被延后到 user(functionResponses) 之后按原顺序输出。
+func TestDirectResponsesGeminiMidBatchUserAndSystemDeferredAfterBatch(t *testing.T) {
+	req := map[string]any{
+		"model": "gemini-4-hydrogen",
+		"input": []any{
+			map[string]any{"type": "message", "role": "user", "content": "init"},
+			map[string]any{"type": "function_call", "call_id": "c1", "name": "t", "arguments": `{}`, "thought_signature": "s1"},
+			map[string]any{"type": "function_call", "call_id": "c2", "name": "t", "arguments": `{}`},
+			map[string]any{"type": "function_call_output", "call_id": "c2", "output": "r2"},
+			map[string]any{"type": "message", "role": "developer", "content": "mid-dev"},
+			map[string]any{"type": "message", "role": "user", "content": "mid-user"},
+			map[string]any{"type": "function_call_output", "call_id": "c1", "output": "r1"},
+		},
+	}
+
+	gemReq, _, err := responsesToGeminiRequestDirect(req, "gemini-4-hydrogen", geminiShadowScope{})
+	if err != nil {
+		t.Fatalf("responsesToGeminiRequestDirect failed: %v", err)
+	}
+	contents := asMapSlice(gemReq["contents"])
+	if len(contents) != 4 {
+		t.Fatalf("expected 4 contents (user, model(2), user(2 fr), user(mid-dev+mid-user)), got %d: %#v", len(contents), contents)
+	}
+	if len(asMapSlice(asMapValue(contents[1])["parts"])) != 2 || len(asMapSlice(asMapValue(contents[2])["parts"])) != 2 {
+		t.Fatalf("expected closed 2:2 tool batch before deferred messages, got %#v / %#v", contents[1], contents[2])
+	}
+	deferredParts := asMapSlice(asMapValue(contents[3])["parts"])
+	if len(deferredParts) != 2 || stringValue(asMapValue(deferredParts[0])["text"]) != "mid-dev" || stringValue(asMapValue(deferredParts[1])["text"]) != "mid-user" {
+		t.Fatalf("unexpected deferred text parts order: %#v", deferredParts)
+	}
+}
+
+// TestDirectResponsesGeminiOrphanCallDoesNotHangOrFabricate 验证无对应 output 的真孤儿调用
+// 既不会卡死也不会伪造 functionResponse，也不会污染相邻的正常 1:1 工具批。
+func TestDirectResponsesGeminiOrphanCallDoesNotHangOrFabricate(t *testing.T) {
+	// 场景 1：纯孤儿 call 后接 user 消息
+	req1 := map[string]any{
+		"model": "gemini-4-hydrogen",
+		"input": []any{
+			map[string]any{"type": "message", "role": "user", "content": "u0"},
+			map[string]any{"type": "function_call", "call_id": "orphan_1", "name": "t", "arguments": `{}`},
+			map[string]any{"type": "message", "role": "user", "content": "u1"},
+		},
+	}
+	gemReq1, _, err := responsesToGeminiRequestDirect(req1, "gemini-4-hydrogen", geminiShadowScope{})
+	if err != nil {
+		t.Fatalf("req1 failed: %v", err)
+	}
+	c1 := asMapSlice(gemReq1["contents"])
+	if len(c1) != 3 {
+		t.Fatalf("expected 3 contents for req1, got %d: %#v", len(c1), c1)
+	}
+	if stringValue(asMapValue(c1[1])["role"]) != "model" || stringValue(asMapValue(c1[2])["role"]) != "user" {
+		t.Fatalf("unexpected roles in req1: %#v", c1)
+	}
+	if claudeGeminiHasFunctionResponse(asMapValue(c1[2])) {
+		t.Fatalf("must not fabricate functionResponse for orphan call: %#v", c1[2])
+	}
+
+	// 场景 2：未闭合批中夹杂一个无 output 的孤儿 call
+	req2 := map[string]any{
+		"model": "gemini-4-hydrogen",
+		"input": []any{
+			map[string]any{"type": "message", "role": "user", "content": "u0"},
+			map[string]any{"type": "function_call", "call_id": "call_ok", "name": "t", "arguments": `{}`, "thought_signature": "sig-ok"},
+			map[string]any{"type": "function_call", "call_id": "call_orphan", "name": "t", "arguments": `{}`},
+			map[string]any{"type": "function_call_output", "call_id": "call_ok", "output": "ok-res"},
+			map[string]any{"type": "message", "role": "user", "content": "u1"},
+		},
+	}
+	gemReq2, _, err := responsesToGeminiRequestDirect(req2, "gemini-4-hydrogen", geminiShadowScope{})
+	if err != nil {
+		t.Fatalf("req2 failed: %v", err)
+	}
+	c2 := asMapSlice(gemReq2["contents"])
+	if len(c2) != 5 {
+		t.Fatalf("expected 5 contents (u0, model(ok), user(fr_ok), model(orphan), u1), got %d: %#v", len(c2), c2)
+	}
+	if len(asMapSlice(asMapValue(c2[1])["parts"])) != 1 || len(asMapSlice(asMapValue(c2[2])["parts"])) != 1 {
+		t.Fatalf("expected ok call/response pair to stay 1:1, got %#v / %#v", c2[1], c2[2])
+	}
+}

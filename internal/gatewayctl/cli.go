@@ -11,12 +11,14 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"text/tabwriter"
 	"time"
 )
 
 type rootOptions struct {
 	url        string
 	configPath string
+	apiKey     string
 	timeout    time.Duration
 	showHelp   bool
 	showVer    bool
@@ -30,6 +32,7 @@ type app struct {
 	configPath string
 	config     storedConfig
 	baseURL    string
+	bearer     string
 	client     *apiClient
 }
 
@@ -75,10 +78,14 @@ func Run(args []string, in io.Reader, out, errOut io.Writer, version string) int
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
+	bearer := firstNonEmpty(opts.apiKey, os.Getenv("GATEWAYCTL_API_KEY"), os.Getenv("GATEWAYCTL_PEER_TOKEN"))
+	client := newAPIClient(baseURL, timeout, jar)
+	client.bearerToken = bearer
 	a := &app{
 		out: out, errOut: errOut, in: in, version: version,
 		configPath: configPath, config: cfg, baseURL: baseURL,
-		client: newAPIClient(baseURL, timeout, jar),
+		bearer: bearer,
+		client: client,
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -127,6 +134,12 @@ func parseRootOptions(args []string) (rootOptions, []string, error) {
 				return opts, nil, err
 			}
 			opts.configPath = got
+		case "--api-key", "--token":
+			got, err := next()
+			if err != nil {
+				return opts, nil, err
+			}
+			opts.apiKey = got
 		case "--timeout":
 			got, err := next()
 			if err != nil {
@@ -160,6 +173,8 @@ func (a *app) execute(ctx context.Context, args []string) error {
 		return a.commandAPI(ctx, args[1:])
 	case "provider", "providers":
 		return a.commandProvider(ctx, args[1:])
+	case "apikey", "apikeys", "key", "keys":
+		return a.commandAPIKey(ctx, args[1:])
 	case "upstream", "upstreams", "inherit":
 		return a.commandUpstream(ctx, args[1:])
 	case "downstream", "downstreams":
@@ -328,8 +343,14 @@ func (a *app) commandProvider(ctx context.Context, args []string) error {
 		}
 		return a.writeJSON(map[string]any{"providers": state.Providers, "count": len(state.Providers)})
 	}
+	if args[0] == "spend" {
+		return a.commandProviderSpend(ctx, args[1:])
+	}
+	if args[0] == "bindings" {
+		return a.commandAPIKeyBindings(ctx, args[1:])
+	}
 	if args[0] != "add" {
-		return fmt.Errorf("usage: gatewayctl provider list|add")
+		return fmt.Errorf("usage: gatewayctl provider list|add|spend|bindings")
 	}
 	fs := newFlagSet("provider add")
 	name := fs.String("name", "", "provider display name")
@@ -931,15 +952,226 @@ func newFlagSet(name string) *flag.FlagSet {
 	return fs
 }
 
+// commandProviderSpend 查询每个 Provider 今日（或指定日期）的消费金额与用量。
+func (a *app) commandProviderSpend(ctx context.Context, args []string) error {
+	fs := newFlagSet("provider spend")
+	providerID := fs.String("provider", "", "filter by exact provider id")
+	dateStr := fs.String("date", "", "date in YYYY-MM-DD (default today)")
+	activeOnly := fs.Bool("active-only", false, "only show providers with requests or spend")
+	table := fs.Bool("table", false, "render a compact human-readable table instead of JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	query := url.Values{}
+	if strings.TrimSpace(*providerID) != "" {
+		query.Set("providerId", strings.TrimSpace(*providerID))
+	}
+	if strings.TrimSpace(*dateStr) != "" {
+		query.Set("date", strings.TrimSpace(*dateStr))
+	}
+	if *activeOnly {
+		query.Set("activeOnly", "1")
+	}
+	endpoint := "/__providers/spend"
+	if strings.HasPrefix(strings.TrimSpace(a.bearer), "gwpeer-") {
+		endpoint = "/__peer/providers/spend"
+	} else if strings.TrimSpace(a.bearer) != "" {
+		endpoint = "/v1/gateway/provider-spend"
+	}
+	if encoded := query.Encode(); encoded != "" {
+		endpoint += "?" + encoded
+	}
+	raw, err := a.request(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	if !*table {
+		return a.writeRawJSONOrText(raw)
+	}
+	var payload struct {
+		Date          string  `json:"date"`
+		Currency      string  `json:"currency"`
+		TotalCostUSD  float64 `json:"totalCostUsd"`
+		TotalRequests int64   `json:"totalRequestCount"`
+		Providers     []struct {
+			ProviderID    string  `json:"providerId"`
+			ProviderName  string  `json:"providerName"`
+			Disabled      bool    `json:"disabled"`
+			RequestCount  int64   `json:"requestCount"`
+			PricedCount   int64   `json:"pricedCount"`
+			UnpricedCount int64   `json:"unpricedCount"`
+			CostUSD       float64 `json:"costUsd"`
+			CostMicros    int64   `json:"costMicros"`
+		} `json:"providers"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(a.out, "日期: %s  币种: %s  合计: $%.6f (%d 次请求)\n", payload.Date, firstNonEmpty(payload.Currency, "USD"), payload.TotalCostUSD, payload.TotalRequests)
+	tw := tabwriter.NewWriter(a.out, 0, 4, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "PROVIDER_ID\tNAME\tSTATUS\tCOST_USD\tCOST_MICROS\tPRICED/REQS")
+	for _, item := range payload.Providers {
+		status := "enabled"
+		if item.Disabled {
+			status = "disabled"
+		}
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t$%.6f\t%d\t%d/%d\n",
+			item.ProviderID, item.ProviderName, status, item.CostUSD, item.CostMicros, item.PricedCount, item.RequestCount)
+	}
+	return tw.Flush()
+}
+
+// commandAPIKey 处理 gatewayctl apikey/key 子命令（list 与 bindings）。
+func (a *app) commandAPIKey(ctx context.Context, args []string) error {
+	if len(args) == 0 || args[0] == "list" {
+		rest := args
+		if len(rest) > 0 {
+			rest = rest[1:]
+		}
+		return a.commandAPIKeyList(ctx, rest)
+	}
+	switch args[0] {
+	case "bindings", "binding":
+		return a.commandAPIKeyBindings(ctx, args[1:])
+	default:
+		return fmt.Errorf("usage: gatewayctl apikey list|bindings")
+	}
+}
+
+// commandAPIKeyList 列出当前可见 API Key 的基本配置（绝不输出明文密钥）。
+func (a *app) commandAPIKeyList(ctx context.Context, args []string) error {
+	fs := newFlagSet("apikey list")
+	table := fs.Bool("table", false, "render a compact human-readable table instead of JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	raw, err := a.request(ctx, http.MethodGet, "/__apikeys", nil)
+	if err != nil {
+		return err
+	}
+	var keys []struct {
+		ID               string   `json:"id"`
+		Name             string   `json:"name"`
+		Enabled          bool     `json:"enabled"`
+		ScheduleMode     string   `json:"scheduleMode"`
+		RouteID          string   `json:"routeId"`
+		ModelOverride    string   `json:"modelOverride,omitempty"`
+		ActiveProviderID string   `json:"activeProviderId,omitempty"`
+		FallbackIDs      []string `json:"fallbackProviderIds,omitempty"`
+	}
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		return err
+	}
+	if !*table {
+		return a.writeJSON(map[string]any{"keys": keys, "count": len(keys)})
+	}
+	tw := tabwriter.NewWriter(a.out, 0, 4, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "ID\tNAME\tENABLED\tSCHEDULE_MODE\tROUTE_ID\tFALLBACKS")
+	for _, item := range keys {
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%v\t%s\t%s\t%d\n",
+			item.ID, item.Name, item.Enabled, firstNonEmpty(item.ScheduleMode, "order"), item.RouteID, len(item.FallbackIDs))
+	}
+	return tw.Flush()
+}
+
+// commandAPIKeyBindings 查询 API Key 的 provider_index 序号绑定（p1..pN）、绑定模型及当日消费。
+func (a *app) commandAPIKeyBindings(ctx context.Context, args []string) error {
+	fs := newFlagSet("apikey bindings")
+	keyID := fs.String("id", "", "filter by API key id")
+	keyName := fs.String("name", "", "filter by API key name")
+	dateStr := fs.String("date", "", "date in YYYY-MM-DD (default today)")
+	table := fs.Bool("table", false, "render a compact human-readable table instead of JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	query := url.Values{}
+	if strings.TrimSpace(*keyID) != "" {
+		query.Set("id", strings.TrimSpace(*keyID))
+	}
+	if strings.TrimSpace(*keyName) != "" {
+		query.Set("name", strings.TrimSpace(*keyName))
+	}
+	if strings.TrimSpace(*dateStr) != "" {
+		query.Set("date", strings.TrimSpace(*dateStr))
+	}
+	endpoint := "/__apikeys/bindings"
+	if strings.TrimSpace(a.bearer) != "" && !strings.HasPrefix(strings.TrimSpace(a.bearer), "gwpeer-") {
+		endpoint = "/v1/gateway/provider-spend"
+	}
+	if encoded := query.Encode(); encoded != "" {
+		endpoint += "?" + encoded
+	}
+	raw, err := a.request(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	if !*table {
+		return a.writeRawJSONOrText(raw)
+	}
+	type bindingRow struct {
+		Alias             string  `json:"alias"`
+		ProviderID        string  `json:"providerId"`
+		ProviderName      string  `json:"providerName"`
+		EffectiveModel    string  `json:"effectiveModel"`
+		MappedModel       string  `json:"mappedModel"`
+		Disabled          bool    `json:"disabled"`
+		TodayCostUSD      float64 `json:"todayCostUsd"`
+		TodayRequestCount int64   `json:"todayRequestCount"`
+	}
+	type keyItem struct {
+		ID           string       `json:"id"`
+		Name         string       `json:"name"`
+		ScheduleMode string       `json:"scheduleMode"`
+		Bindings     []bindingRow `json:"bindings"`
+	}
+	var payload struct {
+		Date string    `json:"date"`
+		Keys []keyItem `json:"keys"`
+		Key  *keyItem  `json:"key"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return err
+	}
+	keys := payload.Keys
+	if len(keys) == 0 && payload.Key != nil {
+		keys = []keyItem{*payload.Key}
+	}
+	for idx, item := range keys {
+		if idx > 0 {
+			_, _ = fmt.Fprintln(a.out)
+		}
+		_, _ = fmt.Fprintf(a.out, "Key: %s (%s)  mode=%s  date=%s\n", item.Name, item.ID, firstNonEmpty(item.ScheduleMode, "order"), payload.Date)
+		tw := tabwriter.NewWriter(a.out, 0, 4, 2, ' ', 0)
+		_, _ = fmt.Fprintln(tw, "INDEX\tPROVIDER_ID\tPROVIDER_NAME\tMODEL\tSTATUS\tTODAY_USD\tREQS")
+		for _, row := range item.Bindings {
+			model := row.EffectiveModel
+			if row.MappedModel != "" && row.MappedModel != row.EffectiveModel {
+				model = row.EffectiveModel + " -> " + row.MappedModel
+			}
+			status := "ready"
+			if row.Disabled {
+				status = "disabled"
+			}
+			_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t$%.6f\t%d\n",
+				row.Alias, row.ProviderID, row.ProviderName, firstNonEmpty(model, "-"), status, row.TodayCostUSD, row.TodayRequestCount)
+		}
+		if err := tw.Flush(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func writeUsage(out io.Writer) {
 	fmt.Fprint(out, `gatewayctl - LLM Protocol Gateway CLI for AI and scripts
 
 Usage:
-  gatewayctl [--url URL] [--config FILE] [--timeout 30s] <command> [flags]
+  gatewayctl [--url URL] [--config FILE] [--api-key TOKEN] [--timeout 30s] <command> [flags]
 
 Authentication:
   Local requests to 127.0.0.1 use the gateway's loopback admin bypass.
   Remote requests: gatewayctl login --username admin --password-stdin
+  Downstream token mode: GATEWAYCTL_API_KEY=sk-gw-... (or gwpeer-...)
   The saved session cookie is stored in the user config directory with mode 0600.
 
 Commands:
@@ -948,6 +1180,11 @@ Commands:
   api METHOD /path [--data JSON]       generic authenticated JSON API call
   provider list                       list configured providers
   provider add --name N --protocol P --base-url URL [--api-key-stdin]
+  provider spend [--provider ID] [--date YYYY-MM-DD] [--active-only] [--table]
+                                      get per-provider spend today (or by date)
+  apikey list [--table]               list API keys without secrets
+  apikey bindings [--id ID] [--name NAME] [--date YYYY-MM-DD] [--table]
+                                      show p1..pN bound providers, models and today spend
   upstream list                       list inherited parent gateways
   upstream add --url URL --username U --password-stdin [--name N] [--provider ID]
   upstream reconnect [--id ID]        reconnect; saved username/password auto-fill
@@ -964,7 +1201,7 @@ Commands:
   tunnel status|start|stop
 
 Environment:
-  GATEWAYCTL_URL, GATEWAYCTL_CONFIG, GATEWAYCTL_USERNAME, GATEWAYCTL_PASSWORD
+  GATEWAYCTL_URL, GATEWAYCTL_CONFIG, GATEWAYCTL_USERNAME, GATEWAYCTL_PASSWORD, GATEWAYCTL_API_KEY
 
 All read/action commands print JSON by default, making the output safe for AI
 tool calls. Passwords are only printed by the explicit "upstream credentials"

@@ -177,7 +177,7 @@ Base URL 支持 `{model}` 占位符（例如 Azure OpenAI 的
 - **WorkBuddy 任务中心**：成长任务列表、一键完成可自动任务（按动作表逐项推进，只有服务端确认领奖才算完成）、活跃上报、保活（续期令牌 + 活跃上报 + 签到 + 补领达标未领的奖励），外加「每日自动任务」「每日保活」两个开关；小程序专属任务与专家召唤链一并覆盖，国际版账号只读。
 - **用户与角色**：管理员可用全部 Provider；普通用户只看到输入 Provider、模型列表、API 密钥、API 日志、用量统计、额度保活六个页面，且只能操作自己的数据。
 - **网关互联授权**：父网关可给下游指定 Provider，也可选择「全部 Provider · 动态」；下游成员卡片继承上游的账号、连接类型与额度快照，流量 bearer 与自动续签凭据分离，重启后自动恢复。
-- **`gatewayctl` AI 运维接口**：上游继承/重连、下游审批与授权、Provider 管理、内网穿透 URL 和通用管理 API 都可用 JSON CLI 操作；上游登录用户名密码本机保存，重连自动填入，并在有 `peers.manage` 权限时可显式查看复制。
+- **`gatewayctl` AI 运维接口**：支持查询各 Provider 今日花费（`provider spend`）及 API Key 序号绑定明细（`apikey bindings`，含 `p1..pN` 对应的 Provider/模型与消费），上游继承/重连、下游审批与授权、Provider 管理、内网穿透 URL 和通用管理 API 都可用 JSON CLI 操作；也提供下游 API Key（`GET /v1/gateway/provider-spend`）与对端凭据（`GET /__peer/providers/spend`）消费查询接口。
 - **登录**：公网管理页只接受已有账号和密码，不允许设密；本机 `127.0.0.1` 直连免登录。内置 `admin` 密码在本机「设置 → 管理密码」配置，独立控制台账号可用自己的密码登录，不依赖内置 `admin` 是否设置。
 
 ---
@@ -278,7 +278,7 @@ curl -s http://127.0.0.1:18093/__health
 ### 桌面 App
 
 Wails 打包的桌面应用覆盖 macOS / Windows / Linux，内置同一套核心与 `web/dist`，关闭窗口后继续在后台运行；
-macOS 版内置 `cloudflared`，可直接开启 Cloudflare 公网访问；桌面 App 可从 GitHub Release 自动更新，并在新版本启动失败或健康检查异常时自动回退上一版。预编译包见上方的「下载与安装」，同时提供置顶不抢焦点的 macOS 桌面纯数据 Mini 悬浮条（实时展示输出速度、输出 Token 量等可配指标）。
+macOS 版内置 `cloudflared`，可直接开启 Cloudflare 公网访问；桌面 App 可从 GitHub Release 自动更新，并在新版本启动失败或健康检查异常时自动回退上一版。预编译包见上方的「下载与安装」，同时提供 macOS 桌面纯数据 Mini 悬浮条（支持自由悬浮与固定在顶部菜单栏右侧，实时展示输出速度、输出 Token 量、缓存命中率等可配指标）。
 macOS 本地构建与使用细节见 **[macOS App](docs/macos-app.md)**。
 
 ```bash

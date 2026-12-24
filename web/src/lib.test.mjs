@@ -2054,3 +2054,144 @@ test('normalizePromptTokenStats 与桌面悬浮条缓存命中率/请求模型�
     ],
   );
 });
+
+test('buildWidgetMenuBarTitle：空闲、在飞、断连与错误状态正确', () => {
+  const call = {
+    seq: 12,
+    time: '2026-12-22T02:10:00Z',
+    providerId: 'pod',
+    providerName: 'Pod',
+    model: 'p1[1m] -> gemini-4-hydrogen',
+    status: 200,
+    inputTokens: 1000,
+    outputTokens: 200,
+    cacheTokens: 500,
+    cacheWriteTokens: 0,
+    latencyMs: 2000,
+    ttftMs: 400,
+    outputTokPerSec: 125,
+    speedExact: true,
+  };
+  const idle = lib.buildWidgetMenuBarTitle(['speed', 'outputTokens'], undefined, 0, true);
+  assert.equal(idle.text, 'LLM Gateway');
+  assert.equal(idle.tone, 'muted');
+  assert.ok(idle.tooltip.includes('等待模型调用'));
+
+  const running = lib.buildWidgetMenuBarTitle(['speed'], undefined, 3, true);
+  assert.equal(running.text, '推理中 · 3 路');
+  assert.equal(running.tone, 'live');
+  assert.ok(running.tooltip.includes('3 路并发'));
+
+  const offline = lib.buildWidgetMenuBarTitle(['speed'], call, 0, false);
+  assert.equal(offline.text, 'LLM Gateway');
+  assert.equal(offline.tone, 'offline');
+  assert.ok(offline.tooltip.includes('重连中'));
+
+  const failed = lib.buildWidgetMenuBarTitle(['speed'], {...call, status: 500}, 0, true);
+  assert.equal(failed.tone, 'bad');
+  const canceled = lib.buildWidgetMenuBarTitle(['speed'], {...call, status: 499}, 0, true);
+  assert.equal(canceled.tone, 'muted');
+});
+
+test('buildWidgetMenuBarTitle：按配置顺序最多展示 4 项并保留完整 tooltip', () => {
+  const call = {
+    seq: 9,
+    time: '2026-12-22T02:20:00Z',
+    providerId: 'p5',
+    providerName: '公司月度api -ML',
+    model: 'p1[1m] -> deepseek-v4.1-flash',
+    status: 200,
+    inputTokens: 1000,
+    outputTokens: 18740,
+    cacheTokens: 500,
+    cacheWriteTokens: 200,
+    latencyMs: 9393,
+    ttftMs: 500,
+    outputTokPerSec: 199.5,
+    speedExact: false,
+    costMicros: 8000,
+    priced: true,
+  };
+  const result = lib.buildWidgetMenuBarTitle(
+    ['requestedModel', 'outputTokens', 'speed', 'cacheHitRate', 'ttft', 'latency'],
+    call,
+    2,
+    true,
+  );
+  assert.equal(result.text, 'p1[1m] · 输出 18.7k · ~200 tok/s · 缓存 50.0%');
+  assert.equal(result.tone, 'live');
+  assert.ok(result.tooltip.includes('LLM Protocol Gateway · HTTP 200'));
+  assert.ok(result.tooltip.includes('请求模型：p1[1m]'));
+  assert.ok(result.tooltip.includes('实际模型：deepseek-v4.1-flash'));
+  assert.ok(result.tooltip.includes('Provider：公司月度api -ML'));
+  assert.ok(result.tooltip.includes('输出 18,740 tok · 输入 1,000 tok（缓存读 500 · 缓存写 200）'));
+  assert.ok(result.tooltip.includes('速度 ~200 tok/s · 首字 500ms · 耗时 9.39s'));
+  assert.ok(result.tooltip.includes('并发 2 路'));
+  assert.ok(!result.text.includes('500ms'));
+});
+
+test('buildWidgetMenuBarTitle：默认指标、只写缓存、无映射模型与超长模型截断', () => {
+  const call = {
+    seq: 10,
+    time: '2026-12-22T02:30:00Z',
+    providerId: 'claude',
+    providerName: 'Claude',
+    model: 'claude-sonnet-4-6',
+    status: 200,
+    inputTokens: 50,
+    outputTokens: 120,
+    cacheTokens: 0,
+    cacheWriteTokens: 1000,
+    latencyMs: 1500,
+    ttftMs: 500,
+    outputTokPerSec: 120,
+    speedExact: true,
+  };
+  const defaults = lib.buildWidgetMenuBarTitle([], call, 0, true);
+  assert.equal(defaults.text, '120 tok/s · 输出 120');
+  assert.equal(defaults.tone, 'ok');
+
+  const cacheWrite = lib.buildWidgetMenuBarTitle(['requestedModel', 'cacheHitRate'], call, 0, true);
+  assert.equal(cacheWrite.text, 'claude-sonnet-4-6 · 缓存 0%·写');
+
+  const longModel = 'provider-model-with-a-very-long-name-that-must-be-shortened';
+  const truncated = lib.buildWidgetMenuBarTitle(['requestedModel'], {...call, model: longModel}, 0, true);
+  assert.equal(truncated.text, `${longModel.slice(0, 23)}…`);
+  assert.ok(truncated.tooltip.includes(longModel));
+});
+
+test('protocolEndpointDraft：自定义连接器/脚本 Provider 不携带旧本地端点，普通 Provider 保留独立端点', () => {
+  const empty = {openai_chat: '', openai_responses: '', claude: '', gemini: ''};
+  assert.deepEqual(
+    lib.protocolEndpointDraft({
+      baseUrl: 'http://127.0.0.1:19024/v1',
+      customProviderId: 'company-monthly-api',
+      providerScript: {upstreamBaseUrl: 'https://upstream.example/v1'},
+      protocolEndpoints: {openai_responses: 'http://127.0.0.1:19811/v1', claude: 'http://127.0.0.1:19811/v1'},
+    }),
+    empty,
+  );
+  assert.deepEqual(
+    lib.protocolEndpointDraft({
+      baseUrl: 'http://127.0.0.1:19024/v1',
+      providerScript: {upstreamBaseUrl: 'https://upstream.example/v1'},
+      protocolEndpoints: {openai_responses: 'http://127.0.0.1:19811/v1'},
+    }),
+    empty,
+  );
+  assert.deepEqual(
+    lib.protocolEndpointDraft({
+      baseUrl: 'https://api.commandcode.ai/provider/v1',
+      protocolEndpoints: {
+        openai_responses: 'https://api.commandcode.ai/provider/v1/responses',
+        claude: 'https://api.commandcode.ai/provider/v1/messages',
+      },
+    }),
+    {
+      openai_chat: '',
+      openai_responses: 'https://api.commandcode.ai/provider/v1/responses',
+      claude: 'https://api.commandcode.ai/provider/v1/messages',
+      gemini: '',
+    },
+  );
+});

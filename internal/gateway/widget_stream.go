@@ -191,6 +191,36 @@ func (s *Server) SetDesktopWidgetEnabled(enabled bool) (domain.DesktopWidgetSett
 	return next, nil
 }
 
+// SetDesktopWidgetDockMode 切换并持久化停靠模式（自由悬浮 / 顶部菜单栏右侧），并热通知桌面壳。
+func (s *Server) SetDesktopWidgetDockMode(mode string) (domain.DesktopWidgetSettings, error) {
+	if s == nil || s.router == nil {
+		return domain.DefaultDesktopWidgetSettings(), nil
+	}
+	s.desktopWidgetSaveMu.Lock()
+	prev := s.router.DesktopWidget()
+	next := prev
+	next.DockMode = strings.TrimSpace(mode)
+	next = domain.NormalizeDesktopWidgetSettings(next)
+	s.router.SetDesktopWidget(next)
+	if s.stateSaver != nil {
+		if err := s.stateSaver.Save(s.router.State()); err != nil {
+			s.router.SetDesktopWidget(prev)
+			s.desktopWidgetSaveMu.Unlock()
+			return prev, err
+		}
+	}
+	s.desktopWidgetSaveMu.Unlock()
+
+	s.desktopWidgetMu.RLock()
+	handler := s.desktopWidgetChangeHandler
+	s.desktopWidgetMu.RUnlock()
+	if handler != nil {
+		handler(next)
+	}
+	s.broadcastWidgetState("state")
+	return next, nil
+}
+
 // UpdateDesktopWidgetPosition 持久化桌面端用户拖动悬浮条后的位置坐标（仅更新 PosX/PosY）。
 func (s *Server) UpdateDesktopWidgetPosition(posX, posY float64) error {
 	if s == nil || s.router == nil {
@@ -479,6 +509,7 @@ func (s *Server) handleSetDesktopWidget(w http.ResponseWriter, r *http.Request) 
 	}
 	var payload struct {
 		Enabled          *bool    `json:"enabled"`
+		DockMode         *string  `json:"dockMode"`
 		Metrics          []string `json:"metrics"`
 		IgnoreBackground *bool    `json:"ignoreBackground"`
 		IdleBehavior     *string  `json:"idleBehavior"`
@@ -496,6 +527,9 @@ func (s *Server) handleSetDesktopWidget(w http.ResponseWriter, r *http.Request) 
 	next := prev
 	if payload.Enabled != nil {
 		next.Enabled = *payload.Enabled
+	}
+	if payload.DockMode != nil {
+		next.DockMode = *payload.DockMode
 	}
 	if payload.Metrics != nil {
 		next.Metrics = append([]string(nil), payload.Metrics...)
@@ -538,7 +572,7 @@ func (s *Server) handleSetDesktopWidget(w http.ResponseWriter, r *http.Request) 
 	s.broadcastWidgetState("state")
 
 	if s.logs != nil {
-		s.logs.AddApp("info", "desktop widget settings updated", fmt.Sprintf("enabled=%v metrics=%v idle=%s", next.Enabled, next.Metrics, next.IdleBehavior))
+		s.logs.AddApp("info", "desktop widget settings updated", fmt.Sprintf("enabled=%v dock=%s metrics=%v idle=%s", next.Enabled, next.DockMode, next.Metrics, next.IdleBehavior))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"settings":         next,

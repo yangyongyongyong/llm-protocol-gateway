@@ -21,6 +21,9 @@ import sys
 import threading
 import time
 import http.client
+import select
+import socket
+import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -39,6 +42,10 @@ REQUEST_TIMEOUT = max(0, int(os.environ.get("PROVIDER_SCRIPT_REQUEST_TIMEOUT_SEC
 # 网关按 ProviderScript.quotaPath 注入同一路径；缺省 /v1/quota 方便手工探活。
 QUOTA_PATH = (os.environ.get("PROVIDER_SCRIPT_QUOTA_PATH", "") or "/v1/quota").strip().rstrip("/") or "/v1/quota"
 DEFAULT_TIMEOUT = REQUEST_TIMEOUT or 300
+QUEUE_WAIT_SEC = min(
+    float(DEFAULT_TIMEOUT),
+    float(max(0, int(os.environ.get("COMPANY_MONTHLY_QUEUE_WAIT_SEC", "15") or 15))),
+)
 SLOTS = threading.BoundedSemaphore(MAX_CONCURRENCY) if MAX_CONCURRENCY > 0 else None
 LOG_LOCK = threading.Lock()
 
@@ -121,7 +128,101 @@ def claude_request_url(kind: str) -> str:
     return base + "/v1/messages"
 
 
-def upstream_request_url(method: str, url: str, payload: Any = None, accept: str = "application/json") -> tuple[int, bytes, str]:
+def client_is_disconnected(sock: socket.socket | None) -> bool:
+    """非阻塞探测客户端 TCP 连接是否已关闭（避免取消的请求长期占住并发槽位）。"""
+    if sock is None:
+        return False
+    try:
+        readable, _, _ = select.select([sock], [], [], 0)
+        if not readable:
+            return False
+        peek = sock.recv(1, socket.MSG_PEEK)
+        return peek == b""
+    except (OSError, ValueError):
+        return True
+
+
+class UpstreamAbortController:
+    """监听下游连接并在客户端断开时主动打断在飞的上游 HTTP 请求，及时释放并发槽位。"""
+
+    def __init__(self, client_sock: socket.socket | None) -> None:
+        self.client_sock = client_sock
+        self.aborted = threading.Event()
+        self._done = threading.Event()
+        self._lock = threading.Lock()
+        self._conn: http.client.HTTPConnection | None = None
+        self._thread: threading.Thread | None = None
+
+    def attach(self, conn: http.client.HTTPConnection) -> None:
+        """绑定当前上游 HTTPConnection；若客户端已提前断开则立即关闭。"""
+        with self._lock:
+            self._conn = conn
+            if self.aborted.is_set():
+                self._close_conn_locked()
+
+    def _close_conn_locked(self) -> None:
+        conn = self._conn
+        if conn is None:
+            return
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+    def start(self) -> None:
+        """启动后台断开监听线程。"""
+        if self.client_sock is None:
+            return
+        self._thread = threading.Thread(target=self._watch, daemon=True)
+        self._thread.start()
+
+    def _watch(self) -> None:
+        while not self._done.wait(0.15):
+            if not self.aborted.is_set() and client_is_disconnected(self.client_sock):
+                self.aborted.set()
+            if self.aborted.is_set():
+                with self._lock:
+                    self._close_conn_locked()
+
+    def stop(self) -> None:
+        """停止监听并解除对上游连接的引用。"""
+        self._done.set()
+        with self._lock:
+            self._conn = None
+
+
+def open_http_connection(parsed: urllib.parse.ParseResult, timeout: int) -> http.client.HTTPConnection:
+    """按 URL 协议打开标准 http.client 连接，便于在客户端断开时主动打断。"""
+    host = parsed.hostname or ""
+    if not host:
+        raise ValueError("upstream host is required")
+    if parsed.scheme.lower() == "https":
+        return http.client.HTTPSConnection(host, parsed.port, timeout=timeout, context=ssl.create_default_context())
+    return http.client.HTTPConnection(host, parsed.port, timeout=timeout)
+
+
+def upstream_request_target(parsed: urllib.parse.ParseResult) -> str:
+    """提取 http.client.request 所需的 path + query。"""
+    target = parsed.path or "/"
+    if parsed.query:
+        target += "?" + parsed.query
+    return target
+
+
+def upstream_request_url(
+    method: str,
+    url: str,
+    payload: Any = None,
+    accept: str = "application/json",
+    abort: UpstreamAbortController | None = None,
+    extra_headers: dict[str, str] | None = None,
+) -> tuple[int, bytes, str]:
     """发送一次非流式上游请求到完整 URL，返回状态码、正文和内容类型。"""
     if not url:
         return 500, json_bytes({"error": {"message": "UPSTREAM_BASE_URL is required", "type": "provider_connector_error"}}), "application/json"
@@ -130,29 +231,50 @@ def upstream_request_url(method: str, url: str, payload: Any = None, accept: str
     if payload is not None:
         data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         content_type = "application/json"
-    request = urllib.request.Request(
-        url,
-        data=data,
-        headers=upstream_headers(accept, content_type),
-        method=method,
-    )
+    headers = upstream_headers(accept, content_type, extra_headers)
+    parsed = urllib.parse.urlparse(url)
+    conn: http.client.HTTPConnection | None = None
     try:
-        with urllib.request.urlopen(request, timeout=DEFAULT_TIMEOUT) as response:
-            return response.status, response.read(), response.headers.get("Content-Type", "application/json")
-    except urllib.error.HTTPError as exc:
-        return exc.code, exc.read(), exc.headers.get("Content-Type", "application/json")
+        if abort is not None and abort.aborted.is_set():
+            return 499, b"", "application/json"
+        conn = open_http_connection(parsed, DEFAULT_TIMEOUT)
+        if abort is not None:
+            abort.attach(conn)
+            if abort.aborted.is_set():
+                return 499, b"", "application/json"
+        conn.request(method, upstream_request_target(parsed), body=data, headers=headers)
+        response = conn.getresponse()
+        body = response.read()
+        return response.status, body, response.getheader("Content-Type", "application/json")
     except TimeoutError as exc:
+        if abort is not None and abort.aborted.is_set():
+            return 499, b"", "application/json"
         return 504, json_bytes({"error": {"message": "upstream timeout: " + str(exc), "type": "provider_connector_error"}}), "application/json"
-    except OSError as exc:
+    except (OSError, http.client.HTTPException, ssl.SSLError, ValueError) as exc:
+        if abort is not None and abort.aborted.is_set():
+            return 499, b"", "application/json"
         return 502, json_bytes({"error": {"message": "upstream request failed: " + str(exc), "type": "provider_connector_error"}}), "application/json"
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
 
 
-def upstream_request(method: str, path: str, payload: Any = None, accept: str = "application/json", base: str = "") -> tuple[int, bytes, str]:
+def upstream_request(
+    method: str,
+    path: str,
+    payload: Any = None,
+    accept: str = "application/json",
+    base: str = "",
+    abort: UpstreamAbortController | None = None,
+) -> tuple[int, bytes, str]:
     """发送一次非流式上游请求，路径相对指定根地址。"""
     base = (base or UPSTREAM_BASE).rstrip("/")
     if not base:
         return 500, json_bytes({"error": {"message": "UPSTREAM_BASE_URL is required", "type": "provider_connector_error"}}), "application/json"
-    return upstream_request_url(method, upstream_url(path, base), payload, accept)
+    return upstream_request_url(method, upstream_url(path, base), payload, accept, abort=abort)
 
 
 def json_bytes(value: Any) -> bytes:
@@ -452,16 +574,37 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0") or 0)
         return self.rfile.read(length) if length > 0 else b""
 
-    def send_json(self, status: int, value: Any) -> None:
+    def send_json(self, status: int, value: Any, headers: dict[str, str] | None = None) -> None:
         """发送完整 JSON 响应。"""
         body = json_bytes(value)
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        for key, header_val in (headers or {}).items():
+            if key and header_val:
+                self.send_header(key, header_val)
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
         self.close_connection = True
+
+    def acquire_slot(self) -> tuple[bool, bool]:
+        """获取连接器并发槽：短暂排队等待释放，客户端已断开则立即退出。"""
+        if SLOTS is None:
+            return True, False
+        if SLOTS.acquire(blocking=False):
+            return True, False
+        if QUEUE_WAIT_SEC <= 0:
+            return False, client_is_disconnected(getattr(self, "connection", None))
+        deadline = time.monotonic() + QUEUE_WAIT_SEC
+        while True:
+            if client_is_disconnected(getattr(self, "connection", None)):
+                return False, True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False, False
+            if SLOTS.acquire(timeout=min(0.15, remaining)):
+                return True, False
 
     def begin_sse(self) -> None:
         """发送 SSE 响应头，后续事件使用 chunked 编码。"""
@@ -553,30 +696,44 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             self.send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
             return
-        if SLOTS is not None and not SLOTS.acquire(blocking=False):
-            self.send_json(429, {"error": {"message": "connector is busy", "type": "rate_limit_error"}})
+        acquired, client_gone = self.acquire_slot()
+        if client_gone:
+            log("client disconnected while waiting for slot")
             return
+        if not acquired:
+            self.send_json(
+                429,
+                {"error": {"message": "connector is busy", "type": "rate_limit_error"}},
+                headers={"Retry-After": "2"},
+            )
+            return
+        abort = UpstreamAbortController(getattr(self, "connection", None))
+        abort.start()
         try:
             if path in ("/v1/responses", "/responses"):
-                self.handle_responses(payload)
+                self.handle_responses(payload, abort)
             elif path == "/v1/messages":
-                self.handle_claude_messages(payload)
+                self.handle_claude_messages(payload, abort)
             else:
-                self.handle_claude_count_tokens(payload)
+                self.handle_claude_count_tokens(payload, abort)
         except (BrokenPipeError, ConnectionResetError):
             log("client disconnected while writing response")
         finally:
+            abort.stop()
             if SLOTS is not None:
                 SLOTS.release()
 
-    def handle_responses(self, payload: dict[str, Any]) -> None:
+    def handle_responses(self, payload: dict[str, Any], abort: UpstreamAbortController | None = None) -> None:
         """Responses 直通：内部取完整 JSON，再合成标准 SSE。"""
         wants_stream = bool(payload.get("stream"))
         upstream_payload = dict(payload)
         # 核心修复：不读取该 Provider 容易截断的原生 SSE，直接取完整 JSON。
         upstream_payload["stream"] = False
         upstream_payload.pop("stream_options", None)
-        status, body, content_type = upstream_request("POST", "responses", upstream_payload)
+        status, body, content_type = upstream_request("POST", "responses", upstream_payload, abort=abort)
+        if abort is not None and abort.aborted.is_set():
+            log("client disconnected while waiting upstream responses")
+            return
         if status < 200 or status >= 300:
             text = body.decode("utf-8", "replace")
             self.send_json(status, {"error": {"message": text or "upstream returned an empty error", "type": "provider_connector_error"}})
@@ -596,7 +753,7 @@ class Handler(BaseHTTPRequestHandler):
         stream_response(self, response)
         self.end_chunked()
 
-    def handle_claude_messages(self, payload: dict[str, Any]) -> None:
+    def handle_claude_messages(self, payload: dict[str, Any], abort: UpstreamAbortController | None = None) -> None:
         """Claude Messages 直通：流式按完整 SSE 帧即时转发，非流式原样返回 JSON。"""
         wants_stream = bool(payload.get("stream"))
         accept = "text/event-stream" if wants_stream else "application/json"
@@ -607,25 +764,38 @@ class Handler(BaseHTTPRequestHandler):
             "anthropic-version": self.headers.get("anthropic-version", "2023-06-01"),
             "anthropic-beta": self.headers.get("anthropic-beta", ""),
         }
-        request = urllib.request.Request(
-            claude_request_url("messages"),
-            data=data,
-            headers=upstream_headers(accept, "application/json", claude_headers),
-            method="POST",
-        )
+        parsed = urllib.parse.urlparse(claude_request_url("messages"))
+        conn: http.client.HTTPConnection | None = None
         try:
-            upstream = urllib.request.urlopen(request, timeout=DEFAULT_TIMEOUT)
-        except urllib.error.HTTPError as exc:
-            body = exc.read()
-            self.write_raw(exc.code, body, exc.headers.get("Content-Type", "application/json"))
-            return
-        except (TimeoutError, OSError) as exc:
+            if abort is not None and abort.aborted.is_set():
+                log("client disconnected before upstream claude request")
+                return
+            conn = open_http_connection(parsed, DEFAULT_TIMEOUT)
+            if abort is not None:
+                abort.attach(conn)
+                if abort.aborted.is_set():
+                    log("client disconnected before upstream claude request")
+                    return
+            conn.request("POST", upstream_request_target(parsed), body=data, headers=upstream_headers(accept, "application/json", claude_headers))
+            upstream = conn.getresponse()
+        except (TimeoutError, OSError, http.client.HTTPException, ssl.SSLError, ValueError) as exc:
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            if abort is not None and abort.aborted.is_set():
+                log("client disconnected while waiting upstream claude")
+                return
             self.send_json(502, {"type": "error", "error": {"type": "api_error", "message": "upstream request failed: " + str(exc)}})
             return
-        with upstream:
-            content_type = upstream.headers.get("Content-Type", "application/json")
-            if not wants_stream or "text/event-stream" not in content_type.lower():
+        try:
+            content_type = upstream.getheader("Content-Type", "application/json")
+            if upstream.status < 200 or upstream.status >= 300 or not wants_stream or "text/event-stream" not in content_type.lower():
                 body = upstream.read()
+                if abort is not None and abort.aborted.is_set():
+                    log("client disconnected while reading upstream claude body")
+                    return
                 self.write_raw(upstream.status, body, content_type)
                 return
             self.begin_sse()
@@ -659,29 +829,40 @@ class Handler(BaseHTTPRequestHandler):
                 if boundary > 0:
                     self.write_chunk(bytes(buf[:boundary]))
                 log("upstream claude stream incomplete mid-chunk")
-            except (TimeoutError, OSError) as exc:
+            except (TimeoutError, OSError, http.client.HTTPException, ssl.SSLError) as exc:
                 log(f"upstream claude stream aborted: {exc}")
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
 
-    def handle_claude_count_tokens(self, payload: dict[str, Any]) -> None:
+    def handle_claude_count_tokens(self, payload: dict[str, Any], abort: UpstreamAbortController | None = None) -> None:
         """Claude count_tokens 直通；上游返回标准 input_tokens。"""
-        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        request = urllib.request.Request(
+        status, body, content_type = upstream_request_url(
+            "POST",
             claude_request_url("count_tokens"),
-            data=data,
-            headers=upstream_headers("application/json", "application/json", {
+            payload=payload,
+            accept="application/json",
+            abort=abort,
+            extra_headers={
                 "anthropic-version": self.headers.get("anthropic-version", "2023-06-01"),
                 "anthropic-beta": self.headers.get("anthropic-beta", ""),
-            }),
-            method="POST",
+            },
         )
-        try:
-            with urllib.request.urlopen(request, timeout=DEFAULT_TIMEOUT) as response:
-                body = response.read()
-                self.write_raw(response.status, body, response.headers.get("Content-Type", "application/json"))
-        except urllib.error.HTTPError as exc:
-            self.write_raw(exc.code, exc.read(), exc.headers.get("Content-Type", "application/json"))
-        except (TimeoutError, OSError) as exc:
-            self.send_json(502, {"type": "error", "error": {"type": "api_error", "message": "upstream request failed: " + str(exc)}})
+        if abort is not None and abort.aborted.is_set():
+            log("client disconnected while waiting upstream count_tokens")
+            return
+        if status == 502:
+            try:
+                err_obj = json.loads(body.decode("utf-8"))
+                msg = err_obj.get("error", {}).get("message", "")
+            except Exception:
+                msg = ""
+            if msg:
+                self.send_json(502, {"type": "error", "error": {"type": "api_error", "message": msg}})
+                return
+        self.write_raw(status, body, content_type)
 
 def main() -> None:
     """启动本地回环连接器。"""
